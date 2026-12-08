@@ -11,6 +11,8 @@
 #endif
 
 #include <desktop_multi_window/desktop_multi_window_plugin.h>
+#include <limits.h>
+#include <unistd.h>
 
 #include "flutter/generated_plugin_registrant.h"
 
@@ -118,13 +120,35 @@ static void my_application_activate(GApplication* application) {
   GtkWindow* window =
       GTK_WINDOW(gtk_application_window_new(GTK_APPLICATION(application)));
   gtk_window_set_decorated(window, FALSE);
-  // try setting icon for rustdesk, which uses the system cache
-  GtkIconTheme* theme = gtk_icon_theme_get_default();
-  gint icons[4] = {256, 128, 64, 32};
-  for (int i = 0; i < 4; i++) {
-    GdkPixbuf* icon = gtk_icon_theme_load_icon(theme, "rustdesk", icons[i], GTK_ICON_LOOKUP_NO_SVG, NULL);
-    if (icon != nullptr) {
-      gtk_window_set_icon(window, icon);
+  // Prefer bundled LAN icon next to executable (works for portable and installed),
+  // falling back to the coexisting "rustdesk-lan" system icon theme entry.
+  bool icon_set = false;
+  char exe_path[PATH_MAX];
+  ssize_t exe_len = readlink("/proc/self/exe", exe_path, sizeof(exe_path) - 1);
+  if (exe_len > 0) {
+    exe_path[exe_len] = '\0';
+    gchar* exe_dir = g_path_get_dirname(exe_path);
+    gchar* icon_path =
+        g_build_filename(exe_dir, "data", "flutter_assets", "assets", "icon.png", NULL);
+    GdkPixbuf* bundled_icon = gdk_pixbuf_new_from_file(icon_path, NULL);
+    if (bundled_icon != nullptr) {
+      gtk_window_set_icon(window, bundled_icon);
+      g_object_unref(bundled_icon);
+      icon_set = true;
+    }
+    g_free(icon_path);
+    g_free(exe_dir);
+  }
+  if (!icon_set) {
+    GtkIconTheme* theme = gtk_icon_theme_get_default();
+    gint icons[4] = {256, 128, 64, 32};
+    for (int i = 0; i < 4; i++) {
+      GdkPixbuf* icon = gtk_icon_theme_load_icon(theme, "rustdesk-lan", icons[i], GTK_ICON_LOOKUP_NO_SVG, NULL);
+      if (icon != nullptr) {
+        gtk_window_set_icon(window, icon);
+        g_object_unref(icon);
+        break;
+      }
     }
   }
   // Use a header bar when running in GNOME as this is the common style used

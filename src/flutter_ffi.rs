@@ -2744,6 +2744,8 @@ pub fn main_get_common(key: String) -> String {
         return ui_interface::get_lan_info_json();
     } else if key == "local-lan-ips" {
         return serde_json::to_string(&crate::lan::get_local_lan_ips()).unwrap_or_default();
+    } else if key == "windows-service-status" {
+        return crate::platform::get_windows_service_status_json();
     } else if key.starts_with("download-data-") || key.starts_with("verified-download-url-") {
         "error:unsupported".to_owned()
     } else {
@@ -2762,6 +2764,37 @@ pub fn main_get_common_sync(key: String) -> SyncReturn<String> {
 }
 
 pub fn main_set_common(_key: String, _value: String) {
+    if _key == "install-portable-service" || _key == "uninstall-portable-service" {
+        let action = _key.clone();
+        std::thread::spawn(move || {
+            let res = if action == "install-portable-service" {
+                crate::platform::install_current_exe_service()
+            } else {
+                crate::platform::uninstall_current_exe_service()
+            };
+            let (success, msg) = match res {
+                Ok(_) => (true, "".to_owned()),
+                Err(e) => {
+                    let err = e.to_string();
+                    log::error!("Windows service action {} failed: {}", &action, &err);
+                    (false, err)
+                }
+            };
+            let status = crate::platform::get_windows_service_status_json();
+            let data = HashMap::from([
+                ("name", serde_json::json!("windows-service-res")),
+                ("action", serde_json::json!(action)),
+                ("success", serde_json::json!(success)),
+                ("msg", serde_json::json!(msg)),
+                ("status", serde_json::json!(status)),
+            ]);
+            let _res = flutter::push_global_event(
+                flutter::APP_TYPE_MAIN,
+                serde_json::ser::to_string(&data).unwrap_or("".to_owned()),
+            );
+        });
+        return;
+    }
     #[cfg(target_os = "windows")]
     if _key == "install-printer" && crate::platform::is_win_10_or_greater() {
         std::thread::spawn(move || {

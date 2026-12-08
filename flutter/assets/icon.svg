@@ -1,1 +1,33 @@
-<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" xml:space="preserve" viewBox="66.993 897.484 26 26"><linearGradient id="a" x1=".148" x2=".845" y1=".851" y2=".154" gradientTransform="matrix(26.301 0 0 26.331 90.674 911.757)" gradientUnits="userSpaceOnUse"><stop offset="0" stop-color="#0071ff"/><stop offset="1" stop-color="#00bfe1"/></linearGradient><defs><linearGradient xlink:href="#a" id="b" x1=".148" x2=".845" y1=".851" y2=".154" gradientTransform="matrix(26.00048 0 0 25.99935 66.993 897.485)" gradientUnits="userSpaceOnUse"/></defs><path fill="url(#b)" d="m89.318 903.552-2.135 2.122c-.376.337-.558.879-.347 1.337 1.422 2.976.882 6.524-1.452 8.856-2.335 2.331-5.887 2.87-8.866 1.449-.439-.197-.954-.03-1.292.312l-2.17 2.167a1.154 1.154 0 0 0 .208 1.81 13.005 13.005 0 0 0 15.91-1.912 12.97 12.97 0 0 0 1.956-15.887 1.154 1.154 0 0 0-1.812-.254zm-18.467-2.305a12.969 12.969 0 0 0-2.02 15.885 1.154 1.154 0 0 0 1.812.254l2.124-2.11c.385-.336.572-.884.359-1.348-1.423-2.976-.884-6.524 1.451-8.856 2.334-2.332 5.887-2.871 8.866-1.45.434.194.942.033 1.281-.3l2.182-2.18a1.152 1.152 0 0 0-.208-1.81 13.009 13.009 0 0 0-15.893 1.973z"/></svg>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" width="256" height="256">
+  <defs>
+    <linearGradient id="lanBg" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#10B981"/>
+      <stop offset="55%" stop-color="#059669"/>
+      <stop offset="100%" stop-color="#047857"/>
+    </linearGradient>
+    <linearGradient id="lanSheen" x1="0%" y1="0%" x2="0%" y2="100%">
+      <stop offset="0%" stop-color="#6EE7B7" stop-opacity="0.45"/>
+      <stop offset="100%" stop-color="#059669" stop-opacity="0.0"/>
+    </linearGradient>
+  </defs>
+  <!-- Rounded Emerald Badge -->
+  <rect x="10" y="10" width="236" height="236" rx="54" ry="54" fill="url(#lanBg)"/>
+  <rect x="14" y="14" width="228" height="228" rx="50" ry="50" fill="none" stroke="url(#lanSheen)" stroke-width="6"/>
+
+  <!-- Bold White Remote Monitor Frame -->
+  <rect x="46" y="44" width="164" height="106" rx="18" ry="18" fill="none" stroke="#FFFFFF" stroke-width="20"/>
+
+  <!-- Inner High-Speed Direct Link Indicator (bidirectional LAN pulse) -->
+  <path d="M88 97 H168" stroke="#A7F3D0" stroke-width="12" stroke-linecap="round"/>
+  <polyline points="146,77 168,97 146,117" fill="none" stroke="#FFFFFF" stroke-width="13" stroke-linecap="round" stroke-linejoin="round"/>
+  <circle cx="88" cy="97" r="10" fill="#FFFFFF"/>
+
+  <!-- Monitor Stand Stem -->
+  <line x1="128" y1="152" x2="128" y2="192" stroke="#FFFFFF" stroke-width="18" stroke-linecap="round"/>
+
+  <!-- LAN Topology Bus Bar + 3 Nodes -->
+  <line x1="58" y1="194" x2="198" y2="194" stroke="#FFFFFF" stroke-width="16" stroke-linecap="round"/>
+  <circle cx="58" cy="194" r="17" fill="#FFFFFF"/>
+  <circle cx="128" cy="194" r="19" fill="#FFFFFF"/>
+  <circle cx="198" cy="194" r="17" fill="#FFFFFF"/>
+</svg>

@@ -1,6 +1,7 @@
 import 'package:flutter/services.dart';
 import 'package:flutter_hbb/common/formatter/id_formatter.dart';
 import 'package:flutter_hbb/common/lan_l10n.dart';
+import 'package:flutter_hbb/common/widgets/custom_password.dart';
 import 'package:flutter_hbb/consts.dart';
 import 'package:flutter_hbb/models/peer_model.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -274,6 +275,33 @@ void main() {
         formatLanFallbackPortTip(21128, 'zh-cn'),
         '默认端口 21118 被占用，已自动切换至端口 21128',
       );
+    });
+
+    test('parseLanFpsOption round-trips 144 FPS integers and float strings',
+        () {
+      expect(parseLanFpsOption('144'), 144);
+      expect(parseLanFpsOption('144.0'), 144);
+      expect(parseLanFpsOption('120'), 120);
+      expect(parseLanFpsOption('90'), 90);
+      expect(parseLanFpsOption('60'), 60);
+      expect(parseLanFpsOption('30'), 30);
+      expect(parseLanFpsOption(''), 60);
+      expect(parseLanFpsOption(null), 60);
+      expect(parseLanFpsOption('invalid'), 60);
+      expect(parseLanFpsOption('240'), 144);
+      expect(parseLanFpsOption('0'), kMinFps.round());
+    });
+
+    test('fast O(n) password strength estimator grades weak/medium/strong', () {
+      expect(estimateLanPasswordStrength(''), 0.0);
+      final weak = estimateLanPasswordStrength('abc');
+      final medium = estimateLanPasswordStrength('Abcd1234');
+      final strong = estimateLanPasswordStrength('Zjjh@#2026.1!XyZ');
+      expect(weak, lessThan(0.33));
+      expect(medium, greaterThanOrEqualTo(0.33));
+      expect(strong, greaterThanOrEqualTo(0.67));
+      expect(strong, greaterThan(medium));
+      expect(medium, greaterThan(weak));
     });
   });
 }

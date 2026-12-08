@@ -156,8 +156,14 @@ class _DesktopSettingPageState extends State<DesktopSettingPage>
     super.initState();
     WidgetsBinding.instance.addObserver(this);
     _videoConnTimer =
-        periodic_immediate(Duration(milliseconds: 1000), () async {
+        periodic_immediate(const Duration(milliseconds: 1500), () async {
       if (!mounted) {
+        return;
+      }
+      if (stateGlobal.videoConnCount == 0) {
+        if (_canBeBlocked.value) {
+          _canBeBlocked.value = false;
+        }
         return;
       }
       final blocked = await canBeBlocked();
@@ -280,12 +286,14 @@ class _DesktopSettingPageState extends State<DesktopSettingPage>
           ),
           const VerticalDivider(width: 1),
           Expanded(
-            child: Container(
-              color: Theme.of(context).scaffoldBackgroundColor,
-              child: PageView(
-                controller: controller,
-                physics: NeverScrollableScrollPhysics(),
-                children: _children(),
+            child: RepaintBoundary(
+              child: Container(
+                color: Theme.of(context).scaffoldBackgroundColor,
+                child: PageView(
+                  controller: controller,
+                  physics: const NeverScrollableScrollPhysics(),
+                  children: _children(),
+                ),
               ),
             ),
           )
@@ -397,14 +405,22 @@ class _GeneralState extends State<_General> {
       isWeb ? RxBool(false) : Get.find<RxBool>(tag: 'stop-service');
   RxBool serviceBtnEnabled = true.obs;
   final GlobalKey _minToolbarOptionKey = GlobalKey();
+  final _scrollController = ScrollController();
+
+  @override
+  void dispose() {
+    _scrollController.dispose();
+    super.dispose();
+  }
 
   @override
   Widget build(BuildContext context) {
-    final scrollController = ScrollController();
     return ListView(
-      controller: scrollController,
+      controller: _scrollController,
       children: [
         if (!isWeb) service(),
+        if (!isWeb && isWindows && !bind.isOutgoingOnly())
+          const _WindowsSystemServiceCard(),
         theme(),
         _Card(title: 'Language', children: [language()]),
         if (!isWeb) hwcodec(),
@@ -860,6 +876,7 @@ class _GeneralState extends State<_General> {
         initialKey: currentKey,
         onChanged: (key) async {
           await bind.mainSetLocalOption(key: kCommConfKeyLang, value: key);
+          invalidateTranslationCache();
           if (isWeb) reloadCurrentWindow();
           if (!isWeb) reloadAllWindows();
           if (!isWeb) bind.mainChangeLanguage(lang: key);
@@ -955,6 +972,217 @@ enum _AccessMode {
   view,
 }
 
+class _WindowsSystemServiceCard extends StatefulWidget {
+  const _WindowsSystemServiceCard();
+
+  @override
+  State<_WindowsSystemServiceCard> createState() =>
+      _WindowsSystemServiceCardState();
+}
+
+class _WindowsSystemServiceCardState extends State<_WindowsSystemServiceCard> {
+  static const _eventKey = 'windows-service-card';
+
+  bool _supported = true;
+  bool _installed = false;
+  bool _running = false;
+  bool _isSystemSession = false;
+  bool _matchesCurrentExe = true;
+  String _serviceExe = '';
+  String _error = '';
+  bool _busy = false;
+  String _busyText = '';
+
+  @override
+  void initState() {
+    super.initState();
+    _loadStatus();
+    platformFFI.registerEventHandler('windows-service-res', _eventKey,
+        (evt) async {
+      if (!mounted) return;
+      final statusJson = evt['status']?.toString() ?? '';
+      final ok = evt['success'] == true || evt['success']?.toString() == 'true';
+      final msg = evt['msg']?.toString() ?? '';
+      setState(() {
+        _busy = false;
+        _busyText = '';
+        if (statusJson.isNotEmpty) {
+          _applyStatusJson(statusJson);
+        }
+        if (!ok && msg.isNotEmpty) {
+          _error = msg;
+        } else if (ok) {
+          _error = '';
+        }
+      });
+      if (ok) {
+        showToast(translate('Successful'));
+      } else if (msg.isNotEmpty) {
+        showToast(msg);
+      }
+      if (statusJson.isEmpty) {
+        _loadStatus();
+      }
+    }, replace: true);
+  }
+
+  @override
+  void dispose() {
+    platformFFI.unregisterEventHandler('windows-service-res', _eventKey);
+    super.dispose();
+  }
+
+  void _applyStatusJson(String raw) {
+    if (raw.isEmpty) return;
+    try {
+      final decoded = jsonDecode(raw);
+      if (decoded is Map) {
+        _supported = decoded['supported'] == true;
+        _installed = decoded['installed'] == true;
+        _running = decoded['running'] == true;
+        _isSystemSession = decoded['is_system_session'] == true;
+        _matchesCurrentExe = decoded['matches_current_exe'] != false;
+        _serviceExe = decoded['service_exe']?.toString() ?? '';
+        _error = decoded['error']?.toString() ?? '';
+      }
+    } catch (_) {}
+  }
+
+  void _loadStatus() {
+    final raw = bind.mainGetCommonSync(key: 'windows-service-status');
+    if (mounted) {
+      setState(() {
+        _applyStatusJson(raw);
+      });
+    }
+  }
+
+  void _triggerAction(String key, String busyLabelKey) {
+    if (_busy) return;
+    setState(() {
+      _busy = true;
+      _busyText = translate(busyLabelKey);
+      _error = '';
+    });
+    bind.mainSetCommon(key: key, value: '');
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    if (!_supported) {
+      return const Offstage();
+    }
+    final isElevatedServiceActive = _running || _isSystemSession;
+    final Color dotColor;
+    final String statusText;
+    if (isElevatedServiceActive) {
+      dotColor = const Color(0xFF10B981);
+      statusText = translate(
+          'Windows System Service Running (Lock Screen & UAC Supported)');
+    } else if (_installed) {
+      dotColor = kColorWarn;
+      statusText = translate('System Service Installed (Stopped)');
+    } else {
+      dotColor = Theme.of(context).hintColor;
+      statusText = translate('User Mode (Cannot control Lock Screen or UAC)');
+    }
+
+    return _Card(
+      title: 'System Service (Lock Screen & UAC)',
+      children: [
+        Padding(
+          padding: const EdgeInsets.symmetric(
+              horizontal: _kContentHMargin, vertical: 6),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Row(
+                children: [
+                  Container(
+                    width: 8,
+                    height: 8,
+                    decoration: BoxDecoration(
+                      shape: BoxShape.circle,
+                      color: dotColor,
+                    ),
+                  ),
+                  const SizedBox(width: 8),
+                  Expanded(
+                    child: Text(
+                      _busy ? _busyText : statusText,
+                      style: const TextStyle(fontSize: _kContentFontSize),
+                    ),
+                  ),
+                  IconButton(
+                    tooltip: translate('Refresh'),
+                    icon: const Icon(Icons.refresh_rounded, size: 18),
+                    onPressed: _busy ? null : _loadStatus,
+                    splashRadius: 16,
+                  ),
+                ],
+              ),
+              const SizedBox(height: 6),
+              Text(
+                translate('win_service_desc_tip'),
+                style: Theme.of(context).textTheme.bodySmall,
+              ),
+              if (_installed && !_matchesCurrentExe && _serviceExe.isNotEmpty)
+                Padding(
+                  padding: const EdgeInsets.only(top: 6),
+                  child: Text(
+                    translate('win_service_other_path_tip')
+                        .replaceAll('{path}', _serviceExe),
+                    style: Theme.of(context)
+                        .textTheme
+                        .bodySmall
+                        ?.copyWith(color: kColorWarn),
+                  ),
+                ),
+              if (_error.isNotEmpty)
+                Padding(
+                  padding: const EdgeInsets.only(top: 6),
+                  child: Text(
+                    _error,
+                    style: Theme.of(context)
+                        .textTheme
+                        .bodySmall
+                        ?.copyWith(color: Theme.of(context).colorScheme.error),
+                  ),
+                ),
+              const SizedBox(height: 10),
+              Wrap(
+                spacing: 10,
+                runSpacing: 8,
+                children: [
+                  if (!isElevatedServiceActive || !_matchesCurrentExe)
+                    ElevatedButton.icon(
+                      onPressed: _busy
+                          ? null
+                          : () => _triggerAction('install-portable-service',
+                              'Starting System Service...'),
+                      icon: const Icon(Icons.admin_panel_settings_outlined,
+                          size: 16),
+                      label: Text(translate('Enable System Service (UAC)')),
+                    ),
+                  if (_installed || isElevatedServiceActive)
+                    OutlinedButton.icon(
+                      onPressed: _busy
+                          ? null
+                          : () => _triggerAction('uninstall-portable-service',
+                              'Stopping System Service...'),
+                      icon: const Icon(Icons.stop_circle_outlined, size: 16),
+                      label: Text(translate('Stop & Uninstall Service')),
+                    ),
+                ],
+              ),
+            ],
+          ),
+        ),
+      ],
+    );
+  }
+}
+
 class _Safety extends StatefulWidget {
   const _Safety({Key? key}) : super(key: key);
 
@@ -967,6 +1195,29 @@ class _SafetyState extends State<_Safety> with AutomaticKeepAliveClientMixin {
   bool get wantKeepAlive => true;
   bool locked = bind.mainIsInstalled();
   final scrollController = ScrollController();
+  final _directIpPortController = TextEditingController();
+  final RxBool _directIpApplyEnabled = false.obs;
+  final _autoDisconnectController = TextEditingController();
+  final RxBool _autoDisconnectApplyEnabled = false.obs;
+  late final bool _supportsPrivacyMode;
+
+  @override
+  void initState() {
+    super.initState();
+    _directIpPortController.text =
+        bind.mainGetOptionSync(key: kOptionDirectAccessPort);
+    _autoDisconnectController.text =
+        bind.mainGetOptionSync(key: kOptionAutoDisconnectTimeout);
+    _supportsPrivacyMode = bind.mainSupportedPrivacyModeImpls() != '[]';
+  }
+
+  @override
+  void dispose() {
+    scrollController.dispose();
+    _directIpPortController.dispose();
+    _autoDisconnectController.dispose();
+    super.dispose();
+  }
 
   @override
   Widget build(BuildContext context) {
@@ -1224,7 +1475,7 @@ class _SafetyState extends State<_Safety> with AutomaticKeepAliveClientMixin {
               _OptionCheckBox(context, 'Enable blocking user input',
                   kOptionEnableBlockInput,
                   enabled: enabled, fakeValue: fakeValue),
-            if (bind.mainSupportedPrivacyModeImpls() != '[]')
+            if (_supportsPrivacyMode)
               _OptionCheckBox(
                   context, 'Enable privacy mode', kOptionEnablePrivacyMode,
                   enabled: enabled, fakeValue: fakeValue),
@@ -1445,20 +1696,15 @@ class _SafetyState extends State<_Safety> with AutomaticKeepAliveClientMixin {
   }
 
   List<Widget> directIp(BuildContext context) {
-    TextEditingController controller = TextEditingController();
     update(bool v) => setState(() {});
-    RxBool applyEnabled = false.obs;
     return [
       _OptionCheckBox(context, 'Enable direct IP access', kOptionDirectServer,
           update: update, enabled: !locked),
       () {
-        // Simple temp wrapper for PR check
         tmpWrapper() {
           bool enabled = option2bool(kOptionDirectServer,
               bind.mainGetOptionSync(key: kOptionDirectServer));
-          if (!enabled) applyEnabled.value = false;
-          controller.text =
-              bind.mainGetOptionSync(key: kOptionDirectAccessPort);
+          if (!enabled) _directIpApplyEnabled.value = false;
           final isOptFixed = isOptionFixed(kOptionDirectAccessPort);
           return Offstage(
             offstage: !enabled,
@@ -1469,9 +1715,9 @@ class _SafetyState extends State<_Safety> with AutomaticKeepAliveClientMixin {
                 SizedBox(
                   width: 95,
                   child: TextField(
-                    controller: controller,
+                    controller: _directIpPortController,
                     enabled: enabled && !locked && !isOptFixed,
-                    onChanged: (_) => applyEnabled.value = true,
+                    onChanged: (_) => _directIpApplyEnabled.value = true,
                     inputFormatters: [
                       FilteringTextInputFormatter.allow(RegExp(
                           r'^([0-9]|[1-9]\d|[1-9]\d{2}|[1-9]\d{3}|[1-5]\d{4}|6[0-4]\d{3}|65[0-4]\d{2}|655[0-2]\d|6553[0-5])$')),
@@ -1484,15 +1730,15 @@ class _SafetyState extends State<_Safety> with AutomaticKeepAliveClientMixin {
                   ).workaroundFreezeLinuxMint().marginOnly(right: 15),
                 ),
                 Obx(() => ElevatedButton(
-                      onPressed: applyEnabled.value &&
+                      onPressed: _directIpApplyEnabled.value &&
                               enabled &&
                               !locked &&
                               !isOptFixed
                           ? () async {
-                              applyEnabled.value = false;
+                              _directIpApplyEnabled.value = false;
                               await bind.mainSetOption(
                                   key: kOptionDirectAccessPort,
-                                  value: controller.text);
+                                  value: _directIpPortController.text);
                             }
                           : null,
                       child: Text(
@@ -1649,9 +1895,7 @@ class _SafetyState extends State<_Safety> with AutomaticKeepAliveClientMixin {
   }
 
   List<Widget> autoDisconnect(BuildContext context) {
-    TextEditingController controller = TextEditingController();
     update(bool v) => setState(() {});
-    RxBool applyEnabled = false.obs;
     return [
       _OptionCheckBox(
           context, 'auto_disconnect_option_tip', kOptionAllowAutoDisconnect,
@@ -1659,9 +1903,7 @@ class _SafetyState extends State<_Safety> with AutomaticKeepAliveClientMixin {
       () {
         bool enabled = option2bool(kOptionAllowAutoDisconnect,
             bind.mainGetOptionSync(key: kOptionAllowAutoDisconnect));
-        if (!enabled) applyEnabled.value = false;
-        controller.text =
-            bind.mainGetOptionSync(key: kOptionAutoDisconnectTimeout);
+        if (!enabled) _autoDisconnectApplyEnabled.value = false;
         final isOptFixed = isOptionFixed(kOptionAutoDisconnectTimeout);
         return Offstage(
           offstage: !enabled,
@@ -1672,9 +1914,9 @@ class _SafetyState extends State<_Safety> with AutomaticKeepAliveClientMixin {
               SizedBox(
                 width: 95,
                 child: TextField(
-                  controller: controller,
+                  controller: _autoDisconnectController,
                   enabled: enabled && !locked && !isOptFixed,
-                  onChanged: (_) => applyEnabled.value = true,
+                  onChanged: (_) => _autoDisconnectApplyEnabled.value = true,
                   inputFormatters: [
                     FilteringTextInputFormatter.allow(RegExp(
                         r'^([0-9]|[1-9]\d|[1-9]\d{2}|[1-9]\d{3}|[1-5]\d{4}|6[0-4]\d{3}|65[0-4]\d{2}|655[0-2]\d|6553[0-5])$')),
@@ -1687,15 +1929,17 @@ class _SafetyState extends State<_Safety> with AutomaticKeepAliveClientMixin {
                 ).workaroundFreezeLinuxMint().marginOnly(right: 15),
               ),
               Obx(() => ElevatedButton(
-                    onPressed:
-                        applyEnabled.value && enabled && !locked && !isOptFixed
-                            ? () async {
-                                applyEnabled.value = false;
-                                await bind.mainSetOption(
-                                    key: kOptionAutoDisconnectTimeout,
-                                    value: controller.text);
-                              }
-                            : null,
+                    onPressed: _autoDisconnectApplyEnabled.value &&
+                            enabled &&
+                            !locked &&
+                            !isOptFixed
+                        ? () async {
+                            _autoDisconnectApplyEnabled.value = false;
+                            await bind.mainSetOption(
+                                key: kOptionAutoDisconnectTimeout,
+                                value: _autoDisconnectController.text);
+                          }
+                        : null,
                     child: Text(
                       translate('Apply'),
                     ),
@@ -1957,10 +2201,25 @@ class _Display extends StatefulWidget {
 }
 
 class _DisplayState extends State<_Display> {
+  final _scrollController = ScrollController();
+  late int _selectedDefaultFps;
+
+  @override
+  void initState() {
+    super.initState();
+    _selectedDefaultFps =
+        parseLanFpsOption(bind.mainGetUserDefaultOption(key: 'custom-fps'));
+  }
+
+  @override
+  void dispose() {
+    _scrollController.dispose();
+    super.dispose();
+  }
+
   @override
   Widget build(BuildContext context) {
-    final scrollController = ScrollController();
-    return ListView(controller: scrollController, children: [
+    return ListView(controller: _scrollController, children: [
       viewStyle(context),
       scrollStyle(context),
       imageQuality(context),
@@ -2082,9 +2341,6 @@ class _DisplayState extends State<_Display> {
   Widget defaultFps(BuildContext context) {
     const fpsKey = 'custom-fps';
     final isOptFixed = isOptionFixed(fpsKey);
-    final currentFps =
-        int.tryParse(bind.mainGetUserDefaultOption(key: fpsKey)) ??
-            kDefaultFps.round();
     return _Card(
       title: 'Default Frame Rate (FPS)',
       children: [
@@ -2097,13 +2353,22 @@ class _DisplayState extends State<_Display> {
             children: kLanFpsPresets.map((fps) {
               return ChoiceChip(
                 label: Text('$fps FPS'),
-                selected: currentFps == fps,
+                selected: _selectedDefaultFps == fps,
                 onSelected: isOptFixed
                     ? null
                     : (_) async {
+                        setState(() {
+                          _selectedDefaultFps = fps;
+                        });
                         await bind.mainSetUserDefaultOption(
                             key: fpsKey, value: fps.toString());
-                        setState(() {});
+                        final saved = parseLanFpsOption(
+                            bind.mainGetUserDefaultOption(key: fpsKey));
+                        if (mounted && saved != _selectedDefaultFps) {
+                          setState(() {
+                            _selectedDefaultFps = saved;
+                          });
+                        }
                       },
               );
             }).toList(),
@@ -2338,10 +2603,17 @@ class _Printer extends StatefulWidget {
 }
 
 class __PrinterState extends State<_Printer> {
+  final _scrollController = ScrollController();
+
+  @override
+  void dispose() {
+    _scrollController.dispose();
+    super.dispose();
+  }
+
   @override
   Widget build(BuildContext context) {
-    final scrollController = ScrollController();
-    return ListView(controller: scrollController, children: [
+    return ListView(controller: _scrollController, children: [
       outgoing(context),
       incoming(context),
     ]).marginOnly(bottom: _kListViewBottomMargin);
@@ -2485,6 +2757,14 @@ class _About extends StatefulWidget {
 }
 
 class _AboutState extends State<_About> {
+  final _scrollController = ScrollController();
+
+  @override
+  void dispose() {
+    _scrollController.dispose();
+    super.dispose();
+  }
+
   @override
   Widget build(BuildContext context) {
     return futureBuilder(future: () async {
@@ -2500,9 +2780,8 @@ class _AboutState extends State<_About> {
       final version = data['version'].toString();
       final buildDate = data['buildDate'].toString();
       final fingerprint = data['fingerprint'].toString();
-      final scrollController = ScrollController();
       return SingleChildScrollView(
-        controller: scrollController,
+        controller: _scrollController,
         child: _Card(title: 'About RustDesk', children: [
           Column(
             crossAxisAlignment: CrossAxisAlignment.start,

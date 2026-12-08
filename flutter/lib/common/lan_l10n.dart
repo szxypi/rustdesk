@@ -185,6 +185,67 @@ const Map<String, Map<String, String>> kLanTranslations = {
     'zh-cn': '端口 {port}',
     'zh-tw': '連接埠 {port}',
   },
+  'System Service (Lock Screen & UAC)': {
+    'en': 'System Service (Lock Screen & UAC)',
+    'zh-cn': '系统服务（锁屏与 UAC 控制）',
+    'zh-tw': '系統服務（鎖定畫面與 UAC 控制）',
+  },
+  'Windows System Service Running (Lock Screen & UAC Supported)': {
+    'en': 'System Service Running (Lock Screen & UAC Supported)',
+    'zh-cn': '系统服务运行中（支持锁屏与 UAC 远程操作）',
+    'zh-tw': '系統服務執行中（支援鎖定畫面與 UAC 遠端操作）',
+  },
+  'User Mode (Cannot control Lock Screen or UAC)': {
+    'en': 'User Mode (Cannot control Lock Screen or UAC)',
+    'zh-cn': '用户模式运行（锁屏/UAC 界面无法远程操作）',
+    'zh-tw': '使用者模式執行（鎖定畫面/UAC 介面無法遠端操作）',
+  },
+  'System Service Installed (Stopped)': {
+    'en': 'System Service Installed (Stopped)',
+    'zh-cn': '系统服务已注册（未启动）',
+    'zh-tw': '系統服務已註冊（未啟動）',
+  },
+  'Enable System Service (UAC)': {
+    'en': 'Enable System Service (UAC)',
+    'zh-cn': '启用系统服务（需管理员授权）',
+    'zh-tw': '啟用系統服務（需系統管理員授權）',
+  },
+  'Stop & Uninstall Service': {
+    'en': 'Stop & Uninstall Service',
+    'zh-cn': '停止并卸载系统服务',
+    'zh-tw': '停止並解除安裝系統服務',
+  },
+  'Starting System Service...': {
+    'en': 'Starting System Service...',
+    'zh-cn': '正在注册并启动系统服务...',
+    'zh-tw': '正在註冊並啟動系統服務...',
+  },
+  'Stopping System Service...': {
+    'en': 'Stopping System Service...',
+    'zh-cn': '正在停止并卸载系统服务...',
+    'zh-tw': '正在停止並解除安裝系統服務...',
+  },
+  'win_service_desc_tip': {
+    'en':
+        'Registers the isolated RustDeskLAN LocalSystem service so this PC can be controlled on Windows Lock Screen, Ctrl+Alt+Del, and UAC prompts without affecting official RustDesk.',
+    'zh-cn':
+        '注册独立的 RustDeskLAN 系统服务，可在 Windows 锁屏界面、Ctrl+Alt+Del 及 UAC 弹窗中继续远程操作，且与官方 RustDesk 完全共存互不冲突。',
+    'zh-tw':
+        '註冊獨立的 RustDeskLAN 系統服務，可在 Windows 鎖定畫面、Ctrl+Alt+Del 與 UAC 提示中繼續遠端操作，且與官方 RustDesk 完全共存互不衝突。',
+  },
+  'win_service_other_path_tip': {
+    'en': 'Service is currently registered to another path: {path}',
+    'zh-cn': '当前系统服务指向其他路径：{path}',
+    'zh-tw': '目前系統服務指向其他路徑：{path}',
+  },
+  'on_uac_lock_screen_tip': {
+    'en':
+        'If the remote Windows PC is on the Lock Screen or UAC prompt without System Service enabled, use "Request Elevation" with Administrator credentials, or enable "System Service (Lock Screen & UAC)" in Settings -> General on the remote PC.',
+    'zh-cn':
+        '如果远端 Windows 处于锁屏登录界面或 UAC 弹窗且未启用系统服务，可点击「请求权限提升」输入管理员凭据，或在远端电脑的「设置 → 常规」中启用「系统服务（锁屏与 UAC 控制）」。',
+    'zh-tw':
+        '如果遠端 Windows 處於鎖定登入畫面或 UAC 提示且未啟用系統服務，可點擊「請求權限提升」輸入系統管理員憑證，或在遠端電腦的「設定 → 一般」中啟用「系統服務（鎖定畫面與 UAC 控制）」。',
+  },
   'lan_discovered_count': {
     'en': '{count} devices found',
     'zh-cn': '已发现 {count} 台设备',
@@ -297,4 +358,14 @@ String formatLanBottomStatus({
   }
   return lookupLanTranslation('LAN service unavailable', lang) ??
       'LAN service unavailable';
+}
+
+/// Parses a persisted `custom-fps` option string (integer or float like `"144.0"`)
+/// into a clamped integer FPS value in `[kMinFps, kMaxFps]`.
+int parseLanFpsOption(String? raw) {
+  final parsed = double.tryParse((raw ?? '').trim());
+  if (parsed == null || !parsed.isFinite) {
+    return kDefaultFps.round();
+  }
+  return parsed.round().clamp(kMinFps.round(), kMaxFps.round());
 }

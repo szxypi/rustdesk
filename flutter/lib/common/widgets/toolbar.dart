@@ -4,6 +4,7 @@ import 'dart:convert';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_hbb/common.dart';
+import 'package:flutter_hbb/common/lan_l10n.dart';
 import 'package:flutter_hbb/common/shared_state.dart';
 import 'package:flutter_hbb/common/widgets/dialog.dart';
 import 'package:flutter_hbb/consts.dart';
@@ -866,7 +867,7 @@ Future<List<TRadioMenu<int>>> toolbarFps(
   final sessionId = ffi.sessionId;
   final fpsOption =
       await bind.sessionGetOption(sessionId: sessionId, arg: 'custom-fps');
-  final currentFps = int.tryParse(fpsOption ?? '') ?? kDefaultFps.round();
+  final currentFps = parseLanFpsOption(fpsOption);
   onChanged(int? value) async {
     if (value == null) return;
     await bind.sessionSetCustomFps(sessionId: sessionId, fps: value);

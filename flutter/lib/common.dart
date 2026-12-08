@@ -1599,25 +1599,55 @@ Future<void> initGlobalFFI() async {
   Get.put<FFI>(_globalFFI, permanent: true);
 }
 
+String? _cachedLanLang;
+final Map<String, String> _translateCache = <String, String>{};
+
+void invalidateTranslationCache() {
+  _cachedLanLang = null;
+  _translateCache.clear();
+}
+
 String activeLanLang() {
+  if (!isTest && _cachedLanLang != null) {
+    return _cachedLanLang!;
+  }
   var saved = '';
   if (!isTest) {
     try {
       saved = bind.mainGetLocalOption(key: 'lang');
     } catch (_) {}
   }
-  return resolveLanLang(saved, localeName);
+  final resolved = resolveLanLang(saved, localeName);
+  if (!isTest) {
+    _cachedLanLang = resolved;
+  }
+  return resolved;
 }
 
 String translate(String name) {
+  if (!isTest) {
+    final cached = _translateCache[name];
+    if (cached != null) {
+      return cached;
+    }
+  }
   final lanTranslated = lookupLanTranslation(name, activeLanLang());
   if (lanTranslated != null) {
+    if (!isTest) {
+      _translateCache[name] = lanTranslated;
+    }
     return lanTranslated;
   }
+  String result;
   if (name.startsWith('Failed to') && name.contains(': ')) {
-    return name.split(': ').map((x) => translate(x)).join(': ');
+    result = name.split(': ').map((x) => translate(x)).join(': ');
+  } else {
+    result = platformFFI.translate(name, localeName);
   }
-  return platformFFI.translate(name, localeName);
+  if (!isTest) {
+    _translateCache[name] = result;
+  }
+  return result;
 }
 
 // This function must be kept the same as the one in rust and sciter code.
@@ -2790,6 +2820,7 @@ class WakelockManager {
 /// [Note]
 /// Must have [RefreshWrapper] on the top of widget tree.
 void reloadCurrentWindow() {
+  invalidateTranslationCache();
   if (Get.context != null) {
     // reload self window
     RefreshWrapper.of(Get.context!)?.rebuild();
