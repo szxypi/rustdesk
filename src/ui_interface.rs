@@ -578,7 +578,8 @@ pub fn get_proxy_status() -> bool {
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
 #[inline]
 pub fn is_installed() -> bool {
-    crate::platform::is_installed()
+    static INSTALLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *INSTALLED.get_or_init(crate::platform::is_installed)
 }
 
 #[cfg(any(target_os = "android", target_os = "ios"))]
@@ -1194,6 +1195,17 @@ pub fn has_vram() -> bool {
 #[cfg(feature = "flutter")]
 #[inline]
 pub fn supported_hwdecodings() -> (bool, bool) {
+    use std::time::{Duration, Instant};
+    static CACHE: std::sync::OnceLock<Mutex<Option<(Instant, (bool, bool))>>> =
+        std::sync::OnceLock::new();
+    let cache = CACHE.get_or_init(|| Mutex::new(None));
+    if let Ok(guard) = cache.lock() {
+        if let Some((ts, val)) = *guard {
+            if ts.elapsed() < Duration::from_secs(10) {
+                return val;
+            }
+        }
+    }
     let decoding =
         scrap::codec::Decoder::supported_decodings(None, use_texture_render(), None, &vec![]);
     #[allow(unused_mut)]
@@ -1209,7 +1221,11 @@ pub fn supported_hwdecodings() -> (bool, bool) {
             h265 = true;
         }
     }
-    (h264, h265)
+    let val = (h264, h265);
+    if let Ok(mut guard) = cache.lock() {
+        *guard = Some((Instant::now(), val));
+    }
+    val
 }
 
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
@@ -1328,15 +1344,60 @@ pub fn account_auth_result() -> String {
 }
 
 #[cfg(feature = "flutter")]
+struct UserDefaultCache {
+    cached: Mutex<Option<hbb_common::config::UserDefaultConfig>>,
+}
+
+#[cfg(feature = "flutter")]
+impl UserDefaultCache {
+    fn new() -> Self {
+        Self {
+            cached: Mutex::new(None),
+        }
+    }
+
+    fn get_with<F>(&self, key: &str, loader: F) -> String
+    where
+        F: FnOnce() -> hbb_common::config::UserDefaultConfig,
+    {
+        if let Ok(mut guard) = self.cached.lock() {
+            let cfg = guard.get_or_insert_with(loader);
+            return cfg.get(key);
+        }
+        loader().get(key)
+    }
+
+    fn set_with<F>(&self, key: String, value: String, mutator: F)
+    where
+        F: FnOnce(String, String) -> hbb_common::config::UserDefaultConfig,
+    {
+        let cfg = mutator(key, value);
+        if let Ok(mut guard) = self.cached.lock() {
+            *guard = Some(cfg);
+        }
+    }
+}
+
+#[cfg(feature = "flutter")]
+fn user_default_cache() -> &'static UserDefaultCache {
+    static CACHE: std::sync::OnceLock<UserDefaultCache> = std::sync::OnceLock::new();
+    CACHE.get_or_init(UserDefaultCache::new)
+}
+
+#[cfg(feature = "flutter")]
 pub fn set_user_default_option(key: String, value: String) {
     use hbb_common::config::UserDefaultConfig;
-    UserDefaultConfig::load().set(key, value);
+    user_default_cache().set_with(key, value, |k, v| {
+        let mut cfg = UserDefaultConfig::load();
+        cfg.set(k, v);
+        cfg
+    });
 }
 
 #[cfg(feature = "flutter")]
 pub fn get_user_default_option(key: String) -> String {
     use hbb_common::config::UserDefaultConfig;
-    UserDefaultConfig::load().get(&key)
+    user_default_cache().get_with(&key, UserDefaultConfig::load)
 }
 
 pub fn get_fingerprint() -> String {
@@ -1772,5 +1833,94 @@ mod tests {
             None
         );
         assert_eq!(validate_windows_service_video_save_directory("  "), None);
+    }
+
+    #[cfg(feature = "flutter")]
+    #[test]
+    fn user_default_option_cache_coherence() {
+        use hbb_common::config::UserDefaultConfig;
+        use std::cell::Cell;
+
+        let cache = super::UserDefaultCache::new();
+        let load_count = Cell::new(0usize);
+
+        let make_cfg = |fps: &str| -> UserDefaultConfig {
+            serde_json::from_value(serde_json::json!({
+                "options": { "custom-fps": fps }
+            }))
+            .unwrap()
+        };
+
+        // First read calls loader once; subsequent reads hit cache without reloading.
+        assert_eq!(
+            cache.get_with("custom-fps", || {
+                load_count.set(load_count.get() + 1);
+                make_cfg("60")
+            }),
+            "60"
+        );
+        assert_eq!(
+            cache.get_with("custom-fps", || {
+                load_count.set(load_count.get() + 1);
+                make_cfg("30")
+            }),
+            "60"
+        );
+        assert_eq!(load_count.get(), 1);
+
+        // Write-through immediately updates cached value for 144 <-> 120 <-> 144.
+        cache.set_with("custom-fps".to_owned(), "144".to_owned(), |_, v| make_cfg(&v));
+        assert_eq!(cache.get_with("custom-fps", || make_cfg("30")), "144");
+        cache.set_with("custom-fps".to_owned(), "120".to_owned(), |_, v| make_cfg(&v));
+        assert_eq!(cache.get_with("custom-fps", || make_cfg("30")), "120");
+        cache.set_with("custom-fps".to_owned(), "144".to_owned(), |_, v| make_cfg(&v));
+        assert_eq!(cache.get_with("custom-fps", || make_cfg("30")), "144");
+        assert_eq!(load_count.get(), 1);
+    }
+
+    #[cfg(feature = "flutter")]
+    #[test]
+    #[ignore]
+    fn bench_user_default_option_cache_speed() {
+        use hbb_common::config::{self, UserDefaultConfig};
+        use std::time::Instant;
+
+        let tmp = std::env::temp_dir().join(format!(
+            "rustdesk_lan_ui_cache_bench_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::create_dir_all(&tmp);
+        let prev_dir = config::APP_DIR.read().unwrap().clone();
+        *config::APP_DIR.write().unwrap() = tmp.to_string_lossy().into_owned();
+        if let Ok(mut guard) = super::user_default_cache().cached.lock() {
+            *guard = None;
+        }
+
+        super::set_user_default_option("custom-fps".to_owned(), "144".to_owned());
+
+        const ITERS: usize = 500;
+        let t0 = Instant::now();
+        for _ in 0..ITERS {
+            assert_eq!(UserDefaultConfig::load().get("custom-fps"), "144");
+        }
+        let disk_us = t0.elapsed().as_micros();
+
+        let t1 = Instant::now();
+        for _ in 0..ITERS {
+            assert_eq!(super::get_user_default_option("custom-fps".to_owned()), "144");
+        }
+        let cached_us = t1.elapsed().as_micros();
+
+        println!(
+            "BENCH_RUST_UI: {ITERS}_reads disk_load={disk_us}us cached={cached_us}us speedup={:.1}x",
+            (disk_us as f64) / (cached_us.max(1) as f64)
+        );
+        assert!(cached_us < disk_us, "cached reads must be faster than disk loads");
+
+        *config::APP_DIR.write().unwrap() = prev_dir;
+        if let Ok(mut guard) = super::user_default_cache().cached.lock() {
+            *guard = None;
+        }
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

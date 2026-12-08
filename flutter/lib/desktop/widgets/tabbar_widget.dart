@@ -674,7 +674,8 @@ class _DesktopTabState extends State<DesktopTab>
                                   double adjust = 2.5;
                                   sc.animateTo(
                                       sc.offset + e.scrollDelta.dy * adjust,
-                                      duration: Duration(milliseconds: 200),
+                                      duration:
+                                          const Duration(milliseconds: 100),
                                       curve: Curves.ease);
                                 });
                               }

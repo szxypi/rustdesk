@@ -122,6 +122,7 @@ class _DesktopSettingPageState extends State<DesktopSettingPage>
 
   final RxBool _block = false.obs;
   final RxBool _canBeBlocked = false.obs;
+  final ScrollController _tabScrollController = ScrollController();
   Timer? _videoConnTimer;
 
   _DesktopSettingPageState(SettingsTabKey initialTabkey) {
@@ -182,6 +183,7 @@ class _DesktopSettingPageState extends State<DesktopSettingPage>
     Get.delete<Rx<SettingsTabKey>>(tag: _kSettingPageTabKeyTag);
     // Get.delete does not dispose a plain ChangeNotifier.
     controller.dispose();
+    _tabScrollController.dispose();
     super.dispose();
   }
 
@@ -342,9 +344,8 @@ class _DesktopSettingPageState extends State<DesktopSettingPage>
   }
 
   Widget _listView({required List<_TabInfo> tabs}) {
-    final scrollController = ScrollController();
     return ListView(
-      controller: scrollController,
+      controller: _tabScrollController,
       children: tabs.map((tab) => _listItem(tab: tab)).toList(),
     );
   }
@@ -400,7 +401,10 @@ class _General extends StatefulWidget {
   State<_General> createState() => _GeneralState();
 }
 
-class _GeneralState extends State<_General> {
+class _GeneralState extends State<_General>
+    with AutomaticKeepAliveClientMixin {
+  @override
+  bool get wantKeepAlive => true;
   final RxBool serviceStop =
       isWeb ? RxBool(false) : Get.find<RxBool>(tag: 'stop-service');
   RxBool serviceBtnEnabled = true.obs;
@@ -415,6 +419,7 @@ class _GeneralState extends State<_General> {
 
   @override
   Widget build(BuildContext context) {
+    super.build(context);
     return ListView(
       controller: _scrollController,
       children: [
@@ -651,7 +656,7 @@ class _GeneralState extends State<_General> {
               Scrollable.ensureVisible(
                 ctx,
                 alignment: 0.5,
-                duration: const Duration(milliseconds: 250),
+                duration: const Duration(milliseconds: 120),
                 curve: Curves.easeInOut,
               );
             }
@@ -2200,7 +2205,10 @@ class _Display extends StatefulWidget {
   State<_Display> createState() => _DisplayState();
 }
 
-class _DisplayState extends State<_Display> {
+class _DisplayState extends State<_Display>
+    with AutomaticKeepAliveClientMixin {
+  @override
+  bool get wantKeepAlive => true;
   final _scrollController = ScrollController();
   late int _selectedDefaultFps;
 
@@ -2219,6 +2227,7 @@ class _DisplayState extends State<_Display> {
 
   @override
   Widget build(BuildContext context) {
+    super.build(context);
     return ListView(controller: _scrollController, children: [
       viewStyle(context),
       scrollStyle(context),
@@ -2602,7 +2611,10 @@ class _Printer extends StatefulWidget {
   State<_Printer> createState() => __PrinterState();
 }
 
-class __PrinterState extends State<_Printer> {
+class __PrinterState extends State<_Printer>
+    with AutomaticKeepAliveClientMixin {
+  @override
+  bool get wantKeepAlive => true;
   final _scrollController = ScrollController();
 
   @override
@@ -2613,6 +2625,7 @@ class __PrinterState extends State<_Printer> {
 
   @override
   Widget build(BuildContext context) {
+    super.build(context);
     return ListView(controller: _scrollController, children: [
       outgoing(context),
       incoming(context),
@@ -2756,7 +2769,9 @@ class _About extends StatefulWidget {
   State<_About> createState() => _AboutState();
 }
 
-class _AboutState extends State<_About> {
+class _AboutState extends State<_About> with AutomaticKeepAliveClientMixin {
+  @override
+  bool get wantKeepAlive => true;
   final _scrollController = ScrollController();
 
   @override
@@ -2767,6 +2782,7 @@ class _AboutState extends State<_About> {
 
   @override
   Widget build(BuildContext context) {
+    super.build(context);
     return futureBuilder(future: () async {
       final version = await bind.mainGetVersion();
       final buildDate = await bind.mainGetBuildDate();

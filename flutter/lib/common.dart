@@ -2821,6 +2821,7 @@ class WakelockManager {
 /// Must have [RefreshWrapper] on the top of widget tree.
 void reloadCurrentWindow() {
   invalidateTranslationCache();
+  platformFFI.invalidateOptionCaches();
   if (Get.context != null) {
     // reload self window
     RefreshWrapper.of(Get.context!)?.rebuild();

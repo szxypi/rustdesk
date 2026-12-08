@@ -71,6 +71,7 @@ class PlatformFFI {
 
   static get localeName => window.navigator.language;
   RustdeskImpl get ffiBind => _ffiBind;
+  void invalidateOptionCaches({bool includeStatic = false}) {}
 
   static Future<String> getVersion() async {
     throw UnimplementedError();

@@ -708,13 +708,15 @@ class _RemoteToolbarState extends State<RemoteToolbar> {
         }
       });
 
-      final toolbar = Align(
-        alignment: _alignmentForEdge(edge, _fraction.value),
-        child: KeyedSubtree(
-          key: _toolbarKey,
-          child: collapse.isFalse
-              ? _buildToolbar(context, edge, isHorizontal)
-              : _buildDraggableCollapse(context, edge, isHorizontal),
+      final toolbar = RepaintBoundary(
+        child: Align(
+          alignment: _alignmentForEdge(edge, _fraction.value),
+          child: KeyedSubtree(
+            key: _toolbarKey,
+            child: collapse.isFalse
+                ? _buildToolbar(context, edge, isHorizontal)
+                : _buildDraggableCollapse(context, edge, isHorizontal),
+          ),
         ),
       );
 
@@ -1878,7 +1880,7 @@ class _DisplayMenuState extends State<_DisplayMenu> {
     }(), hasData: (data) {
       final isCustom = data as bool;
       return AnimatedSwitcher(
-        duration: Duration(milliseconds: 220),
+        duration: const Duration(milliseconds: 100),
         switchInCurve: Curves.easeOut,
         switchOutCurve: Curves.easeIn,
         child: isCustom

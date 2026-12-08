@@ -14,6 +14,7 @@ import 'package:path_provider/path_provider.dart';
 
 import '../common.dart';
 import '../generated_bridge.dart';
+import 'ui_option_cache.dart';
 
 final class RgbaFrame extends Struct {
   @Uint32()
@@ -49,6 +50,7 @@ class PlatformFFI {
   // _homeDir is only needed for Android and IOS.
   String _homeDir = '';
   final _eventHandlers = <String, Map<String, HandleEvent>>{};
+  final UiOptionCache _optionCache = UiOptionCache();
   late RustdeskImpl _ffiBind;
   late String _appType;
   StreamEventHandler? _eventCallback;
@@ -59,8 +61,20 @@ class PlatformFFI {
   final _toAndroidChannel = const MethodChannel('mChannel');
 
   RustdeskImpl get ffiBind => _ffiBind;
+
+  void invalidateOptionCaches({bool includeStatic = false}) {
+    if (includeStatic) {
+      _optionCache.invalidateAll();
+    } else {
+      _optionCache.invalidateMutable();
+    }
+  }
+
   @visibleForTesting
-  void setBindingForTesting(RustdeskImpl binding) => _ffiBind = binding;
+  void setBindingForTesting(RustdeskImpl binding) {
+    _optionCache.invalidateAll();
+    _ffiBind = binding;
+  }
 
   F3? _session_get_rgba;
 
@@ -159,7 +173,7 @@ class PlatformFFI {
       } catch (e) {
         debugPrint('Failed to get documents directory: $e');
       }
-      _ffiBind = RustdeskImpl(dylib);
+      _ffiBind = _CachedRustdeskImpl(dylib, _optionCache);
 
       if (isLinux) {
         if (isMain) {
@@ -238,6 +252,7 @@ class PlatformFFI {
         appDir: _dir,
         customClientConfig: '',
       );
+      _optionCache.invalidateAll();
     } catch (e) {
       debugPrintStack(label: 'initialize failed: $e');
     }
@@ -325,4 +340,126 @@ class PlatformFFI {
   }
 
   void setFullscreenCallback(void Function(bool) fun) {}
+}
+
+class _CachedRustdeskImpl extends RustdeskImpl {
+  final UiOptionCache _cache;
+
+  _CachedRustdeskImpl(DynamicLibrary dylib, this._cache)
+      : super.raw(RustdeskPlatform(dylib));
+
+  @override
+  String mainGetOptionSync({required String key, dynamic hint}) =>
+      _cache.getOption(
+          key, (k) => super.mainGetOptionSync(key: k, hint: hint));
+
+  @override
+  Future<String> mainGetOption({required String key, dynamic hint}) async {
+    final value = await super.mainGetOption(key: key, hint: hint);
+    _cache.putOption(key, value);
+    return value;
+  }
+
+  @override
+  Future<void> mainSetOption(
+      {required String key, required String value, dynamic hint}) async {
+    _cache.putOption(key, value);
+    await super.mainSetOption(key: key, value: value, hint: hint);
+  }
+
+  @override
+  Future<void> mainSetOptions({required String json, dynamic hint}) async {
+    _cache.invalidateOptions();
+    await super.mainSetOptions(json: json, hint: hint);
+  }
+
+  @override
+  String mainGetLocalOption({required String key, dynamic hint}) =>
+      _cache.getLocalOption(
+          key, (k) => super.mainGetLocalOption(key: k, hint: hint));
+
+  @override
+  Future<void> mainSetLocalOption(
+      {required String key, required String value, dynamic hint}) async {
+    _cache.putLocalOption(key, value);
+    if (key == kCommConfKeyLang) {
+      invalidateTranslationCache();
+    }
+    await super.mainSetLocalOption(key: key, value: value, hint: hint);
+  }
+
+  @override
+  String mainGetUserDefaultOption({required String key, dynamic hint}) =>
+      _cache.getUserDefaultOption(
+          key, (k) => super.mainGetUserDefaultOption(key: k, hint: hint));
+
+  @override
+  Future<void> mainSetUserDefaultOption(
+      {required String key, required String value, dynamic hint}) async {
+    _cache.putUserDefaultOption(key, value);
+    await super.mainSetUserDefaultOption(key: key, value: value, hint: hint);
+  }
+
+  @override
+  String getLocalFlutterOption({required String k, dynamic hint}) =>
+      _cache.getFlutterOption(
+          k, (key) => super.getLocalFlutterOption(k: key, hint: hint));
+
+  @override
+  Future<void> setLocalFlutterOption(
+      {required String k, required String v, dynamic hint}) async {
+    _cache.putFlutterOption(k, v);
+    await super.setLocalFlutterOption(k: k, v: v, hint: hint);
+  }
+
+  @override
+  bool mainIsOptionFixed({required String key, dynamic hint}) =>
+      _cache.isOptionFixed(
+          key, (k) => super.mainIsOptionFixed(key: k, hint: hint));
+
+  @override
+  String mainGetBuildinOption({required String key, dynamic hint}) =>
+      _cache.getBuiltinOption(
+          key, (k) => super.mainGetBuildinOption(key: k, hint: hint));
+
+  @override
+  bool mainIsInstalled({dynamic hint}) =>
+      _cache.getStaticBool('is_installed', () => super.mainIsInstalled(hint: hint));
+
+  @override
+  bool isIncomingOnly({dynamic hint}) =>
+      _cache.getStaticBool('incoming_only', () => super.isIncomingOnly(hint: hint));
+
+  @override
+  bool isOutgoingOnly({dynamic hint}) =>
+      _cache.getStaticBool('outgoing_only', () => super.isOutgoingOnly(hint: hint));
+
+  @override
+  bool isDisableSettings({dynamic hint}) =>
+      _cache.getStaticBool('disable_settings', () => super.isDisableSettings(hint: hint));
+
+  @override
+  bool isDisableAb({dynamic hint}) =>
+      _cache.getStaticBool('disable_ab', () => super.isDisableAb(hint: hint));
+
+  @override
+  bool isDisableAccount({dynamic hint}) =>
+      _cache.getStaticBool('disable_account', () => super.isDisableAccount(hint: hint));
+
+  @override
+  bool isDisableGroupPanel({dynamic hint}) =>
+      _cache.getStaticBool('disable_group_panel', () => super.isDisableGroupPanel(hint: hint));
+
+  @override
+  bool isDisableInstallation({dynamic hint}) =>
+      _cache.getStaticBool('disable_installation', () => super.isDisableInstallation(hint: hint));
+
+  @override
+  int mainMaxEncryptLen({dynamic hint}) =>
+      _cache.getMaxEncryptLen(() => super.mainMaxEncryptLen(hint: hint));
+
+  @override
+  String mainSupportedPrivacyModeImpls({dynamic hint}) =>
+      _cache.getSupportedPrivacyModeImpls(
+          () => super.mainSupportedPrivacyModeImpls(hint: hint));
 }
