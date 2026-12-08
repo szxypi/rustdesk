@@ -1,4 +1,4 @@
-name: Build RustDesk LAN Portable (Linux & Windows)
+name: Build RustDesk LAN Portable & Installers (Linux, Windows & macOS)
 
 on:
   workflow_dispatch:
@@ -446,5 +446,207 @@ jobs:
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
           name: rustdesk-lan-linux-portable
+          path: ./dist/
+          if-no-files-found: error
+
+  build-macos:
+    name: macOS ${{ matrix.job.arch }} (.dmg + .zip)
+    needs: [generate-bridge]
+    runs-on: ${{ matrix.job.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        job:
+          - {
+              target: aarch64-apple-darwin,
+              os: macos-26,
+              arch: arm64,
+              vcpkg-triplet: arm64-osx,
+              extra-build-args: "--screencapturekit",
+              min-macos: "12.3",
+            }
+          - {
+              target: x86_64-apple-darwin,
+              os: macos-26-intel,
+              arch: x86_64,
+              vcpkg-triplet: x64-osx,
+              extra-build-args: "",
+              min-macos: "10.15",
+            }
+    steps:
+      - name: Checkout source code
+        uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+        with:
+          persist-credentials: false
+
+      - name: Restore bridge files
+        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          name: lan-bridge-artifact
+          path: ./
+
+      - name: Install Homebrew build tools
+        run: |
+          brew install llvm create-dmg
+          if ! command -v pkg-config >/dev/null 2>&1; then
+            brew install pkg-config
+          fi
+          echo "LIBCLANG_PATH=$(brew --prefix llvm)/lib" >> "$GITHUB_ENV"
+
+      - name: Install NASM 2.16.03 (required by aom/vpx)
+        run: |
+          curl -fsSL -o nasm-2.16.03-macosx.zip https://www.nasm.us/pub/nasm/releasebuilds/2.16.03/macosx/nasm-2.16.03-macosx.zip
+          echo "0d29bcd8a5fc617333f4549c7c1f93d1866a4a0915c40359e0a8585bb1a5aa75  nasm-2.16.03-macosx.zip" | shasum -a 256 -c -
+          unzip -q nasm-2.16.03-macosx.zip
+          sudo cp nasm-2.16.03/nasm /usr/local/bin/nasm
+          rm -rf nasm-2.16.03 nasm-2.16.03-macosx.zip
+          nasm --version
+
+      - name: Install Flutter SDK
+        uses: subosito/flutter-action@1a449444c387b1966244ae4d4f8c696479add0b2 # v2
+        with:
+          channel: "stable"
+          flutter-version: ${{ env.FLUTTER_VERSION }}
+          cache: true
+
+      - name: Patch Flutter dropdown filter
+        run: |
+          FLUTTER_ROOT="$(dirname "$(dirname "$(which flutter)")")"
+          cp .github/patches/flutter_3.24.4_dropdown_menu_enableFilter.diff "$FLUTTER_ROOT/"
+          cd "$FLUTTER_ROOT"
+          if git apply --check flutter_3.24.4_dropdown_menu_enableFilter.diff 2>/dev/null; then
+            git apply flutter_3.24.4_dropdown_menu_enableFilter.diff
+          fi
+
+      - name: Get Flutter packages
+        working-directory: flutter
+        run: flutter pub get
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@e97e2d8cc328f1b50210efc529dca0028893a2d9 # v1
+        with:
+          toolchain: ${{ env.BUILD_RUST_VERSION }}
+          targets: ${{ matrix.job.target }}
+          components: "rustfmt"
+
+      - name: Setup vcpkg
+        uses: lukka/run-vcpkg@b1a0dd252f06b9e25b3c022a9a03bd7a427fb6a2 # v11
+        with:
+          vcpkgGitCommitId: ${{ env.VCPKG_COMMIT_ID }}
+          doNotCache: false
+
+      - name: Restore vcpkg binary cache
+        id: vcpkg-cache
+        uses: ./.github/actions/vcpkg-cache-restore
+        with:
+          name: lan-${{ matrix.job.target }}
+
+      - name: Install vcpkg dependencies
+        env:
+          VCPKG_BINARY_SOURCES: ${{ steps.vcpkg-cache.outputs.binary-sources || 'clear' }}
+          VCPKG_DEFAULT_HOST_TRIPLET: ${{ matrix.job.vcpkg-triplet }}
+        run: |
+          if ! "$VCPKG_ROOT/vcpkg" install \
+            --triplet ${{ matrix.job.vcpkg-triplet }} \
+            --x-install-root="$VCPKG_ROOT/installed"; then
+            find "${VCPKG_ROOT}/" -name "*.log" | while read -r logf; do
+              echo "=== ${logf} ==="
+              tail -n 80 "${logf}"
+            done
+            exit 1
+          fi
+
+      - name: Save vcpkg binary cache
+        uses: ./.github/actions/vcpkg-cache-save
+        with:
+          name: lan-${{ matrix.job.target }}
+
+      - name: Build RustDesk LAN macOS (.app)
+        run: |
+          set -euo pipefail
+          MIN_MACOS="${{ matrix.job.min-macos }}"
+          echo "MACOSX_DEPLOYMENT_TARGET=${MIN_MACOS}" >> "$GITHUB_ENV"
+          export MACOSX_DEPLOYMENT_TARGET="${MIN_MACOS}"
+          python3 - <<PY
+          import pathlib, re
+          min_ver = "${MIN_MACOS}"
+          for rel, pat, repl in [
+              ("flutter/macos/Podfile", r"platform :osx, '[^']*'", f"platform :osx, '{min_ver}'"),
+              ("Cargo.toml", r'osx_minimum_system_version = "[^"]*"', f'osx_minimum_system_version = "{min_ver}"'),
+              ("flutter/macos/Runner.xcodeproj/project.pbxproj", r"MACOSX_DEPLOYMENT_TARGET = [0-9.]+;", f"MACOSX_DEPLOYMENT_TARGET = {min_ver};"),
+          ]:
+              p = pathlib.Path(rel)
+              if p.exists():
+                  p.write_text(re.sub(pat, repl, p.read_text()))
+          PY
+          python3 ./build.py --flutter --hwcodec --unix-file-copy-paste ${{ matrix.job.extra-build-args }}
+
+      - name: Run Rust unit tests (macOS)
+        if: ${{ github.event_name != 'workflow_dispatch' || inputs.run-tests }}
+        run: |
+          FEATURES=$(python3 ./build.py --flutter --hwcodec --unix-file-copy-paste ${{ matrix.job.extra-build-args }} --print-features)
+          cargo test --locked --release --lib --features "$FEATURES"
+
+      - name: Ad-hoc codesign and package .dmg + portable .zip
+        run: |
+          set -euo pipefail
+          VERSION=$(sed -n 's/^version[[:space:]]*=[[:space:]]*"\([^"]*\)".*/\1/p' Cargo.toml | head -n 1)
+          ARCH="${{ matrix.job.arch }}"
+          RELEASE_DIR="./flutter/build/macos/Build/Products/Release"
+          APP_PATH=""
+          for candidate in "RustDesk LAN.app" "RustDeskLAN.app" "RustDesk.app"; do
+            if [ -d "${RELEASE_DIR}/${candidate}" ]; then
+              APP_PATH="${RELEASE_DIR}/${candidate}"
+              break
+            fi
+          done
+          if [ -z "$APP_PATH" ]; then
+            echo "Error: no .app bundle found under ${RELEASE_DIR}" >&2
+            ls -la "${RELEASE_DIR}" >&2
+            exit 1
+          fi
+          APP_BASENAME="$(basename "$APP_PATH")"
+          echo "Packaging macOS app bundle: ${APP_PATH}"
+          # Ad-hoc sign so Apple Silicon & Gatekeeper-allowed Macs launch cleanly without Apple cert secrets.
+          codesign --force --deep --sign - "${APP_PATH}"
+          codesign --verify --deep --strict --verbose=2 "${APP_PATH}"
+
+          mkdir -p ./dist
+          DMG_OUT="./dist/rustdesk-lan-${VERSION}-macos-${ARCH}.dmg"
+          ZIP_OUT="./dist/rustdesk-lan-${VERSION}-macos-${ARCH}-portable.zip"
+
+          # Create portable .zip preserving macOS symlinks & bundle structure.
+          ditto -c -k --sequesterRsrc --keepParent "${APP_PATH}" "${ZIP_OUT}"
+
+          # Create drag-and-drop .dmg (prefer create-dmg, fall back cleanly to hdiutil if Finder/AppleScript flakes).
+          CREATE_DMG="$(command -v create-dmg || true)"
+          if [ -n "$CREATE_DMG" ]; then
+            REAL_CREATE_DMG="$(python3 -c 'import os,sys; print(os.path.realpath(sys.argv[1]))' "$CREATE_DMG")"
+            sed -i '' -e 's/MAXIMUM_UNMOUNTING_ATTEMPTS=3/MAXIMUM_UNMOUNTING_ATTEMPTS=7/' "$REAL_CREATE_DMG" || true
+            if ! create-dmg \
+              --volname "RustDesk LAN ${VERSION}" \
+              --icon "${APP_BASENAME}" 200 190 \
+              --hide-extension "${APP_BASENAME}" \
+              --window-size 800 400 \
+              --app-drop-link 600 185 \
+              "${DMG_OUT}" "${APP_PATH}"; then
+              rm -f "${DMG_OUT}"
+            fi
+          fi
+          if [ ! -f "${DMG_OUT}" ]; then
+            STAGE_DIR="$(mktemp -d)"
+            cp -a "${APP_PATH}" "${STAGE_DIR}/"
+            ln -s /Applications "${STAGE_DIR}/Applications"
+            hdiutil create -volname "RustDesk LAN ${VERSION}" -srcfolder "${STAGE_DIR}" -ov -format UDZO "${DMG_OUT}"
+            rm -rf "${STAGE_DIR}"
+          fi
+
+          (cd ./dist && shasum -a 256 * > SHA256SUMS.txt)
+          ls -lh ./dist
+
+      - name: Upload macOS artifacts
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: rustdesk-lan-macos-${{ matrix.job.arch }}
           path: ./dist/
           if-no-files-found: error
