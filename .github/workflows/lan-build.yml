@@ -39,7 +39,6 @@ jobs:
         uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
         with:
           persist-credentials: false
-          submodules: recursive
 
       - name: Install prerequisites
         run: |
@@ -101,11 +100,14 @@ jobs:
 
       - name: Run flutter_rust_bridge_codegen
         run: |
+          C_OUT="/tmp/bridge_generated.h"
+          if [ -d ./flutter/macos/Runner ]; then
+            C_OUT="./flutter/macos/Runner/bridge_generated.h"
+          fi
           ~/.cargo/bin/flutter_rust_bridge_codegen \
             --rust-input ./src/flutter_ffi.rs \
             --dart-output ./flutter/lib/generated_bridge.dart \
-            --c-output ./flutter/macos/Runner/bridge_generated.h
-          cp ./flutter/macos/Runner/bridge_generated.h ./flutter/ios/Runner/bridge_generated.h
+            --c-output "$C_OUT"
 
       - name: Upload bridge artifact
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
@@ -117,7 +119,7 @@ jobs:
             ./flutter/lib/generated_bridge.dart
             ./flutter/lib/generated_bridge.freezed.dart
             ./flutter/macos/Runner/bridge_generated.h
-            ./flutter/ios/Runner/bridge_generated.h
+          if-no-files-found: warn
 
   build-windows-portable:
     name: Windows x64 Portable (.exe + .zip)
@@ -128,7 +130,6 @@ jobs:
         uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
         with:
           persist-credentials: false
-          submodules: recursive
 
       - name: Restore bridge files
         uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
@@ -255,10 +256,15 @@ jobs:
           set -euo pipefail
           VERSION=$(sed -n 's/^version[[:space:]]*=[[:space:]]*"\([^"]*\)".*/\1/p' Cargo.toml | head -n 1)
           mkdir -p ./dist
+          # Rename payload binary to rustdesk-lan.exe so libs/portable extracts to
+          # %LOCALAPPDATA%\rustdesk-lan instead of colliding with an existing %LOCALAPPDATA%\rustdesk.
+          if [ -f ./rustdesk-portable/rustdesk.exe ]; then
+            mv ./rustdesk-portable/rustdesk.exe ./rustdesk-portable/rustdesk-lan.exe
+          fi
           sed -i '/dpiAware/d' res/manifest.xml
           pushd ./libs/portable
           pip3 install -r requirements.txt
-          python3 ./generate.py -f ../../rustdesk-portable/ -o . -e ../../rustdesk-portable/rustdesk.exe
+          python3 ./generate.py -f ../../rustdesk-portable/ -o . -e ../../rustdesk-portable/rustdesk-lan.exe
           popd
           cp ./target/release/rustdesk-portable-packer.exe "./dist/rustdesk-lan-${VERSION}-windows-x64-portable.exe"
           powershell.exe -NoProfile -Command "Compress-Archive -Path .\rustdesk-portable\* -DestinationPath .\dist\rustdesk-lan-${VERSION}-windows-x64-portable.zip -Force"
@@ -292,7 +298,6 @@ jobs:
         uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
         with:
           persist-credentials: false
-          submodules: recursive
 
       - name: Restore bridge files
         uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1

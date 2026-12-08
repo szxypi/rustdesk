@@ -70,6 +70,12 @@ cat > "${STAGE_DIR}/run-rustdesk-lan.sh" <<'EOF'
 #!/usr/bin/env bash
 set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+if [ -w "${SCRIPT_DIR}" ] || { [ -d "${SCRIPT_DIR}/config" ] && [ -w "${SCRIPT_DIR}/config" ]; }; then
+  export RUSTDESK_LAN_PORTABLE_DIR="${SCRIPT_DIR}"
+  export XDG_CONFIG_HOME="${SCRIPT_DIR}/config"
+  export XDG_DATA_HOME="${SCRIPT_DIR}/config/data"
+  mkdir -p "${XDG_CONFIG_HOME}" "${XDG_DATA_HOME}"
+fi
 export LD_LIBRARY_PATH="${SCRIPT_DIR}/lib${LD_LIBRARY_PATH:+:${LD_LIBRARY_PATH}}"
 exec "${SCRIPT_DIR}/rustdesk" "$@"
 EOF
@@ -83,11 +89,16 @@ Quick Start:
   ./run-rustdesk-lan.sh
   (or directly: ./rustdesk)
 
+Portable USB Config:
+  Configuration and logs are stored inside ./config/ next to this executable
+  when the directory is writable (falling back to standard user directories
+  on read-only media). You can copy this folder onto a USB drive directly.
+
 Network Ports (LAN-only, no external server required):
-  - Direct connection: TCP 21118 (configurable in Settings)
+  - Direct connection: TCP 21118 (auto-fallbacks 21128-21168 if busy, configurable in Settings)
   - LAN peer discovery: UDP 21119 (broadcast)
 
-Ensure your local firewall permits TCP 21118 and UDP 21119 on your LAN interface.
+Ensure your local firewall permits TCP 21118 (or your active port) and UDP 21119 on your LAN interface.
 EOF
 
 ARCHIVE_PATH="${OUTPUT_DIR}/${STAGE_NAME}-portable.tar.gz"
