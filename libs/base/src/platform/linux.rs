@@ -74,8 +74,46 @@ pub fn is_kde_session() -> bool {
 
 #[inline]
 pub fn is_gdm_user(username: &str) -> bool {
-    username == "gdm" || username == "sddm"
-    // || username == "lightgdm"
+    username == "gdm"
+        || username.starts_with("gdm-")
+        || username == "Debian-gdm"
+        || username == "sddm"
+        || username == "lightdm"
+        || username == "greetd"
+}
+
+fn has_wayland_socket_in_dir(dir: &std::path::Path) -> bool {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return false;
+    };
+    entries.flatten().any(|entry| {
+        entry
+            .file_name()
+            .to_str()
+            .is_some_and(|name| name.starts_with("wayland-") && !name.ends_with(".lock"))
+    })
+}
+
+fn display_server_from_process_env(
+    forced_display: Option<&str>,
+    display: Option<&str>,
+    wayland_display: Option<&str>,
+    runtime_dir: Option<&std::path::Path>,
+) -> Option<String> {
+    if let Some(forced) = forced_display.map(str::trim).filter(|s| !s.is_empty()) {
+        return Some(forced.to_lowercase());
+    }
+    let has_x11_display = display.map(str::trim).is_some_and(|s| !s.is_empty());
+    let has_wayland_env = wayland_display
+        .map(str::trim)
+        .is_some_and(|s| !s.is_empty());
+    if has_x11_display && !has_wayland_env {
+        let has_wayland_sock = runtime_dir.is_some_and(has_wayland_socket_in_dir);
+        if !has_wayland_sock {
+            return Some(DISPLAY_SERVER_X11.to_owned());
+        }
+    }
+    None
 }
 
 #[inline]
@@ -92,9 +130,17 @@ pub fn is_x11_or_headless() -> bool {
 const INVALID_SESSION: &str = "4294967295";
 
 pub fn get_display_server() -> String {
-    // Check for forced display server environment variable first
-    if let Ok(forced_display) = std::env::var("RUSTDESK_FORCED_DISPLAY_SERVER") {
-        return forced_display;
+    let forced = std::env::var("RUSTDESK_FORCED_DISPLAY_SERVER").ok();
+    let display = std::env::var("DISPLAY").ok();
+    let wayland_display = std::env::var("WAYLAND_DISPLAY").ok();
+    let runtime_dir = std::env::var_os("XDG_RUNTIME_DIR").map(std::path::PathBuf::from);
+    if let Some(detected) = display_server_from_process_env(
+        forced.as_deref(),
+        display.as_deref(),
+        wayland_display.as_deref(),
+        runtime_dir.as_deref(),
+    ) {
+        return detected;
     }
 
     // Check if `loginctl` can be called successfully
@@ -558,5 +604,65 @@ mod tests {
         assert_eq!(shell_quote("`id`"), "'`id`'");
         assert_eq!(shell_quote("a && b"), "'a && b'");
         assert_eq!(shell_quote("a | b"), "'a | b'");
+    }
+
+    #[test]
+    fn test_is_gdm_user_recognizes_greeters() {
+        assert!(is_gdm_user("gdm"));
+        assert!(is_gdm_user("gdm-greeter"));
+        assert!(is_gdm_user("Debian-gdm"));
+        assert!(is_gdm_user("sddm"));
+        assert!(is_gdm_user("lightdm"));
+        assert!(is_gdm_user("greetd"));
+        assert!(!is_gdm_user("szxylee"));
+        assert!(!is_gdm_user("root"));
+    }
+
+    #[test]
+    fn test_display_server_from_process_env_prefers_x11_when_no_wayland_socket() {
+        let base = std::env::temp_dir().join(format!(
+            "rustdesk_lan_wayland_sock_test_{}",
+            std::process::id()
+        ));
+        let empty_runtime = base.join("empty");
+        let wayland_runtime = base.join("with_wayland");
+        std::fs::create_dir_all(&empty_runtime).unwrap();
+        std::fs::create_dir_all(&wayland_runtime).unwrap();
+        // A stale `.lock` file alone must not count as a Wayland socket.
+        std::fs::write(empty_runtime.join("wayland-0.lock"), b"").unwrap();
+        std::fs::write(wayland_runtime.join("wayland-0"), b"").unwrap();
+
+        // Forced display server wins unconditionally.
+        assert_eq!(
+            display_server_from_process_env(Some("x11"), None, Some("wayland-0"), None),
+            Some("x11".to_owned())
+        );
+        // DISPLAY set + no WAYLAND_DISPLAY + no wayland-* socket -> "x11".
+        assert_eq!(
+            display_server_from_process_env(None, Some(":10"), None, Some(&empty_runtime)),
+            Some("x11".to_owned())
+        );
+        // DISPLAY set + WAYLAND_DISPLAY set -> defer to loginctl/session detection (None).
+        assert_eq!(
+            display_server_from_process_env(
+                None,
+                Some(":0"),
+                Some("wayland-0"),
+                Some(&empty_runtime)
+            ),
+            None
+        );
+        // DISPLAY set + wayland-0 exists in runtime dir -> defer to loginctl/session detection (None).
+        assert_eq!(
+            display_server_from_process_env(None, Some(":0"), None, Some(&wayland_runtime)),
+            None
+        );
+        // Neither DISPLAY nor forced -> defer (None).
+        assert_eq!(
+            display_server_from_process_env(None, None, None, Some(&empty_runtime)),
+            None
+        );
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

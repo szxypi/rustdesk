@@ -1,6 +1,8 @@
 use std::collections::HashMap;
 use std::error::Error;
+use std::os::unix::fs::FileTypeExt;
 use std::os::unix::io::AsRawFd;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::{
     atomic::{AtomicBool, AtomicU8, Ordering},
@@ -1063,6 +1065,56 @@ pub fn get_available_cursor_modes() -> Result<u32, dbus::Error> {
     portal.available_cursor_modes()
 }
 
+fn has_wayland_compositor_in(wayland_display: Option<&str>, runtime_dir: Option<&Path>) -> bool {
+    if wayland_display
+        .map(|v| !v.trim().is_empty())
+        .unwrap_or(false)
+    {
+        return true;
+    }
+
+    let dir = match runtime_dir {
+        Some(p) if !p.as_os_str().is_empty() => p,
+        _ => return false,
+    };
+
+    let entries = match std::fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(_) => return false,
+    };
+
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let name_str = match name.to_str() {
+            Some(s) => s,
+            None => continue,
+        };
+        if !name_str.starts_with("wayland-") || name_str.ends_with(".lock") {
+            continue;
+        }
+        if let Ok(meta) = std::fs::metadata(entry.path()) {
+            if meta.file_type().is_socket() {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn has_active_wayland_compositor() -> bool {
+    let wayland_display = std::env::var("WAYLAND_DISPLAY").ok();
+    let runtime_dir = std::env::var_os("XDG_RUNTIME_DIR")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| {
+            use std::os::unix::fs::MetadataExt;
+            std::fs::metadata("/proc/self")
+                .ok()
+                .map(|m| PathBuf::from(format!("/run/user/{}", m.uid())))
+        });
+    has_wayland_compositor_in(wayland_display.as_deref(), runtime_dir.as_deref())
+}
+
 // mostly inspired by https://gitlab.gnome.org/-/snippets/39
 pub fn request_remote_desktop(
     capture_cursor: bool,
@@ -1073,6 +1125,13 @@ pub fn request_remote_desktop(
     dbus::Path<'static>,
     bool,
 )> {
+    // Fail fast before calling `org.freedesktop.portal.Desktop::CreateSession` if the current
+    // user has no active Wayland compositor. Otherwise the portal hangs waiting for a compositor
+    // backend and times out with a misleading "xdg-desktop-portal crashed" error; the `session-bus`
+    // stage tag maps to `WAYLAND_NO_SESSION` in `src/server/wayland.rs::staged_message`.
+    if !has_active_wayland_compositor() {
+        bail!(stage_err("session-bus", "no-wayland-display", ""));
+    }
     unsafe {
         if !INIT {
             gstreamer::init()?;
@@ -2113,7 +2172,10 @@ fn sort_streams(
 
 #[cfg(test)]
 mod tests {
-    use super::{corrected_origin, drm_format_pix_fmt, pack_rows, WaylandDisplayInfo};
+    use super::{
+        corrected_origin, drm_format_pix_fmt, has_wayland_compositor_in, pack_rows, stage_err,
+        WaylandDisplayInfo,
+    };
 
     #[test]
     fn a_strided_dmabuf_frame_comes_out_as_packed_rows() {
@@ -2204,6 +2266,57 @@ mod tests {
         assert_eq!(
             corrected_origin((0, 0), (1920, 1080), &turned_right),
             Some((2560, 0))
+        );
+    }
+
+    #[test]
+    fn wayland_compositor_detection_handles_env_and_runtime_sockets() {
+        use std::os::unix::net::UnixListener;
+
+        // Non-empty WAYLAND_DISPLAY short-circuits to true even without runtime_dir.
+        assert!(has_wayland_compositor_in(Some("wayland-0"), None));
+        assert!(has_wayland_compositor_in(Some("gamescope-0"), None));
+
+        // Empty or whitespace-only WAYLAND_DISPLAY with no runtime_dir is false.
+        assert!(!has_wayland_compositor_in(None, None));
+        assert!(!has_wayland_compositor_in(Some(""), None));
+        assert!(!has_wayland_compositor_in(Some("   "), None));
+
+        let dir = std::env::temp_dir().join(format!(
+            "rustdesk-scrap-wl-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        // Empty runtime dir has no Wayland compositor.
+        assert!(!has_wayland_compositor_in(None, Some(&dir)));
+
+        // Regular files (including wayland-0.lock or a non-socket wayland-0) must not count.
+        std::fs::write(dir.join("wayland-0.lock"), b"").unwrap();
+        std::fs::write(dir.join("wayland-0"), b"").unwrap();
+        assert!(!has_wayland_compositor_in(None, Some(&dir)));
+        std::fs::remove_file(dir.join("wayland-0")).unwrap();
+
+        // Non-wayland Unix sockets must not count.
+        let _other = UnixListener::bind(dir.join("pipewire-0")).unwrap();
+        assert!(!has_wayland_compositor_in(None, Some(&dir)));
+
+        // An actual wayland-* Unix socket counts as an active compositor.
+        let _wl = UnixListener::bind(dir.join("wayland-1")).unwrap();
+        assert!(has_wayland_compositor_in(None, Some(&dir)));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn no_wayland_display_stage_err_uses_session_bus_tag() {
+        assert_eq!(
+            stage_err("session-bus", "no-wayland-display", ""),
+            "wl-stage:session-bus:no-wayland-display:"
         );
     }
 }
