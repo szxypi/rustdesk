@@ -30,14 +30,7 @@ use crate::{
     privacy_mode::{is_current_privacy_mode_impl, PRIVACY_MODE_IMPL_WIN_MAG},
     ui_interface::is_installed,
 };
-use hbb_common::{
-    anyhow::anyhow,
-    config,
-    tokio::sync::{
-        mpsc::{unbounded_channel, UnboundedReceiver, UnboundedSender},
-        Mutex as TokioMutex,
-    },
-};
+use hbb_common::{anyhow::anyhow, config};
 #[cfg(feature = "hwcodec")]
 use scrap::hwcodec::{HwRamEncoder, HwRamEncoderConfig};
 #[cfg(feature = "vram")]
@@ -59,6 +52,7 @@ use std::{
     collections::HashSet,
     io::ErrorKind::WouldBlock,
     ops::{Deref, DerefMut},
+    sync::Condvar,
     time::{self, Duration, Instant},
 };
 
@@ -169,11 +163,70 @@ impl DxgiRecoveryState {
     }
 }
 
-type FrameFetchedNotifierSender = UnboundedSender<(i32, Option<Instant>)>;
-type FrameFetchedNotifierReceiver = Arc<TokioMutex<UnboundedReceiver<(i32, Option<Instant>)>>>;
+struct FrameFetchedNotifier {
+    state: Mutex<Vec<(i32, Option<Instant>)>>,
+    cvar: Condvar,
+}
+
+impl FrameFetchedNotifier {
+    fn new() -> Self {
+        Self {
+            state: Mutex::new(Vec::with_capacity(8)),
+            cvar: Condvar::new(),
+        }
+    }
+
+    #[inline]
+    fn notify(&self, conn_id: i32, frame_tm: Option<Instant>) {
+        let mut queue = self.state.lock().unwrap();
+        queue.push((conn_id, frame_tm));
+        drop(queue);
+        self.cvar.notify_one();
+    }
+
+    #[inline]
+    fn clear(&self) {
+        self.state.lock().unwrap().clear();
+    }
+
+    #[inline]
+    fn wait_drain(
+        &self,
+        fetched_conn_ids: &mut HashSet<i32>,
+        expected: usize,
+        timeout: Duration,
+    ) {
+        let mut queue = self.state.lock().unwrap();
+        let drain = |q: &mut Vec<(i32, Option<Instant>)>, out: &mut HashSet<i32>| {
+            for (id, instant) in q.drain(..) {
+                if let Some(tm) = instant {
+                    log::trace!("Channel recv latency: {}", tm.elapsed().as_secs_f32());
+                }
+                out.insert(id);
+            }
+        };
+        drain(&mut queue, fetched_conn_ids);
+        if fetched_conn_ids.len() >= expected {
+            return;
+        }
+        let deadline = Instant::now() + timeout;
+        loop {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                break;
+            }
+            let (guard, wait_res) = self.cvar.wait_timeout(queue, remaining).unwrap();
+            queue = guard;
+            drain(&mut queue, fetched_conn_ids);
+            if fetched_conn_ids.len() >= expected || wait_res.timed_out() {
+                break;
+            }
+        }
+    }
+}
 
 lazy_static::lazy_static! {
-    static ref FRAME_FETCHED_NOTIFIERS: Mutex<HashMap<usize, (FrameFetchedNotifierSender, FrameFetchedNotifierReceiver)>> = Mutex::new(HashMap::default());
+    static ref FRAME_FETCHED_NOTIFIERS: Mutex<HashMap<usize, Arc<FrameFetchedNotifier>>> = Mutex::new(HashMap::default());
 
     // display_idx -> set of conn id.
     // Used to record which connections need to be notified when
@@ -194,9 +247,24 @@ struct Screenshot {
 }
 
 #[inline]
+fn get_or_create_frame_notifier(display_idx: usize) -> Arc<FrameFetchedNotifier> {
+    FRAME_FETCHED_NOTIFIERS
+        .lock()
+        .unwrap()
+        .entry(display_idx)
+        .or_insert_with(|| Arc::new(FrameFetchedNotifier::new()))
+        .clone()
+}
+
+#[inline]
 pub fn notify_video_frame_fetched(display_idx: usize, conn_id: i32, frame_tm: Option<Instant>) {
-    if let Some(notifier) = FRAME_FETCHED_NOTIFIERS.lock().unwrap().get(&display_idx) {
-        notifier.0.send((conn_id, frame_tm)).ok();
+    let notifier = FRAME_FETCHED_NOTIFIERS
+        .lock()
+        .unwrap()
+        .get(&display_idx)
+        .cloned();
+    if let Some(notifier) = notifier {
+        notifier.notify(conn_id, frame_tm);
     }
 }
 
@@ -215,11 +283,15 @@ pub fn notify_video_frame_fetched_by_conn_id(conn_id: i32, frame_tm: Option<Inst
             })
             .collect()
     };
-    let notifiers = FRAME_FETCHED_NOTIFIERS.lock().unwrap();
-    for display_idx in vec_display_idx {
-        if let Some(notifier) = notifiers.get(&display_idx) {
-            notifier.0.send((conn_id, frame_tm)).ok();
-        }
+    let notifiers: Vec<Arc<FrameFetchedNotifier>> = {
+        let map = FRAME_FETCHED_NOTIFIERS.lock().unwrap();
+        vec_display_idx
+            .into_iter()
+            .filter_map(|idx| map.get(&idx).cloned())
+            .collect()
+    };
+    for notifier in notifiers {
+        notifier.notify(conn_id, frame_tm);
     }
 }
 
@@ -227,7 +299,8 @@ struct VideoFrameController {
     display_idx: usize,
     cur: Instant,
     send_conn_ids: HashSet<i32>,
-    rt: Option<tokio::runtime::Runtime>,
+    registered_conn_ids: HashSet<i32>,
+    notifier: Arc<FrameFetchedNotifier>,
 }
 
 impl VideoFrameController {
@@ -236,22 +309,27 @@ impl VideoFrameController {
             display_idx,
             cur: Instant::now(),
             send_conn_ids: HashSet::new(),
-            rt: None,
+            registered_conn_ids: HashSet::new(),
+            notifier: get_or_create_frame_notifier(display_idx),
         }
     }
 
     fn reset(&mut self) {
         self.send_conn_ids.clear();
+        self.notifier.clear();
     }
 
     fn set_send(&mut self, tm: Instant, conn_ids: HashSet<i32>) {
         if !conn_ids.is_empty() {
             self.cur = tm;
             self.send_conn_ids = conn_ids;
-            DISPLAY_CONN_IDS
-                .lock()
-                .unwrap()
-                .insert(self.display_idx, self.send_conn_ids.clone());
+            if self.send_conn_ids != self.registered_conn_ids {
+                self.registered_conn_ids = self.send_conn_ids.clone();
+                DISPLAY_CONN_IDS
+                    .lock()
+                    .unwrap()
+                    .insert(self.display_idx, self.registered_conn_ids.clone());
+            }
         }
     }
 
@@ -259,55 +337,11 @@ impl VideoFrameController {
         if self.send_conn_ids.is_empty() {
             return;
         }
-
-        let receiver = match FRAME_FETCHED_NOTIFIERS
-            .lock()
-            .unwrap()
-            .get(&self.display_idx)
-        {
-            Some(notifier) => notifier.1.clone(),
-            None => return,
-        };
-
-        // Fast path: drain already-delivered notifications without entering the Tokio runtime.
-        if let Ok(mut guard) = receiver.try_lock() {
-            while let Ok((id, instant)) = guard.try_recv() {
-                if let Some(tm) = instant {
-                    log::trace!("Channel recv latency: {}", tm.elapsed().as_secs_f32());
-                }
-                fetched_conn_ids.insert(id);
-            }
-            if fetched_conn_ids.len() >= self.send_conn_ids.len() {
-                return;
-            }
-        }
-
-        let rt = self.rt.get_or_insert_with(|| {
-            tokio::runtime::Builder::new_current_thread()
-                .enable_time()
-                .build()
-                .expect("Failed to create VideoFrameController runtime")
-        });
-        let timeout_dur = Duration::from_millis(timeout_millis);
-        rt.block_on(async {
-            let mut receiver_guard = receiver.lock().await;
-            match tokio::time::timeout(timeout_dur, receiver_guard.recv()).await {
-                Err(_) => {}
-                Ok(Some((id, instant))) => {
-                    if let Some(tm) = instant {
-                        log::trace!("Channel recv latency: {}", tm.elapsed().as_secs_f32());
-                    }
-                    fetched_conn_ids.insert(id);
-                }
-                Ok(None) => {}
-            }
-            while let Ok((id, instant)) = receiver_guard.try_recv() {
-                if let Some(tm) = instant {
-                    log::trace!("Channel recv latency: {}", tm.elapsed().as_secs_f32());
-                }
-                fetched_conn_ids.insert(id);
-            }
-        });
+        self.notifier.wait_drain(
+            fetched_conn_ids,
+            self.send_conn_ids.len(),
+            Duration::from_millis(timeout_millis),
+        );
     }
 }
 
@@ -442,14 +476,7 @@ pub fn get_service_name(source: VideoSource, idx: usize) -> String {
 }
 
 pub fn new(source: VideoSource, idx: usize) -> GenericService {
-    let _ = FRAME_FETCHED_NOTIFIERS
-        .lock()
-        .unwrap()
-        .entry(idx)
-        .or_insert_with(|| {
-            let (tx, rx) = unbounded_channel();
-            (tx, Arc::new(TokioMutex::new(rx)))
-        });
+    let _ = get_or_create_frame_notifier(idx);
     let vs = VideoService {
         sp: GenericService::new(get_service_name(source, idx), true),
         idx,
@@ -1160,7 +1187,6 @@ fn run(vs: VideoService) -> ResultType<()> {
                     break;
                 }
             }
-            DISPLAY_CONN_IDS.lock().unwrap().remove(&display_idx);
         }
 
         let elapsed = now.elapsed();
@@ -1734,5 +1760,106 @@ mod tests {
         assert!(fallback.on_frame());
         assert!(!fallback.on_frame());
         assert!(!fallback.on_would_block(base + Duration::from_secs(5)));
+    }
+
+    #[test]
+    fn frame_fetched_notifier_wakes_and_drains_without_tokio_runtime() {
+        use super::FrameFetchedNotifier;
+        use std::collections::HashSet;
+        use std::sync::Arc;
+
+        let notifier = Arc::new(FrameFetchedNotifier::new());
+        let tx = notifier.clone();
+        let producer = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(5));
+            tx.notify(42, Some(Instant::now()));
+        });
+
+        let mut fetched = HashSet::new();
+        notifier.wait_drain(&mut fetched, 1, Duration::from_millis(500));
+        producer.join().unwrap();
+        assert!(fetched.contains(&42));
+    }
+
+    #[test]
+    #[ignore = "microbenchmark: run with --release -- --ignored --nocapture"]
+    fn bench_video_frame_controller_wakeup_ab() {
+        use super::FrameFetchedNotifier;
+        use hbb_common::tokio::sync::{mpsc::unbounded_channel, Mutex as TokioMutex};
+        use std::collections::HashSet;
+        use std::sync::{Arc, Barrier};
+
+        const ITERS: usize = 10_000;
+
+        // Baseline: old TokioMutex + UnboundedChannel + rt.block_on round-trip wakeup.
+        let (tx_old, rx_old) = unbounded_channel::<(i32, Option<Instant>)>();
+        let rx_old = Arc::new(TokioMutex::new(rx_old));
+        let (req_tx, req_rx) = std::sync::mpsc::channel::<()>();
+        let barrier = Arc::new(Barrier::new(2));
+        let b2 = barrier.clone();
+        let prod_old = std::thread::spawn(move || {
+            b2.wait();
+            for _ in 0..ITERS {
+                req_rx.recv().unwrap();
+                tx_old.send((1, None)).unwrap();
+            }
+        });
+        let rt = hbb_common::tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .unwrap();
+        let mut fetched = HashSet::new();
+        barrier.wait();
+        let t0 = Instant::now();
+        for _ in 0..ITERS {
+            fetched.clear();
+            req_tx.send(()).unwrap();
+            rt.block_on(async {
+                let mut guard = rx_old.lock().await;
+                if let Ok(Some((id, _))) =
+                    hbb_common::tokio::time::timeout(Duration::from_millis(50), guard.recv()).await
+                {
+                    fetched.insert(id);
+                }
+            });
+            debug_assert_eq!(fetched.len(), 1);
+        }
+        let old_elapsed = t0.elapsed();
+        prod_old.join().unwrap();
+
+        // New: lightweight std::sync::Mutex + Condvar notifier.
+        let notifier = Arc::new(FrameFetchedNotifier::new());
+        let notifier_tx = notifier.clone();
+        let (req_tx2, req_rx2) = std::sync::mpsc::channel::<()>();
+        let barrier2 = Arc::new(Barrier::new(2));
+        let b3 = barrier2.clone();
+        let prod_new = std::thread::spawn(move || {
+            b3.wait();
+            for _ in 0..ITERS {
+                req_rx2.recv().unwrap();
+                notifier_tx.notify(1, None);
+            }
+        });
+        barrier2.wait();
+        let t1 = Instant::now();
+        for _ in 0..ITERS {
+            fetched.clear();
+            req_tx2.send(()).unwrap();
+            notifier.wait_drain(&mut fetched, 1, Duration::from_millis(50));
+            debug_assert_eq!(fetched.len(), 1);
+        }
+        let new_elapsed = t1.elapsed();
+        prod_new.join().unwrap();
+
+        let old_us = old_elapsed.as_secs_f64() * 1e6 / ITERS as f64;
+        let new_us = new_elapsed.as_secs_f64() * 1e6 / ITERS as f64;
+        println!(
+            "BENCH VideoFrameController ({ITERS} frames): old_tokio={:.2} us/frame ({:.2} ms total) vs new_condvar={:.2} us/frame ({:.2} ms total), speedup={:.2}x",
+            old_us,
+            old_elapsed.as_secs_f64() * 1e3,
+            new_us,
+            new_elapsed.as_secs_f64() * 1e3,
+            old_us / new_us.max(1e-9),
+        );
     }
 }

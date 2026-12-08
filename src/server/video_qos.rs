@@ -192,6 +192,13 @@ impl UserDelay {
             self.startup_good_samples = u8::MAX;
             return fps;
         }
+        // On a low-jitter LAN (sub-25ms RTT, excess < 15ms), ramp directly to the
+        // viewer's requested cap (60/120/144 FPS) on the first clean reply once
+        // the first-second stability guard in `adjust_fps()` passes.
+        if delay <= 25 && excess < 15 {
+            self.startup_good_samples = u8::MAX;
+            return fps.max(cap);
+        }
         self.startup_good_samples += 1;
         if self.startup_good_samples < 2 {
             return fps;
@@ -1020,6 +1027,45 @@ mod tests {
             }
             assert_eq!(qos.fps(), cap, "LAN startup should reach {cap} fps promptly");
         }
+    }
+
+    #[test]
+    fn lan_single_clean_reply_reaches_144_fps_after_guard() {
+        for cap in [60, 120, 144] {
+            let mut qos = VideoQoS::default();
+            qos.users.insert(
+                1,
+                UserData {
+                    custom_fps: Some(cap),
+                    joined_at: Some(qos.now()),
+                    ..Default::default()
+                },
+            );
+            qos.advance_ms(1000);
+            qos.user_network_delay(1, 10);
+            assert_eq!(
+                qos.fps(),
+                cap,
+                "single low-jitter LAN reply should reach {cap} fps"
+            );
+        }
+
+        // High-excess reply must NOT fast-ramp to 144.
+        let mut qos = VideoQoS::default();
+        qos.users.insert(
+            1,
+            UserData {
+                custom_fps: Some(144),
+                joined_at: Some(qos.now()),
+                ..Default::default()
+            },
+        );
+        qos.advance_ms(1000);
+        qos.user_network_delay(1, 10);
+        qos.users.get_mut(&1).unwrap().delay.fps = Some(60);
+        qos.users.get_mut(&1).unwrap().delay.startup_good_samples = 0;
+        qos.user_network_delay(1, 200);
+        assert!(qos.fps() <= 60, "congested reply must not fast-ramp");
     }
 
     #[test]

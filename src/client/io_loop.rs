@@ -50,6 +50,7 @@ use crossbeam_queue::ArrayQueue;
 use hbb_common::tokio::sync::mpsc::error::TryRecvError;
 use hbb_common::{
     allow_err,
+    bytes::BytesMut,
     config::{self, LocalConfig, PeerConfig, TransferSerde},
     get_time, log,
     protobuf::Message as _,
@@ -293,21 +294,22 @@ impl<T: InvokeUiSession> Remote<T> {
                 let mut last_rx_progress = peer.rx_progress();
                 let mut peer_gone = false;
 
+                let mut ui_burst: Vec<Data> = Vec::with_capacity(MAX_UI_INPUT_BURST);
                 loop {
-                    let mut close_requested = false;
+                    ui_burst.clear();
                     for _ in 0..MAX_UI_INPUT_BURST {
                         match self.receiver.try_recv() {
-                            Ok(d) => {
-                                if !self.handle_msg_from_ui(d, &mut peer).await {
-                                    close_requested = true;
-                                    break;
-                                }
-                            }
+                            Ok(d) => ui_burst.push(d),
                             Err(_) => break,
                         }
                     }
-                    if close_requested {
-                        break;
+                    if !ui_burst.is_empty() {
+                        if !self
+                            .dispatch_ui_burst(&mut ui_burst, &mut peer)
+                            .await
+                        {
+                            break;
+                        }
                     }
                     tokio::select! {
                         res = peer.next() => {
@@ -317,7 +319,7 @@ impl<T: InvokeUiSession> Remote<T> {
                                         self.handler.on_establish_connection_error(err.to_string());
                                         break;
                                     }
-                                    Ok(ref bytes) => {
+                                    Ok(bytes) => {
                                         last_recv_time = Instant::now();
                                         if !received {
                                             received = true;
@@ -342,7 +344,18 @@ impl<T: InvokeUiSession> Remote<T> {
                         }
                         d = self.receiver.recv() => {
                             if let Some(d) = d {
-                                if !self.handle_msg_from_ui(d, &mut peer).await {
+                                ui_burst.clear();
+                                ui_burst.push(d);
+                                for _ in 1..MAX_UI_INPUT_BURST {
+                                    match self.receiver.try_recv() {
+                                        Ok(next_d) => ui_burst.push(next_d),
+                                        Err(_) => break,
+                                    }
+                                }
+                                if !self
+                                    .dispatch_ui_burst(&mut ui_burst, &mut peer)
+                                    .await
+                                {
                                     break;
                                 }
                             }
@@ -750,7 +763,37 @@ impl<T: InvokeUiSession> Remote<T> {
         });
     }
 
+    async fn dispatch_ui_burst(&mut self, burst: &mut Vec<Data>, peer: &mut Stream) -> bool {
+        let coalesced = coalesce_ui_input_burst(std::mem::take(burst));
+        let mut needs_flush = false;
+        let mut keep_open = true;
+        for d in coalesced {
+            let is_msg = matches!(d, Data::Message(_));
+            if !self.handle_msg_from_ui_inner(d, peer, true).await {
+                keep_open = false;
+                break;
+            }
+            if is_msg {
+                needs_flush = true;
+            }
+        }
+        if needs_flush && keep_open {
+            allow_err!(peer.flush().await);
+        }
+        keep_open
+    }
+
+    #[cfg(test)]
     async fn handle_msg_from_ui(&mut self, data: Data, peer: &mut Stream) -> bool {
+        self.handle_msg_from_ui_inner(data, peer, false).await
+    }
+
+    async fn handle_msg_from_ui_inner(
+        &mut self,
+        data: Data,
+        peer: &mut Stream,
+        batch_feed: bool,
+    ) -> bool {
         match data {
             Data::Close => {
                 self.send_close_reason(peer, "").await;
@@ -860,7 +903,11 @@ impl<T: InvokeUiSession> Remote<T> {
                     },
                     _ => {}
                 }
-                allow_err!(peer.send(&msg).await);
+                if batch_feed {
+                    allow_err!(peer.feed(&msg).await);
+                } else {
+                    allow_err!(peer.send(&msg).await);
+                }
             }
             Data::SendFiles((id, r#type, path, to, file_num, include_hidden, is_remote)) => {
                 log::info!("send files, is remote {}", is_remote);
@@ -1488,7 +1535,11 @@ impl<T: InvokeUiSession> Remote<T> {
             return;
         };
         let mut limited_fps = if direct {
-            min_decode_fps * 9 / 10 // 30 got 27
+            if min_decode_fps >= DEFAULT_CLIENT_FPS {
+                min_decode_fps * 19 / 20
+            } else {
+                min_decode_fps * 9 / 10 // 30 got 27
+            }
         } else {
             min_decode_fps * 4 / 5 // 30 got 24
         };
@@ -1506,17 +1557,24 @@ impl<T: InvokeUiSession> Remote<T> {
             if ctl.inactive_counter > inactive_threshold {
                 return None;
             }
-            if len > 1 && last_auto_fps > limited_fps || len > std::cmp::max(1, decode_fps / 2) {
+            let queue_trigger = if direct {
+                (decode_fps / 20).max(3)
+            } else {
+                1
+            };
+            if len > queue_trigger && last_auto_fps > limited_fps
+                || len > std::cmp::max(queue_trigger, decode_fps / 2)
+            {
                 ctl.idle_counter = 0;
                 return Some(false);
             }
-            if len <= 1 {
+            if len <= queue_trigger {
                 ctl.idle_counter += 1;
                 if ctl.idle_counter >= 2 && last_auto_fps + 3 <= limited_fps {
                     return Some(true);
                 }
             }
-            if len > 1 {
+            if len > queue_trigger {
                 ctl.idle_counter = 0;
             }
             None
@@ -1603,8 +1661,9 @@ impl<T: InvokeUiSession> Remote<T> {
         return false;
     }
 
-    async fn handle_msg_from_peer(&mut self, data: &[u8], peer: &mut Stream) -> bool {
-        if let Ok(msg_in) = Message::parse_from_bytes(&data) {
+    async fn handle_msg_from_peer(&mut self, data: BytesMut, peer: &mut Stream) -> bool {
+        let frozen = data.freeze();
+        if let Ok(msg_in) = Message::parse_from_tokio_bytes(&frozen) {
             match msg_in.union {
                 Some(message::Union::VideoFrame(vf)) => {
                     if !self.first_frame {
@@ -2970,6 +3029,50 @@ fn drain_video_queue(queue: &ArrayQueue<VideoFrame>) -> usize {
     dropped
 }
 
+fn try_coalesce_mouse_move(prev: &mut Data, next: &Data) -> bool {
+    let (Data::Message(prev_msg), Data::Message(next_msg)) = (prev, next) else {
+        return false;
+    };
+    let (
+        Some(message::Union::MouseEvent(prev_me)),
+        Some(message::Union::MouseEvent(next_me)),
+    ) = (&mut prev_msg.union, &next_msg.union)
+    else {
+        return false;
+    };
+    if prev_me.mask != next_me.mask || prev_me.modifiers != next_me.modifiers {
+        return false;
+    }
+    match prev_me.mask {
+        // Pure absolute move (MOUSE_TYPE_MOVE == 0, no buttons): latest coordinates win.
+        crate::common::input::MOUSE_TYPE_MOVE => {
+            prev_me.x = next_me.x;
+            prev_me.y = next_me.y;
+            true
+        }
+        // Pure relative move (MOUSE_TYPE_MOVE_RELATIVE == 5, no buttons): accumulate delta.
+        crate::common::input::MOUSE_TYPE_MOVE_RELATIVE => {
+            prev_me.x = prev_me.x.saturating_add(next_me.x);
+            prev_me.y = prev_me.y.saturating_add(next_me.y);
+            true
+        }
+        _ => false,
+    }
+}
+
+fn coalesce_ui_input_burst(events: Vec<Data>) -> Vec<Data> {
+    let mut out = Vec::with_capacity(events.len());
+    for ev in events {
+        if let Some(last) = out.last_mut() {
+            if try_coalesce_mouse_move(last, &ev) {
+                continue;
+            }
+        }
+        out.push(ev);
+    }
+    out
+}
+
 #[derive(Debug, Default)]
 struct FpsControl {
     refresh_times: usize,
@@ -3146,6 +3249,97 @@ mod tests {
         let msg = Message::parse_from_bytes(&bytes).unwrap();
         assert_eq!(msg.misc().option().custom_fps, 144);
     }
+
+    #[tokio::test]
+    async fn fps_control_direct_lan_tolerates_144_fps_bursts() {
+        let (mut remote, mut peer, mut far) = remote_and_peer().await;
+        let (video_sender, _video_receiver) = std::sync::mpsc::channel();
+        let queue = Arc::new(RwLock::new(ArrayQueue::new(LOW_LATENCY_VIDEO_QUEUE_SIZE)));
+        remote.video_threads.insert(
+            0,
+            VideoThread {
+                video_queue: queue.clone(),
+                video_sender,
+                decode_fps: Arc::new(RwLock::new(Some(144))),
+                frame_count: Default::default(),
+                discard_queue: Default::default(),
+                fps_control: Default::default(),
+            },
+        );
+        let msg = remote.handler.lc.write().unwrap().set_custom_fps(144, false);
+        remote
+            .handle_msg_from_ui(Data::Message(msg), &mut peer)
+            .await;
+        let _ = timeout(1000, far.next()).await.unwrap().unwrap().unwrap();
+        remote.last_auto_fps = Some(144);
+
+        // Push a 3-frame coalesced burst (< direct-LAN trigger (144/20).max(3) = 7).
+        for _ in 0..3 {
+            queue.read().unwrap().push(VideoFrame::new()).unwrap();
+        }
+        remote
+            .fps_control(true, HashMap::from([(0, 144)]), &mut peer)
+            .await;
+        assert_eq!(remote.last_auto_fps, Some(144));
+        assert!(
+            timeout(100, far.next()).await.is_err(),
+            "direct LAN should not throttle 144 FPS on a 3-frame burst"
+        );
+    }
+
+    #[tokio::test]
+    async fn dispatch_ui_burst_coalesces_moves_and_flushes_in_order() {
+        let (mut remote, mut peer, mut far) = remote_and_peer().await;
+        let make_mouse = |mask: i32, x: i32, y: i32| {
+            let mut m = Message::new();
+            m.set_mouse_event(MouseEvent {
+                mask,
+                x,
+                y,
+                ..Default::default()
+            });
+            Data::Message(m)
+        };
+        let mut burst = vec![
+            make_mouse(crate::common::input::MOUSE_TYPE_MOVE, 10, 20),
+            make_mouse(crate::common::input::MOUSE_TYPE_MOVE, 30, 40),
+            make_mouse(crate::common::input::MOUSE_TYPE_MOVE, 50, 60),
+            make_mouse(
+                (crate::common::input::MOUSE_BUTTON_LEFT << 3)
+                    | crate::common::input::MOUSE_TYPE_DOWN,
+                50,
+                60,
+            ),
+            make_mouse(crate::common::input::MOUSE_TYPE_MOVE_RELATIVE, 4, -2),
+            make_mouse(crate::common::input::MOUSE_TYPE_MOVE_RELATIVE, 6, 5),
+        ];
+        assert!(remote.dispatch_ui_burst(&mut burst, &mut peer).await);
+
+        let mut received = Vec::new();
+        for _ in 0..3 {
+            let bytes = timeout(1000, far.next())
+                .await
+                .expect("expected batched message")
+                .unwrap()
+                .unwrap();
+            let msg = Message::parse_from_tokio_bytes(&bytes.freeze()).unwrap();
+            let me = msg.mouse_event();
+            received.push((me.mask, me.x, me.y));
+        }
+        assert_eq!(
+            received,
+            vec![
+                (crate::common::input::MOUSE_TYPE_MOVE, 50, 60),
+                (
+                    (crate::common::input::MOUSE_BUTTON_LEFT << 3)
+                        | crate::common::input::MOUSE_TYPE_DOWN,
+                    50,
+                    60
+                ),
+                (crate::common::input::MOUSE_TYPE_MOVE_RELATIVE, 10, 3),
+            ]
+        );
+    }
 }
 
 #[cfg(test)]
@@ -3162,6 +3356,137 @@ mod video_queue_tests {
         }
         assert_eq!(drain_video_queue(&queue), 5);
         assert!(queue.is_empty());
+    }
+
+    #[test]
+    fn coalesce_ui_input_burst_preserves_modifiers_and_non_moves() {
+        use hbb_common::protobuf::EnumOrUnknown;
+        let make = |mask: i32, x: i32, y: i32, mods: Vec<ControlKey>| {
+            let mut m = Message::new();
+            m.set_mouse_event(MouseEvent {
+                mask,
+                x,
+                y,
+                modifiers: mods.into_iter().map(EnumOrUnknown::new).collect(),
+                ..Default::default()
+            });
+            Data::Message(m)
+        };
+        let events = vec![
+            make(0, 1, 2, vec![]),
+            make(0, 3, 4, vec![]),
+            make(0, 5, 6, vec![ControlKey::Shift]),
+            make(0, 7, 8, vec![ControlKey::Shift]),
+            make(crate::common::input::MOUSE_TYPE_WHEEL, 0, 120, vec![]),
+            make(crate::common::input::MOUSE_TYPE_WHEEL, 0, 120, vec![]),
+        ];
+        let out = coalesce_ui_input_burst(events);
+        assert_eq!(out.len(), 4);
+        let coords: Vec<(i32, i32, i32)> = out
+            .iter()
+            .map(|d| match d {
+                Data::Message(m) => {
+                    let me = m.mouse_event();
+                    (me.mask, me.x, me.y)
+                }
+                _ => unreachable!(),
+            })
+            .collect();
+        assert_eq!(
+            coords,
+            vec![
+                (0, 3, 4),
+                (0, 7, 8),
+                (crate::common::input::MOUSE_TYPE_WHEEL, 0, 120),
+                (crate::common::input::MOUSE_TYPE_WHEEL, 0, 120),
+            ]
+        );
+    }
+
+    #[test]
+    fn zero_copy_parse_from_tokio_bytes_slices_buffer_without_copy() {
+        let mut frame = EncodedVideoFrame::new();
+        frame.data = vec![0xABu8; 256 * 1024].into();
+        frame.key = true;
+        let mut frames = EncodedVideoFrames::new();
+        frames.frames.push(frame);
+        let mut vf = VideoFrame::new();
+        vf.set_h265s(frames);
+        let mut msg = Message::new();
+        msg.set_video_frame(vf);
+
+        let raw = BytesMut::from(msg.write_to_bytes().unwrap().as_slice());
+        let frozen = raw.freeze();
+        let base_start = frozen.as_ptr() as usize;
+        let base_end = base_start + frozen.len();
+
+        let parsed = Message::parse_from_tokio_bytes(&frozen).unwrap();
+        let payload = &parsed.video_frame().h265s().frames[0].data;
+        let payload_ptr = payload.as_ptr() as usize;
+        assert_eq!(payload.len(), 256 * 1024);
+        assert!(
+            payload_ptr >= base_start && payload_ptr + payload.len() <= base_end,
+            "parse_from_tokio_bytes should slice directly into the received Bytes buffer"
+        );
+    }
+
+    #[test]
+    #[ignore = "microbenchmark: run with --release -- --ignored --nocapture"]
+    fn bench_protobuf_receive_parse_ab() {
+        use std::hint::black_box;
+
+        // 1) 256 KB 4K VideoFrame
+        let mut vf_frame = EncodedVideoFrame::new();
+        vf_frame.data = vec![0x5Au8; 256 * 1024].into();
+        vf_frame.key = true;
+        let mut vf_frames = EncodedVideoFrames::new();
+        vf_frames.frames.push(vf_frame);
+        let mut vf = VideoFrame::new();
+        vf.set_h265s(vf_frames);
+        let mut vf_msg = Message::new();
+        vf_msg.set_video_frame(vf);
+        let vf_bytes = hbb_common::bytes::Bytes::from(vf_msg.write_to_bytes().unwrap());
+
+        // 2) 512 KB FileTransferBlock
+        let mut blk = FileTransferBlock::new();
+        blk.id = 1;
+        blk.file_num = 0;
+        blk.data = vec![0x3Cu8; 512 * 1024].into();
+        let mut fr = FileResponse::new();
+        fr.set_block(blk);
+        let mut file_msg = Message::new();
+        file_msg.set_file_response(fr);
+        let file_bytes = hbb_common::bytes::Bytes::from(file_msg.write_to_bytes().unwrap());
+
+        for (label, payload, iters) in [
+            ("256KB_4K_VideoFrame", &vf_bytes, 4_000usize),
+            ("512KB_FileTransferBlock", &file_bytes, 2_000usize),
+        ] {
+            let slice = payload.as_ref();
+            let t0 = Instant::now();
+            for _ in 0..iters {
+                let m = Message::parse_from_bytes(black_box(slice)).unwrap();
+                black_box(m);
+            }
+            let old_dt = t0.elapsed();
+
+            let t1 = Instant::now();
+            for _ in 0..iters {
+                let m = Message::parse_from_tokio_bytes(black_box(payload)).unwrap();
+                black_box(m);
+            }
+            let new_dt = t1.elapsed();
+
+            let total_gb = (payload.len() * iters) as f64 / (1024.0 * 1024.0 * 1024.0);
+            let old_us = old_dt.as_secs_f64() * 1e6 / iters as f64;
+            let new_us = new_dt.as_secs_f64() * 1e6 / iters as f64;
+            println!(
+                "BENCH parse {label} ({iters}x): parse_from_bytes={old_us:.2} us ({:.2} GB/s) vs parse_from_tokio_bytes={new_us:.2} us ({:.2} GB/s), speedup={:.1}x",
+                total_gb / old_dt.as_secs_f64(),
+                total_gb / new_dt.as_secs_f64(),
+                old_us / new_us.max(1e-9),
+            );
+        }
     }
 }
 
