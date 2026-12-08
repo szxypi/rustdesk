@@ -8,7 +8,7 @@ use hbb_common::log;
 use hbb_common::ResultType;
 use base::message_proto::{Chroma, EncodedVideoFrame, EncodedVideoFrames, VideoFrame};
 
-use crate::codec::{base_bitrate, codec_thread_num, EncoderApi};
+use crate::codec::{codec_thread_num, target_bitrate, EncoderApi};
 use crate::{EncodeInput, EncodeYuvFormat, GoogleImage, Pixfmt, STRIDE_ALIGN};
 
 use super::vpx::{vp8e_enc_control_id::*, vpx_codec_err_t::*, *};
@@ -81,10 +81,10 @@ impl EncoderApi for VpxEncoder {
                 c.g_timebase.den = 1000; // Output timestamp precision
                 c.g_lag_in_frames = 0; // Zero lookahead for low-latency streaming
                 c.rc_undershoot_pct = 95;
-                c.rc_overshoot_pct = 50;
+                c.rc_overshoot_pct = 40;
                 c.rc_buf_initial_sz = 300;
-                c.rc_buf_optimal_sz = 400;
-                c.rc_buf_sz = 600;
+                c.rc_buf_optimal_sz = 350;
+                c.rc_buf_sz = 500;
                 // Disable internal encoder frame-dropping to prevent micro-stutters on 2K/4K LAN.
                 c.rc_dropframe_thresh = 0;
                 c.g_threads = codec_thread_num(64) as _;
@@ -99,7 +99,7 @@ impl EncoderApi for VpxEncoder {
                     c.kf_mode = vpx_kf_mode::VPX_KF_DISABLED; // reduce bandwidth a lot
                 }
 
-                let (q_min, q_max) = Self::calc_q_values(config.quality);
+                let (q_min, q_max) = Self::calc_q_values(config.quality, i444);
                 c.rc_min_quantizer = q_min;
                 c.rc_max_quantizer = q_max;
                 c.rc_target_bitrate =
@@ -229,7 +229,7 @@ impl EncoderApi for VpxEncoder {
 
     fn set_quality(&mut self, ratio: f32) -> ResultType<()> {
         let mut c = unsafe { *self.ctx.config.enc.to_owned() };
-        let (q_min, q_max) = Self::calc_q_values(ratio);
+        let (q_min, q_max) = Self::calc_q_values(ratio, self.i444);
         c.rc_min_quantizer = q_min;
         c.rc_max_quantizer = q_max;
         c.rc_target_bitrate = Self::bitrate(self.width as _, self.height as _, ratio);
@@ -339,18 +339,20 @@ impl VpxEncoder {
     }
 
     fn bitrate(width: u32, height: u32, ratio: f32) -> u32 {
-        let bitrate = base_bitrate(width, height) as f32;
-        (bitrate * ratio) as u32
+        target_bitrate(width, height, ratio)
     }
 
     #[inline]
-    fn calc_q_values(ratio: f32) -> (u32, u32) {
+    fn calc_q_values(ratio: f32, i444: bool) -> (u32, u32) {
         let b = (ratio * 100.0) as u32;
         let b = std::cmp::min(b, 200);
-        let q_min1 = 36;
-        let q_min2 = 0;
-        let q_max1 = 56;
-        let q_max2 = 37;
+        // Lower min quantizer floor so crisp 1px desktop text utilizes available bandwidth
+        // while keeping max quantizer aligned with CBR rate control inside 50 Mbps.
+        let (q_min1, q_min2, q_max1, q_max2) = if i444 {
+            (16, 2, 52, 34)
+        } else {
+            (20, 4, 54, 35)
+        };
 
         let t = b as f32 / 200.0;
 
@@ -361,6 +363,24 @@ impl VpxEncoder {
         q_max = q_max.clamp(q_max2, q_max1);
 
         (q_min, q_max)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn apply_legacy_rate_control_for_test(&mut self, width: u32, height: u32, ratio: f32) {
+        let mut c = unsafe { *self.ctx.config.enc.to_owned() };
+        let b = std::cmp::min((ratio * 100.0) as u32, 200);
+        let t = b as f32 / 200.0;
+        c.rc_min_quantizer = (((1.0 - t) * 36.0).round() as u32).clamp(0, 36);
+        c.rc_max_quantizer = (((1.0 - t) * 56.0 + t * 37.0).round() as u32).clamp(37, 56);
+        c.rc_overshoot_pct = 50;
+        c.rc_buf_initial_sz = 300;
+        c.rc_buf_optimal_sz = 400;
+        c.rc_buf_sz = 600;
+        c.rc_target_bitrate = (crate::codec::base_bitrate(width, height) as f32 * ratio) as u32;
+        unsafe {
+            vpx_codec_enc_config_set(&mut self.ctx, &c);
+            vpx_codec_control_(&mut self.ctx, VP9E_SET_DISABLE_OVERSHOOT_MAXQ_CBR as _, 0 as c_int);
+        }
     }
 
     fn get_yuvfmt(width: u32, height: u32, i444: bool) -> EncodeYuvFormat {

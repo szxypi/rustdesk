@@ -977,6 +977,20 @@ pub fn allow_d3d_render() -> bool {
 pub const BR_BEST: f32 = 2.0;
 pub const BR_BALANCED: f32 = 0.67;
 pub const BR_SPEED: f32 = 0.5;
+/// Standard preset ceiling (50 Mbps) to maximize 2K/4K fidelity without overflowing 50 Mbps links.
+pub const MAX_STANDARD_BITRATE_KBPS: u32 = 50_000;
+
+#[inline]
+pub fn target_bitrate(width: u32, height: u32, ratio: f32) -> u32 {
+    let raw = (base_bitrate(width, height) as f32 * ratio)
+        .round()
+        .max(1.0) as u32;
+    if ratio <= BR_BEST {
+        raw.min(MAX_STANDARD_BITRATE_KBPS)
+    } else {
+        raw
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum Quality {
@@ -1267,15 +1281,18 @@ mod tests {
         assert_eq!(Quality::Balanced.ratio(), BR_BALANCED);
         assert_eq!(Quality::Best.ratio(), BR_BEST);
 
-        // 4K UHD balanced ~16 Mbps, best ~48 Mbps
-        let br_4k = base_bitrate(3840, 2160) as f32;
-        assert!((br_4k * Quality::Balanced.ratio()) as u32 >= 15_000);
-        assert!((br_4k * Quality::Best.ratio()) as u32 >= 45_000);
+        // 4K UHD balanced ~16 Mbps, best 48 Mbps (within 50 Mbps budget)
+        assert_eq!(target_bitrate(3840, 2160, Quality::Balanced.ratio()), 16_080);
+        assert_eq!(target_bitrate(3840, 2160, Quality::Best.ratio()), 48_000);
+        // 8K standard preset is capped cleanly to the 50 Mbps envelope.
+        assert_eq!(
+            target_bitrate(7680, 4320, Quality::Best.ratio()),
+            MAX_STANDARD_BITRATE_KBPS
+        );
 
-        // 2K QHD balanced ~8 Mbps, best ~24 Mbps
-        let br_2k = base_bitrate(2560, 1440) as f32;
-        assert!((br_2k * Quality::Balanced.ratio()) as u32 >= 7_500);
-        assert!((br_2k * Quality::Best.ratio()) as u32 >= 22_000);
+        // 2K QHD balanced ~8 Mbps, best 24 Mbps
+        assert_eq!(target_bitrate(2560, 1440, Quality::Balanced.ratio()), 8_040);
+        assert_eq!(target_bitrate(2560, 1440, Quality::Best.ratio()), 24_000);
     }
 
     #[test]
@@ -1468,5 +1485,190 @@ mod tests {
         assert_eq!(chroma2, Some(Chroma::I444));
         assert_eq!(rgb2.raw.len(), w * h * 4);
         assert!(rgb2.raw.iter().any(|&b| b != 0));
+    }
+
+    #[cfg(not(target_os = "ios"))]
+    #[test]
+    #[ignore = "microbenchmark: run with --release -- --ignored --nocapture"]
+    fn bench_50mbps_quality_psnr_ab() {
+        use crate::{convert_to_yuv, ImageFormat, PixelBuffer};
+        use std::time::Instant;
+
+        // High-contrast desktop frame: sharp 1px text-like grids + colored syntax lines + gradient + moving window.
+        fn make_desktop_bgra(w: usize, h: usize, frame_idx: usize) -> Vec<u8> {
+            let mut bgra = vec![0u8; w * h * 4];
+            for y in 0..h {
+                let is_text_band = (y % 24) >= 4 && (y % 24) <= 16;
+                let grad = ((y * 255) / h.max(1)) as u8;
+                for x in 0..w {
+                    let idx = (y * w + x) * 4;
+                    let (mut b, mut g, mut r) = (242u8, 244u8, 246u8);
+                    if x < w / 3 {
+                        // Smooth gradient wallpaper strip
+                        b = grad;
+                        g = ((x * 255) / (w / 3).max(1)) as u8;
+                        r = 255u8.saturating_sub(grad / 2);
+                    } else if is_text_band && (x % 9 == 1 || x % 9 == 4 || (y % 3 == 0 && x % 9 < 6)) {
+                        // Crisp 1px colored/dark text-like strokes (stresses 4:2:0 vs 4:4:4 & Q floor)
+                        match (y / 24) % 3 {
+                            0 => { r = 20; g = 24; b = 30; }
+                            1 => { r = 200; g = 35; b = 45; }
+                            _ => { r = 20; g = 130; b = 60; }
+                        }
+                    }
+                    bgra[idx] = b;
+                    bgra[idx + 1] = g;
+                    bgra[idx + 2] = r;
+                    bgra[idx + 3] = 255;
+                }
+            }
+            // Moving high-contrast terminal/editor box
+            let bw = (w / 4).min(640);
+            let bh = (h / 4).min(360);
+            let x0 = (frame_idx * 41) % (w - bw);
+            let y0 = (frame_idx * 29) % (h - bh);
+            for y in y0..y0 + bh {
+                for x in x0..x0 + bw {
+                    let idx = (y * w + x) * 4;
+                    let glyph = ((x - x0) % 7 == 1 || (y - y0) % 14 == 2) && ((x + y) % 3 != 0);
+                    if glyph {
+                        bgra[idx] = 250;
+                        bgra[idx + 1] = 220;
+                        bgra[idx + 2] = 70;
+                    } else {
+                        bgra[idx] = 34;
+                        bgra[idx + 1] = 26;
+                        bgra[idx + 2] = 22;
+                    }
+                    bgra[idx + 3] = 255;
+                }
+            }
+            bgra
+        }
+
+        fn rgb_psnr_db(src_bgra: &[u8], dec_argb: &[u8]) -> f64 {
+            let mut mse_sum = 0.0f64;
+            let pixels = src_bgra.len() / 4;
+            for i in 0..pixels {
+                let o = i * 4;
+                // Both libyuv ARGB/BGRA layout on little-endian are [B, G, R, A].
+                for c in 0..3 {
+                    let d = src_bgra[o + c] as f64 - dec_argb[o + c] as f64;
+                    mse_sum += d * d;
+                }
+            }
+            let mse = mse_sum / (pixels as f64 * 3.0);
+            if mse <= 1e-12 {
+                99.99
+            } else {
+                10.0 * (255.0f64 * 255.0 / mse).log10()
+            }
+        }
+
+        for (res_label, w, h, frames) in [("2K", 2560usize, 1440usize, 30usize), ("4K", 3840usize, 2160usize, 24usize)] {
+            let raw_frames: Vec<Vec<u8>> = (0..frames).map(|i| make_desktop_bgra(w, h, i)).collect();
+            let fps_ref = 60.0f64;
+
+            for (mode, codec_fmt, i444, old_ratio, new_ratio) in [
+                ("VP9_I420_Balanced", CodecFormat::VP9, false, BR_BALANCED, BR_BALANCED),
+                ("VP9_I420_Best", CodecFormat::VP9, false, BR_BEST, BR_BEST),
+                ("VP9_I444_Best", CodecFormat::VP9, true, BR_BEST, BR_BEST),
+                ("AV1_I420_Balanced", CodecFormat::AV1, false, BR_BALANCED, BR_BALANCED),
+                ("AV1_I444_Best", CodecFormat::AV1, true, BR_BEST, BR_BEST),
+            ] {
+                let make_enc = |ratio: f32, legacy: bool| -> Box<dyn EncoderApi> {
+                    match codec_fmt {
+                        CodecFormat::VP9 => {
+                            let mut enc = VpxEncoder::new(
+                                EncoderCfg::VPX(VpxEncoderConfig {
+                                    width: w as _,
+                                    height: h as _,
+                                    quality: ratio,
+                                    codec: VpxVideoCodecId::VP9,
+                                    keyframe_interval: None,
+                                }),
+                                i444,
+                            )
+                            .unwrap();
+                            if legacy {
+                                enc.apply_legacy_rate_control_for_test(w as _, h as _, ratio);
+                            }
+                            Box::new(enc)
+                        }
+                        CodecFormat::AV1 => {
+                            let mut enc = AomEncoder::new(
+                                EncoderCfg::AOM(AomEncoderConfig {
+                                    width: w as _,
+                                    height: h as _,
+                                    quality: ratio,
+                                    keyframe_interval: None,
+                                }),
+                                i444,
+                            )
+                            .unwrap();
+                            if legacy {
+                                enc.apply_legacy_rate_control_for_test(w as _, h as _, ratio);
+                            }
+                            Box::new(enc)
+                        }
+                        _ => unreachable!(),
+                    }
+                };
+
+                let run_pass = |ratio: f32, legacy: bool| -> (f64, f64, f64, f64) {
+                    let mut enc = make_enc(ratio, legacy);
+                    let mut dec = Decoder::new(codec_fmt, None);
+                    let yuvfmt = enc.yuvfmt();
+                    let mut yuv = Vec::new();
+                    let mut mid = Vec::new();
+                    let mut rgb = ImageRgb::new(ImageFormat::ARGB, 1);
+                    let mut tex = ImageTexture::default();
+                    let mut pixbuf = true;
+                    let mut chroma = None;
+                    let mut total_bytes = 0usize;
+                    let mut enc_time = std::time::Duration::ZERO;
+                    let mut dec_time = std::time::Duration::ZERO;
+                    let mut psnr_sum = 0.0f64;
+
+                    for (i, bgra) in raw_frames.iter().enumerate() {
+                        let pb = PixelBuffer::new(bgra, crate::Pixfmt::BGRA, w, h);
+                        convert_to_yuv(&pb, yuvfmt.clone(), &mut yuv, &mut mid).unwrap();
+                        let t0 = Instant::now();
+                        let vf = enc
+                            .encode_to_message(EncodeInput::YUV(&yuv), (i * 16) as i64)
+                            .unwrap();
+                        enc_time += t0.elapsed();
+                        let union = vf.union.as_ref().unwrap();
+                        match union {
+                            video_frame::Union::Vp9s(v) => {
+                                total_bytes += v.frames.iter().map(|f| f.data.len()).sum::<usize>();
+                            }
+                            video_frame::Union::Av1s(v) => {
+                                total_bytes += v.frames.iter().map(|f| f.data.len()).sum::<usize>();
+                            }
+                            _ => {}
+                        }
+                        let t1 = Instant::now();
+                        assert!(dec
+                            .handle_video_frame(union, &mut rgb, &mut tex, &mut pixbuf, &mut chroma)
+                            .unwrap());
+                        dec_time += t1.elapsed();
+                        psnr_sum += rgb_psnr_db(bgra, &rgb.raw);
+                    }
+                    let kbps = (total_bytes as f64 * 8.0 / 1000.0) / (frames as f64 / fps_ref);
+                    let psnr = psnr_sum / frames as f64;
+                    let enc_ms = enc_time.as_secs_f64() * 1e3 / frames as f64;
+                    let dec_ms = dec_time.as_secs_f64() * 1e3 / frames as f64;
+                    (psnr, kbps, enc_ms, dec_ms)
+                };
+
+                let (old_psnr, old_kbps, old_enc, old_dec) = run_pass(old_ratio, true);
+                let (new_psnr, new_kbps, new_enc, new_dec) = run_pass(new_ratio, false);
+                println!(
+                    "BENCH 50M {res_label} {mode}: PSNR {old_psnr:.2}dB -> {new_psnr:.2}dB ({:+.2}dB) | kbps {old_kbps:.0} -> {new_kbps:.0} | enc {old_enc:.2}ms -> {new_enc:.2}ms | dec {old_dec:.2}ms -> {new_dec:.2}ms",
+                    new_psnr - old_psnr
+                );
+            }
+        }
     }
 }

@@ -6,7 +6,7 @@
 
 include!(concat!(env!("OUT_DIR"), "/aom_ffi.rs"));
 
-use crate::codec::{base_bitrate, codec_thread_num};
+use crate::codec::{codec_thread_num, target_bitrate};
 use crate::{codec::EncoderApi, EncodeFrame, STRIDE_ALIGN};
 use crate::{common::GoogleImage, generate_call_macro, generate_call_ptr_macro, Error, Result};
 use crate::{EncodeInput, EncodeYuvFormat, Pixfmt};
@@ -113,15 +113,15 @@ mod webrtc {
         } else {
             c.kf_mode = aom_kf_mode::AOM_KF_DISABLED;
         }
-        let (q_min, q_max) = AomEncoder::calc_q_values(cfg.quality);
+        let (q_min, q_max) = AomEncoder::calc_q_values(cfg.quality, i444);
         c.rc_min_quantizer = q_min;
         c.rc_max_quantizer = q_max;
         c.rc_target_bitrate = AomEncoder::bitrate(cfg.width as _, cfg.height as _, cfg.quality);
         c.rc_undershoot_pct = 50;
-        c.rc_overshoot_pct = 50;
-        c.rc_buf_initial_sz = 400;
-        c.rc_buf_optimal_sz = 400;
-        c.rc_buf_sz = 600;
+        c.rc_overshoot_pct = 40;
+        c.rc_buf_initial_sz = 350;
+        c.rc_buf_optimal_sz = 350;
+        c.rc_buf_sz = 500;
         c.g_usage = kUsageProfile;
         c.g_error_resilient = 0;
         // Low-latency settings.
@@ -162,7 +162,7 @@ mod webrtc {
         call_ctl!(ctx, AV1E_SET_ENABLE_ORDER_HINT, 0);
         // Keep AQ_MODE=3 (cyclic refresh) and PALETTE=1: improves both screen-content speed & decode efficiency.
         call_ctl!(ctx, AV1E_SET_AQ_MODE, 3);
-        call_ctl!(ctx, AOME_SET_MAX_INTRA_BITRATE_PCT, 300);
+        call_ctl!(ctx, AOME_SET_MAX_INTRA_BITRATE_PCT, 280);
         call_ctl!(ctx, AV1E_SET_COEFF_COST_UPD_FREQ, 3);
         call_ctl!(ctx, AV1E_SET_MODE_COST_UPD_FREQ, 3);
         call_ctl!(ctx, AV1E_SET_MV_COST_UPD_FREQ, 3);
@@ -272,7 +272,7 @@ impl EncoderApi for AomEncoder {
 
     fn set_quality(&mut self, ratio: f32) -> ResultType<()> {
         let mut c = unsafe { *self.ctx.config.enc.to_owned() };
-        let (q_min, q_max) = Self::calc_q_values(ratio);
+        let (q_min, q_max) = Self::calc_q_values(ratio, self.i444);
         c.rc_min_quantizer = q_min;
         c.rc_max_quantizer = q_max;
         c.rc_target_bitrate = Self::bitrate(self.width as _, self.height as _, ratio);
@@ -359,18 +359,18 @@ impl AomEncoder {
     }
 
     fn bitrate(width: u32, height: u32, ratio: f32) -> u32 {
-        let bitrate = base_bitrate(width, height) as f32;
-        (bitrate * ratio) as u32
+        target_bitrate(width, height, ratio)
     }
 
     #[inline]
-    fn calc_q_values(ratio: f32) -> (u32, u32) {
+    fn calc_q_values(ratio: f32, i444: bool) -> (u32, u32) {
         let b = (ratio * 100.0) as u32;
         let b = std::cmp::min(b, 200);
-        let q_min1 = 24;
-        let q_min2 = 5;
-        let q_max1 = 45;
-        let q_max2 = 25;
+        let (q_min1, q_min2, q_max1, q_max2) = if i444 {
+            (14, 2, 42, 22)
+        } else {
+            (18, 4, 44, 24)
+        };
 
         let t = b as f32 / 200.0;
 
@@ -381,6 +381,28 @@ impl AomEncoder {
         q_max = q_max.clamp(q_max2, q_max1);
 
         (q_min, q_max)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn apply_legacy_rate_control_for_test(&mut self, width: u32, height: u32, ratio: f32) {
+        let mut c = unsafe { *self.ctx.config.enc.to_owned() };
+        let b = std::cmp::min((ratio * 100.0) as u32, 200);
+        let t = b as f32 / 200.0;
+        c.rc_min_quantizer = (((1.0 - t) * 24.0 + t * 5.0).round() as u32).clamp(5, 24);
+        c.rc_max_quantizer = (((1.0 - t) * 45.0 + t * 25.0).round() as u32).clamp(25, 45);
+        c.rc_overshoot_pct = 50;
+        c.rc_buf_initial_sz = 400;
+        c.rc_buf_optimal_sz = 400;
+        c.rc_buf_sz = 600;
+        c.rc_target_bitrate = (crate::codec::base_bitrate(width, height) as f32 * ratio) as u32;
+        unsafe {
+            aom_codec_enc_config_set(&mut self.ctx, &c);
+            aom_codec_control(
+                &mut self.ctx,
+                aome_enc_control_id::AOME_SET_MAX_INTRA_BITRATE_PCT as i32,
+                300 as std::os::raw::c_uint,
+            );
+        }
     }
 
     fn get_yuvfmt(width: u32, height: u32, i444: bool) -> EncodeYuvFormat {
