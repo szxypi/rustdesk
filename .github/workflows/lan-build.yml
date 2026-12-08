@@ -344,6 +344,7 @@ jobs:
             unzip \
             wayland-protocols \
             wget \
+            xvfb \
             xz-utils
           sudo apt-get remove -y libopus-dev || true
 
@@ -394,7 +395,7 @@ jobs:
       - name: Run Rust unit tests (Linux)
         if: ${{ github.event_name != 'workflow_dispatch' || inputs.run-tests }}
         run: |
-          cargo test --locked --lib --features hwcodec,flutter,unix-file-copy-paste
+          xvfb-run -a cargo test --locked --lib --features hwcodec,flutter,unix-file-copy-paste
 
       - name: Install Flutter SDK
         uses: subosito/flutter-action@1a449444c387b1966244ae4d4f8c696479add0b2 # v2
