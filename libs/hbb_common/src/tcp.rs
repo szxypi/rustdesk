@@ -1,6 +1,12 @@
-use crate::{bail, bytes_codec::BytesCodec, ResultType, config::Socks5Server, proxy::Proxy};
+use crate::{
+    bail,
+    bytes_codec::{frame_header_len, write_frame_header, BytesCodec},
+    config::Socks5Server,
+    proxy::Proxy,
+    ResultType,
+};
 use anyhow::Context as AnyhowCtx;
-use bytes::{BufMut, Bytes, BytesMut};
+use bytes::{Buf, BufMut, Bytes, BytesMut};
 use futures::{SinkExt, StreamExt};
 use protobuf::Message;
 use sodiumoxide::crypto::{
@@ -20,6 +26,12 @@ use tokio::{
 };
 use tokio_socks::IntoTargetAddr;
 use tokio_util::codec::Framed;
+
+/// Initial read/write buffer capacity for Framed TCP streams (512 KiB).
+/// Avoids repeated small 8 KiB reads/reallocations for 2K/4K frames and file chunks.
+pub const FRAMED_BUFFER_CAPACITY: usize = 512 * 1024;
+/// Flush automatically when batched `feed()` writes accumulate >= 1 MiB.
+const WRITE_FLUSH_HIGH_WATER_BYTES: usize = 1024 * 1024;
 
 pub trait TcpStreamTrait: AsyncRead + AsyncWrite + Unpin {}
 pub struct DynTcpStream(pub Box<dyn TcpStreamTrait + Send + Sync>);
@@ -138,7 +150,11 @@ impl FramedStream {
                     stream.set_nodelay(true).ok();
                     let addr = stream.local_addr()?;
                     return Ok(Self(
-                        Framed::new(DynTcpStream(Box::new(stream)), BytesCodec::new()),
+                        Framed::with_capacity(
+                            DynTcpStream(Box::new(stream)),
+                            BytesCodec::new(),
+                            FRAMED_BUFFER_CAPACITY,
+                        ),
                         addr,
                         None,
                         0,
@@ -177,7 +193,11 @@ impl FramedStream {
 
     pub fn from(stream: impl TcpStreamTrait + Send + Sync + 'static, addr: SocketAddr) -> Self {
         Self(
-            Framed::new(DynTcpStream(Box::new(stream)), BytesCodec::new()),
+            Framed::with_capacity(
+                DynTcpStream(Box::new(stream)),
+                BytesCodec::new(),
+                FRAMED_BUFFER_CAPACITY,
+            ),
             addr,
             None,
             0,
@@ -193,19 +213,129 @@ impl FramedStream {
         self.2.is_some()
     }
 
+    /// Encode and encrypt `msg` directly into the Framed write buffer without flushing.
+    /// Zero intermediate protobuf/ciphertext Vec allocations; call `flush()` to transmit.
+    #[inline]
+    pub async fn feed(&mut self, msg: &impl Message) -> ResultType<()> {
+        let plain_len = msg.compute_size() as usize;
+        let is_raw = self.0.codec().is_raw();
+        if is_raw {
+            let buf = self.0.write_buffer_mut();
+            let rollback_len = buf.len();
+            buf.reserve(plain_len);
+            if let Err(err) = msg.write_to_writer(&mut buf.writer()) {
+                buf.truncate(rollback_len);
+                return Err(err.into());
+            }
+        } else if let Some(key) = self.2.as_mut() {
+            let cipher_len = plain_len
+                .checked_add(secretbox::MACBYTES)
+                .ok_or_else(|| Error::new(ErrorKind::InvalidInput, "Overflow"))?;
+            let header_len = frame_header_len(cipher_len)?;
+            let buf = self.0.write_buffer_mut();
+            let rollback_len = buf.len();
+            buf.reserve(header_len + cipher_len);
+            write_frame_header(cipher_len, buf)?;
+            let tag_pos = buf.len();
+            buf.put_bytes(0, secretbox::MACBYTES);
+            let payload_pos = buf.len();
+            if let Err(err) = msg.write_to_writer(&mut buf.writer()) {
+                buf.truncate(rollback_len);
+                return Err(err.into());
+            }
+            if buf.len() - payload_pos != plain_len {
+                buf.truncate(rollback_len);
+                bail!("protobuf serialized length mismatch");
+            }
+            let tag = key.seal_in_place(&mut buf[payload_pos..]);
+            buf[tag_pos..payload_pos].copy_from_slice(&tag.0);
+        } else {
+            let header_len = frame_header_len(plain_len)?;
+            let buf = self.0.write_buffer_mut();
+            let rollback_len = buf.len();
+            buf.reserve(header_len + plain_len);
+            write_frame_header(plain_len, buf)?;
+            let payload_pos = buf.len();
+            if let Err(err) = msg.write_to_writer(&mut buf.writer()) {
+                buf.truncate(rollback_len);
+                return Err(err.into());
+            }
+            if buf.len() - payload_pos != plain_len {
+                buf.truncate(rollback_len);
+                bail!("protobuf serialized length mismatch");
+            }
+        }
+        if self.0.write_buffer().len() >= WRITE_FLUSH_HIGH_WATER_BYTES {
+            self.flush().await?;
+        }
+        Ok(())
+    }
+
+    /// Frame and encrypt raw bytes directly into the Framed write buffer without flushing.
+    #[inline]
+    pub async fn feed_raw_slice(&mut self, msg: &[u8]) -> ResultType<()> {
+        let is_raw = self.0.codec().is_raw();
+        if is_raw {
+            let buf = self.0.write_buffer_mut();
+            buf.reserve(msg.len());
+            buf.put_slice(msg);
+        } else if let Some(key) = self.2.as_mut() {
+            let cipher_len = msg
+                .len()
+                .checked_add(secretbox::MACBYTES)
+                .ok_or_else(|| Error::new(ErrorKind::InvalidInput, "Overflow"))?;
+            let header_len = frame_header_len(cipher_len)?;
+            let buf = self.0.write_buffer_mut();
+            buf.reserve(header_len + cipher_len);
+            write_frame_header(cipher_len, buf)?;
+            let tag_pos = buf.len();
+            buf.put_bytes(0, secretbox::MACBYTES);
+            let payload_pos = buf.len();
+            buf.put_slice(msg);
+            let tag = key.seal_in_place(&mut buf[payload_pos..]);
+            buf[tag_pos..payload_pos].copy_from_slice(&tag.0);
+        } else {
+            let header_len = frame_header_len(msg.len())?;
+            let buf = self.0.write_buffer_mut();
+            buf.reserve(header_len + msg.len());
+            write_frame_header(msg.len(), buf)?;
+            buf.put_slice(msg);
+        }
+        if self.0.write_buffer().len() >= WRITE_FLUSH_HIGH_WATER_BYTES {
+            self.flush().await?;
+        }
+        Ok(())
+    }
+
+    #[inline]
+    pub async fn feed_raw(&mut self, msg: Vec<u8>) -> ResultType<()> {
+        self.feed_raw_slice(&msg).await
+    }
+
+    /// Flush all pending framed messages to the underlying TCP socket.
+    #[inline]
+    pub async fn flush(&mut self) -> ResultType<()> {
+        if self.0.write_buffer().is_empty() {
+            return Ok(());
+        }
+        if self.3 > 0 {
+            super::timeout(self.3, self.0.flush()).await??;
+        } else {
+            self.0.flush().await?;
+        }
+        Ok(())
+    }
+
     #[inline]
     pub async fn send(&mut self, msg: &impl Message) -> ResultType<()> {
-        self.send_raw(msg.write_to_bytes()?).await
+        self.feed(msg).await?;
+        self.flush().await
     }
 
     #[inline]
     pub async fn send_raw(&mut self, msg: Vec<u8>) -> ResultType<()> {
-        let mut msg = msg;
-        if let Some(key) = self.2.as_mut() {
-            msg = key.enc(&msg);
-        }
-        self.send_bytes(bytes::Bytes::from(msg)).await?;
-        Ok(())
+        self.feed_raw_slice(&msg).await?;
+        self.flush().await
     }
 
     #[inline]
@@ -393,21 +523,34 @@ impl Encrypt {
             return Ok(());
         }
         self.2 += 1;
+        if bytes.len() < secretbox::MACBYTES {
+            return Err(Error::new(ErrorKind::Other, "decryption error"));
+        }
         let nonce = FramedStream::get_nonce(self.2);
-        match secretbox::open(bytes, &nonce, self.3.as_ref().unwrap_or(&self.0)) {
-            Ok(res) => {
-                bytes.clear();
-                bytes.put_slice(&res);
+        let mut tag_bytes = [0u8; secretbox::MACBYTES];
+        tag_bytes.copy_from_slice(&bytes[..secretbox::MACBYTES]);
+        let tag = secretbox::Tag(tag_bytes);
+        let key = self.3.as_ref().unwrap_or(&self.0);
+        match secretbox::open_detached(&mut bytes[secretbox::MACBYTES..], &tag, &nonce, key) {
+            Ok(()) => {
+                bytes.advance(secretbox::MACBYTES);
                 Ok(())
             }
             Err(()) => Err(Error::new(ErrorKind::Other, "decryption error")),
         }
     }
 
+    #[inline]
+    pub fn seal_in_place(&mut self, data: &mut [u8]) -> secretbox::Tag {
+        self.1 += 1;
+        let nonce = FramedStream::get_nonce(self.1);
+        secretbox::seal_detached(data, &nonce, &self.0)
+    }
+
     pub fn enc(&mut self, data: &[u8]) -> Vec<u8> {
         self.1 += 1;
         let nonce = FramedStream::get_nonce(self.1);
-        secretbox::seal(&data, &nonce, &self.0)
+        secretbox::seal(data, &nonce, &self.0)
     }
 
     pub fn decode(
@@ -560,5 +703,178 @@ mod tests {
             picked: KX_VERSION_LATEST,
         };
         assert!(Encrypt::new_split(secretbox::gen_key(), true, &t).is_err());
+    }
+
+    #[test]
+    fn test_in_place_seal_and_open_wire_compatible_with_standard_secretbox() {
+        let key = secretbox::gen_key();
+        let mut enc_inplace = Encrypt::new(key.clone());
+        let mut enc_legacy = Encrypt::new(key.clone());
+        let mut dec_inplace = Encrypt::new(key.clone());
+
+        for &len in &[0usize, 1, 17, 4096, 65536, 512 * 1024] {
+            let plain: Vec<u8> = (0..len).map(|i| (i.wrapping_mul(31) ^ 0xA5) as u8).collect();
+            let legacy_ct = enc_legacy.enc(&plain);
+
+            let mut wire = BytesMut::with_capacity(secretbox::MACBYTES + len);
+            wire.put_bytes(0, secretbox::MACBYTES);
+            wire.put_slice(&plain);
+            let tag = enc_inplace.seal_in_place(&mut wire[secretbox::MACBYTES..]);
+            wire[..secretbox::MACBYTES].copy_from_slice(&tag.0);
+
+            // Bit-for-bit identical ciphertext & MAC tag to secretbox::seal.
+            assert_eq!(&wire[..], &legacy_ct[..], "mismatch at len={len}");
+
+            // Legacy secretbox::open decrypts our detached ciphertext.
+            let nonce = FramedStream::get_nonce(enc_inplace.1);
+            let legacy_opened = secretbox::open(&wire, &nonce, &key).unwrap();
+            assert_eq!(legacy_opened, plain);
+
+            // In-place Encrypt::dec decrypts legacy ciphertext cleanly.
+            let mut recv_buf = BytesMut::from(&legacy_ct[..]);
+            dec_inplace.dec(&mut recv_buf).unwrap();
+            assert_eq!(&recv_buf[..], &plain[..]);
+        }
+
+        // Tampered ciphertext/tag must fail decryption cleanly.
+        let mut tampered = BytesMut::from(&enc_legacy.enc(b"tamper-check")[..]);
+        tampered[0] ^= 0x01;
+        assert!(dec_inplace.dec(&mut tampered).is_err());
+
+        // Short frame (< MACBYTES, > 1) must fail cleanly without panicking.
+        let mut short = BytesMut::from(&[0u8; 4][..]);
+        assert!(dec_inplace.dec(&mut short).is_err());
+    }
+
+    #[tokio::test]
+    async fn test_framed_stream_feed_flush_batched_encrypted_roundtrip() {
+        use crate::rendezvous_proto::{PeerDiscovery, RendezvousMessage};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let key = secretbox::gen_key();
+        let key_srv = key.clone();
+
+        let server = tokio::spawn(async move {
+            let (sock, peer_addr) = listener.accept().await.unwrap();
+            sock.set_nodelay(true).unwrap();
+            let mut stream = FramedStream::from(sock, peer_addr);
+            stream.set_key(key_srv);
+            let mut received = Vec::new();
+            for _ in 0..8 {
+                let raw = stream.next().await.unwrap().unwrap();
+                let msg = RendezvousMessage::parse_from_tokio_bytes(&raw.freeze()).unwrap();
+                received.push(msg);
+            }
+            received
+        });
+
+        let sock = tokio::net::TcpStream::connect(addr).await.unwrap();
+        sock.set_nodelay(true).unwrap();
+        let mut client = FramedStream::from(sock, addr);
+        client.set_key(key);
+
+        for i in 0..8 {
+            let mut msg = RendezvousMessage::new();
+            msg.set_peer_discovery(PeerDiscovery {
+                cmd: format!("cmd-{i}"),
+                hostname: "a".repeat(if i == 7 { 256 * 1024 } else { 64 }),
+                ..Default::default()
+            });
+            client.feed(&msg).await.unwrap();
+        }
+        client.flush().await.unwrap();
+
+        let received = server.await.unwrap();
+        assert_eq!(received.len(), 8);
+        for (i, msg) in received.into_iter().enumerate() {
+            let pd = msg.peer_discovery();
+            assert_eq!(pd.cmd, format!("cmd-{i}"));
+            assert_eq!(pd.hostname.len(), if i == 7 { 256 * 1024 } else { 64 });
+        }
+    }
+
+    #[tokio::test]
+    #[ignore]
+    async fn bench_framed_stream_zero_copy_vs_legacy() {
+        use std::time::Instant;
+        let key = secretbox::gen_key();
+
+        for &(label, payload_len, frames, batch) in &[
+            ("64KiB_4K_Pframe", 64 * 1024usize, 4000usize, 4usize),
+            ("512KiB_4K_Iframe_or_File", 512 * 1024usize, 500usize, 4usize),
+        ] {
+            let payload = vec![0x5Au8; payload_len];
+            let total_bytes = (payload_len * frames) as f64;
+
+            // --- Legacy baseline: 8 KiB Framed + secretbox::seal/open + per-frame send/flush ---
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let key_r = key.clone();
+            let rx_legacy = tokio::spawn(async move {
+                let (sock, _) = listener.accept().await.unwrap();
+                sock.set_nodelay(true).unwrap();
+                let mut framed = Framed::new(DynTcpStream(Box::new(sock)), BytesCodec::new());
+                let mut seq = 0u64;
+                for _ in 0..frames {
+                    let mut raw = framed.next().await.unwrap().unwrap();
+                    seq += 1;
+                    let nonce = FramedStream::get_nonce(seq);
+                    let plain = secretbox::open(&raw, &nonce, &key_r).unwrap();
+                    raw.clear();
+                    raw.put_slice(&plain);
+                    assert_eq!(raw.len(), payload_len);
+                }
+            });
+            let sock = tokio::net::TcpStream::connect(addr).await.unwrap();
+            sock.set_nodelay(true).unwrap();
+            let mut framed = Framed::new(DynTcpStream(Box::new(sock)), BytesCodec::new());
+            let mut enc = Encrypt::new(key.clone());
+            let t0 = Instant::now();
+            for _ in 0..frames {
+                let sealed = enc.enc(&payload);
+                framed.send(Bytes::from(sealed)).await.unwrap();
+            }
+            rx_legacy.await.unwrap();
+            let legacy_dt = t0.elapsed();
+            let legacy_mbps = (total_bytes / (1024.0 * 1024.0)) / legacy_dt.as_secs_f64();
+
+            // --- Optimized: 512 KiB Framed + in-place seal_detached/open_detached + feed/flush ---
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let key_r = key.clone();
+            let rx_opt = tokio::spawn(async move {
+                let (sock, peer_addr) = listener.accept().await.unwrap();
+                sock.set_nodelay(true).unwrap();
+                let mut stream = FramedStream::from(sock, peer_addr);
+                stream.set_key(key_r);
+                for _ in 0..frames {
+                    let raw = stream.next().await.unwrap().unwrap();
+                    assert_eq!(raw.len(), payload_len);
+                }
+            });
+            let sock = tokio::net::TcpStream::connect(addr).await.unwrap();
+            sock.set_nodelay(true).unwrap();
+            let mut client = FramedStream::from(sock, addr);
+            client.set_key(key.clone());
+            let t1 = Instant::now();
+            for i in 0..frames {
+                client.feed_raw_slice(&payload).await.unwrap();
+                if (i + 1) % batch == 0 || i + 1 == frames {
+                    client.flush().await.unwrap();
+                }
+            }
+            rx_opt.await.unwrap();
+            let opt_dt = t1.elapsed();
+            let opt_mbps = (total_bytes / (1024.0 * 1024.0)) / opt_dt.as_secs_f64();
+
+            println!(
+                "[BENCH tcp {label}] legacy: {:.1} MiB/s ({:.1} us/frame) | optimized: {:.1} MiB/s ({:.1} us/frame) | speedup: {:.2}x",
+                legacy_mbps,
+                legacy_dt.as_secs_f64() * 1e6 / frames as f64,
+                opt_mbps,
+                opt_dt.as_secs_f64() * 1e6 / frames as f64,
+                opt_mbps / legacy_mbps
+            );
+        }
     }
 }

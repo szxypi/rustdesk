@@ -70,6 +70,41 @@ impl Stream {
         }
     }
 
+    /// Enqueue raw bytes into the transport write buffer without immediately flushing.
+    /// Call `flush()` after feeding a burst of messages.
+    #[inline]
+    pub async fn feed_raw(&mut self, bytes: Vec<u8>) -> ResultType<()> {
+        match self {
+            #[cfg(feature = "webrtc")]
+            Stream::WebRTC(s) => s.send_raw(bytes).await,
+            Stream::WebSocket(s) => s.send_raw(bytes).await,
+            Stream::Tcp(s) => s.feed_raw(bytes).await,
+        }
+    }
+
+    /// Enqueue a protobuf message directly into the transport write buffer without flushing.
+    /// Call `flush()` after feeding a burst of messages.
+    #[inline]
+    pub async fn feed(&mut self, msg: &impl protobuf::Message) -> ResultType<()> {
+        match self {
+            #[cfg(feature = "webrtc")]
+            Stream::WebRTC(s) => s.send(msg).await,
+            Stream::WebSocket(s) => s.send(msg).await,
+            Stream::Tcp(s) => s.feed(msg).await,
+        }
+    }
+
+    /// Flush any messages enqueued via `feed()` / `feed_raw()`.
+    #[inline]
+    pub async fn flush(&mut self) -> ResultType<()> {
+        match self {
+            #[cfg(feature = "webrtc")]
+            Stream::WebRTC(_) => Ok(()),
+            Stream::WebSocket(_) => Ok(()),
+            Stream::Tcp(s) => s.flush().await,
+        }
+    }
+
     #[inline]
     pub fn set_key(&mut self, key: Key) {
         match self {

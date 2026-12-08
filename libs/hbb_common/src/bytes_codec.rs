@@ -3,9 +3,42 @@ use std::io;
 use tokio_util::codec::{Decoder, Encoder};
 
 // Bound speculative allocation from untrusted frame headers.
-const MAX_PREALLOCATED_PAYLOAD_LEN: usize = 256 * 1024;
+const MAX_PREALLOCATED_PAYLOAD_LEN: usize = 1024 * 1024;
 /// Largest payload representable by the four-byte RustDesk frame header.
 pub const MAX_FRAME_LENGTH: usize = 0x3FFF_FFFF;
+
+#[inline]
+pub fn frame_header_len(payload_len: usize) -> io::Result<usize> {
+    if payload_len <= 0x3F {
+        Ok(1)
+    } else if payload_len <= 0x3FFF {
+        Ok(2)
+    } else if payload_len <= 0x3FFFFF {
+        Ok(3)
+    } else if payload_len <= MAX_FRAME_LENGTH {
+        Ok(4)
+    } else {
+        Err(io::Error::new(io::ErrorKind::InvalidInput, "Overflow"))
+    }
+}
+
+#[inline]
+pub fn write_frame_header(payload_len: usize, buf: &mut BytesMut) -> io::Result<()> {
+    if payload_len <= 0x3F {
+        buf.put_u8((payload_len << 2) as u8);
+    } else if payload_len <= 0x3FFF {
+        buf.put_u16_le((payload_len << 2) as u16 | 0x1);
+    } else if payload_len <= 0x3FFFFF {
+        let h = (payload_len << 2) as u32 | 0x2;
+        buf.put_u16_le((h & 0xFFFF) as u16);
+        buf.put_u8((h >> 16) as u8);
+    } else if payload_len <= MAX_FRAME_LENGTH {
+        buf.put_u32_le((payload_len << 2) as u32 | 0x3);
+    } else {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "Overflow"));
+    }
+    Ok(())
+}
 
 #[derive(Debug, Clone, Copy)]
 pub struct BytesCodec {
@@ -37,6 +70,11 @@ impl BytesCodec {
 
     pub fn set_raw(&mut self) {
         self.raw = true;
+    }
+
+    #[inline]
+    pub fn is_raw(&self) -> bool {
+        self.raw
     }
 
     pub fn set_max_packet_length(&mut self, n: usize) {
@@ -123,23 +161,13 @@ impl Encoder<Bytes> for BytesCodec {
     fn encode(&mut self, data: Bytes, buf: &mut BytesMut) -> Result<(), io::Error> {
         if self.raw {
             buf.reserve(data.len());
-            buf.put(data);
+            buf.put_slice(&data);
             return Ok(());
         }
-        if data.len() <= 0x3F {
-            buf.put_u8((data.len() << 2) as u8);
-        } else if data.len() <= 0x3FFF {
-            buf.put_u16_le((data.len() << 2) as u16 | 0x1);
-        } else if data.len() <= 0x3FFFFF {
-            let h = (data.len() << 2) as u32 | 0x2;
-            buf.put_u16_le((h & 0xFFFF) as u16);
-            buf.put_u8((h >> 16) as u8);
-        } else if data.len() <= MAX_FRAME_LENGTH {
-            buf.put_u32_le((data.len() << 2) as u32 | 0x3);
-        } else {
-            return Err(io::Error::new(io::ErrorKind::InvalidInput, "Overflow"));
-        }
-        buf.extend(data);
+        let header_len = frame_header_len(data.len())?;
+        buf.reserve(header_len + data.len());
+        write_frame_header(data.len(), buf)?;
+        buf.put_slice(&data);
         Ok(())
     }
 }

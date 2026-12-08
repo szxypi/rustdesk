@@ -48,7 +48,8 @@ pub const READ_TIMEOUT: u64 = 18_000;
 // 15 seconds is recommended by quic, though oneSIP recommend 25 seconds,
 // https://www.onsip.com/voip-resources/voip-fundamentals/what-is-nat-keepalive
 pub const REG_INTERVAL: i64 = 15_000;
-pub const COMPRESS_LEVEL: i32 = 3;
+// Use Zstd level 1 for gigabit+ LAN speed (~3-4x faster than level 3).
+pub const COMPRESS_LEVEL: i32 = 1;
 const SERIAL: i32 = 3;
 const CONFIG_STORE_LOG_INTERVAL: Duration = Duration::from_secs(30);
 

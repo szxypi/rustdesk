@@ -34,6 +34,12 @@ pub fn compress(data: &[u8]) -> Vec<u8> {
     out
 }
 
+pub fn compress_with_level(data: &[u8], level: i32) -> Vec<u8> {
+    Compressor::new(level)
+        .and_then(|mut c| c.compress(data))
+        .unwrap_or_default()
+}
+
 pub fn decompress(data: &[u8]) -> Vec<u8> {
     decompress_with_limit(data, MAX_DECOMPRESSED_SIZE).unwrap_or_default()
 }

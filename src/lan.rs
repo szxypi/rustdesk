@@ -37,6 +37,10 @@ pub const FALLBACK_DIRECT_PORTS: &[u16] = &[21118, 21128, 21138, 21148, 21158, 2
 /// Target send/receive socket buffer size for high-throughput 2K/4K LAN streams.
 pub const LAN_TCP_SOCK_BUF_BYTES: usize = 4 * 1024 * 1024;
 const LAN_TCP_SOCK_BUF_FALLBACK_BYTES: usize = 1024 * 1024;
+/// Linux TCP_NOTSENT_LOWAT cap (128 KiB ≈ 1 ms at 1 Gbps) to prevent kernel send-queue bufferbloat
+/// while still keeping full 4 MiB BDP window in flight.
+#[cfg(target_os = "linux")]
+pub const LAN_TCP_NOTSENT_LOWAT_BYTES: i32 = 128 * 1024;
 
 /// Direct LAN TCP connect timeout (milliseconds).
 pub const LAN_CONNECT_TIMEOUT_MS: u64 = 5_000;
@@ -46,6 +50,8 @@ const DISCOVERY_IDLE_TIMEOUT_MS: u128 = 2_000;
 
 /// Short TTL for cached IPC LAN status queries in separate UI processes.
 const IPC_LAN_STATUS_CACHE_MS: u128 = 500;
+/// Short TTL for cached local LAN IP enumeration (avoids repeated OS adapter scans on UI thread).
+const LOCAL_LAN_IPS_CACHE_TTL: Duration = Duration::from_secs(5);
 
 static DIRECT_SERVER_RUNNING: AtomicBool = AtomicBool::new(false);
 static ACTIVE_DIRECT_PORT: AtomicU16 = AtomicU16::new(0);
@@ -56,6 +62,7 @@ lazy_static! {
         RwLock::new(HashMap::new());
     static ref CACHED_IPC_LAN_STATUS: RwLock<Option<(Instant, LanServerStatus)>> =
         RwLock::new(None);
+    static ref CACHED_LOCAL_LAN_IPS: RwLock<Option<(Instant, Vec<String>)>> = RwLock::new(None);
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -386,7 +393,20 @@ fn sort_and_filter_lan_ips(raw: impl IntoIterator<Item = Ipv4Addr>) -> Vec<Strin
     rank_and_filter_lan_ips(&candidates, None)
 }
 
+pub fn invalidate_local_lan_ips_cache() {
+    if let Ok(mut guard) = CACHED_LOCAL_LAN_IPS.write() {
+        *guard = None;
+    }
+}
+
 pub fn get_local_lan_ips() -> Vec<String> {
+    if let Ok(guard) = CACHED_LOCAL_LAN_IPS.read() {
+        if let Some((at, ips)) = guard.as_ref() {
+            if at.elapsed() < LOCAL_LAN_IPS_CACHE_TTL {
+                return ips.clone();
+            }
+        }
+    }
     let active_route_ip = probe_active_outbound_ipv4();
     let mut candidates = Vec::new();
     for interface in default_net::get_interfaces() {
@@ -401,7 +421,11 @@ pub fn get_local_lan_ips() -> Vec<String> {
             });
         }
     }
-    rank_and_filter_lan_ips(&candidates, active_route_ip)
+    let ranked = rank_and_filter_lan_ips(&candidates, active_route_ip);
+    if let Ok(mut guard) = CACHED_LOCAL_LAN_IPS.write() {
+        *guard = Some((Instant::now(), ranked.clone()));
+    }
+    ranked
 }
 
 pub fn get_primary_lan_ip() -> String {
@@ -693,6 +717,26 @@ pub fn configure_lan_tcp_socket(stream: &tokio::net::TcpStream) {
     if let Err(err) = sock_ref.set_tcp_keepalive(&keepalive) {
         log::debug!("LAN socket set_tcp_keepalive failed: {}", err);
     }
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::io::AsRawFd;
+        let lowat = LAN_TCP_NOTSENT_LOWAT_BYTES;
+        let rc = unsafe {
+            hbb_common::libc::setsockopt(
+                stream.as_raw_fd(),
+                hbb_common::libc::IPPROTO_TCP,
+                hbb_common::libc::TCP_NOTSENT_LOWAT,
+                (&lowat as *const i32).cast(),
+                std::mem::size_of::<i32>() as hbb_common::libc::socklen_t,
+            )
+        };
+        if rc != 0 {
+            log::debug!(
+                "LAN socket TCP_NOTSENT_LOWAT failed: {}",
+                std::io::Error::last_os_error()
+            );
+        }
+    }
 }
 
 fn bind_discovery_listener(port: u16) -> ResultType<UdpSocket> {
@@ -770,6 +814,7 @@ pub(super) fn start_listening() -> ResultType<()> {
 
 #[tokio::main(flavor = "current_thread")]
 pub async fn discover() -> ResultType<()> {
+    invalidate_local_lan_ips_cache();
     let sockets = send_query()?;
     let rx = spawn_wait_responses(sockets);
     handle_received_peers(rx).await?;
@@ -1411,5 +1456,37 @@ mod tests {
         configure_lan_tcp_socket(&server);
         assert!(client.nodelay().unwrap());
         assert!(server.nodelay().unwrap());
+        #[cfg(target_os = "linux")]
+        {
+            use std::os::unix::io::AsRawFd;
+            let mut val: i32 = 0;
+            let mut len = std::mem::size_of::<i32>() as hbb_common::libc::socklen_t;
+            let rc = unsafe {
+                hbb_common::libc::getsockopt(
+                    client.as_raw_fd(),
+                    hbb_common::libc::IPPROTO_TCP,
+                    hbb_common::libc::TCP_NOTSENT_LOWAT,
+                    (&mut val as *mut i32).cast(),
+                    &mut len,
+                )
+            };
+            assert_eq!(rc, 0);
+            assert_eq!(val, LAN_TCP_NOTSENT_LOWAT_BYTES);
+        }
+    }
+
+    #[test]
+    fn test_local_lan_ips_cache_and_invalidation() {
+        invalidate_local_lan_ips_cache();
+        {
+            let mut guard = CACHED_LOCAL_LAN_IPS.write().unwrap();
+            *guard = Some((Instant::now(), vec!["10.99.88.77".to_owned()]));
+        }
+        assert_eq!(get_local_lan_ips(), vec!["10.99.88.77".to_owned()]);
+        invalidate_local_lan_ips_cache();
+        assert!(CACHED_LOCAL_LAN_IPS.read().unwrap().is_none());
+        let fresh = get_local_lan_ips();
+        assert_ne!(fresh, vec!["10.99.88.77".to_owned()]);
+        invalidate_local_lan_ips_cache();
     }
 }

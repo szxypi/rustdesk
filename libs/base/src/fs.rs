@@ -20,10 +20,16 @@ use crate::message_proto::*;
 use hbb_common::{
     anyhow::anyhow,
     bail,
+    bytes::{Bytes, BytesMut},
     compress::{compress, decompress},
     config::Config,
     get_version_number, ResultType, Stream,
 };
+
+/// LAN-optimized file transfer block size (512 KiB, wire-compatible with FileTransferBlock.data).
+pub const FILE_TRANSFER_BLOCK_SIZE: usize = 512 * 1024;
+/// Maximum file blocks read and fed per `handle_read_jobs` tick before a single TCP flush (2 MiB burst).
+const MAX_BLOCKS_PER_TICK: usize = 4;
 
 static NEXT_JOB_ID: AtomicI32 = AtomicI32::new(1);
 
@@ -410,10 +416,10 @@ impl DataStream {
         Ok(())
     }
 
-    async fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+    async fn read_buf(&mut self, buf: &mut BytesMut) -> std::io::Result<usize> {
         match self {
-            DataStream::FileStream(fs) => fs.read(buf).await,
-            DataStream::BufStream(bs) => bs.read(buf).await,
+            DataStream::FileStream(fs) => fs.read_buf(buf).await,
+            DataStream::BufStream(bs) => bs.read_buf(buf).await,
         }
     }
 }
@@ -458,6 +464,8 @@ pub struct TransferJob {
     digest: FileDigest,
     #[serde(skip)]
     download: Option<download::DownloadState>,
+    #[serde(skip)]
+    skip_compress_file_num: Option<i32>,
 }
 
 #[derive(Debug, Default, Serialize, Deserialize, Clone)]
@@ -496,9 +504,19 @@ fn get_ext(name: &str) -> &str {
 
 #[inline]
 fn is_compressed_file(name: &str) -> bool {
-    let compressed_exts = ["xz", "gz", "zip", "7z", "rar", "bz2", "tgz", "png", "jpg"];
+    const COMPRESSED_EXTS: &[&str] = &[
+        "xz", "gz", "zip", "7z", "rar", "bz2", "tgz", "zst", "lz4", "br", "cab", "png", "jpg",
+        "jpeg", "gif", "webp", "heic", "avif", "mp4", "mkv", "mov", "avi", "webm", "m4v", "mp3",
+        "aac", "flac", "ogg", "opus", "m4a", "pdf", "deb", "rpm", "apk", "ipa", "dmg", "pkg",
+        "msi", "whl", "jar", "war", "docx", "xlsx", "pptx",
+    ];
     let ext = get_ext(name);
-    compressed_exts.iter().any(|x| ext.eq_ignore_ascii_case(x))
+    COMPRESSED_EXTS.iter().any(|x| ext.eq_ignore_ascii_case(x))
+}
+
+#[inline]
+fn should_keep_compressed(raw_len: usize, compressed_len: usize) -> bool {
+    compressed_len > 0 && compressed_len.saturating_mul(10) < raw_len.saturating_mul(9)
 }
 
 pub fn validate_file_name_no_traversal(name: &str) -> ResultType<()> {
@@ -1056,16 +1074,14 @@ impl TransferJob {
             }
             DataSource::MemoryCursor(..) => "",
         };
-        const BUF_SIZE: usize = 128 * 1024;
-        let mut buf: Vec<u8> = vec![0; BUF_SIZE];
+        let mut buf = BytesMut::with_capacity(FILE_TRANSFER_BLOCK_SIZE);
         let mut compressed = false;
-        let mut offset: usize = 0;
         loop {
             match self
                 .data_stream
                 .as_mut()
                 .ok_or(anyhow!("data stream is None"))?
-                .read(&mut buf[offset..])
+                .read_buf(&mut buf)
                 .await
             {
                 Err(err) => {
@@ -1073,6 +1089,7 @@ impl TransferJob {
                     self.data_stream = None;
                     self.file_confirmed = false;
                     self.file_is_waiting = false;
+                    self.skip_compress_file_num = None;
                     #[cfg(any(target_os = "android", all(test, unix)))]
                     if self.is_document() {
                         self.fail_document_read(err.to_string());
@@ -1080,15 +1097,14 @@ impl TransferJob {
                     return Err(err.into());
                 }
                 Ok(n) => {
-                    offset += n;
-                    if n == 0 || offset == BUF_SIZE {
+                    if n == 0 || buf.len() >= FILE_TRANSFER_BLOCK_SIZE {
                         break;
                     }
                 }
             }
         }
-        unsafe { buf.set_len(offset) };
-        if offset == 0 {
+        let offset = buf.len();
+        let data: Bytes = if offset == 0 {
             #[cfg(any(target_os = "android", all(test, unix)))]
             if self.is_document() {
                 self.finish_document_read().await?;
@@ -1101,21 +1117,33 @@ impl TransferJob {
             self.data_stream = None;
             self.file_confirmed = false;
             self.file_is_waiting = false;
+            self.skip_compress_file_num = None;
+            Bytes::new()
         } else {
             self.finished_size += offset as u64;
-            if matches!(self.data_source, DataSource::FilePath(_)) && !is_compressed_file(name) {
+            let try_compress = matches!(self.data_source, DataSource::FilePath(_))
+                && !is_compressed_file(name)
+                && self.skip_compress_file_num != Some(self.file_num);
+            let out: Bytes = if try_compress {
                 let tmp = compress(&buf);
-                if tmp.len() < buf.len() {
-                    buf = tmp;
+                if should_keep_compressed(buf.len(), tmp.len()) {
                     compressed = true;
+                    tmp.into()
+                } else {
+                    // Adaptive bypass: incompressible payload saves < 10%, skip Zstd for rest of this file.
+                    self.skip_compress_file_num = Some(self.file_num);
+                    buf.freeze()
                 }
-            }
-            self.transferred += buf.len() as u64;
-        }
+            } else {
+                buf.freeze()
+            };
+            self.transferred += out.len() as u64;
+            out
+        };
         Ok(Some(FileTransferBlock {
             id: self.id,
             file_num: file_num as _,
-            data: buf.into(),
+            data,
             compressed,
             ..Default::default()
         }))
@@ -1480,39 +1508,60 @@ pub async fn handle_read_jobs(
 
     let mut job_log = Default::default();
     let mut finished = Vec::new();
+    let mut fed_any = false;
     for job in jobs.iter_mut() {
         if job.is_last_job {
             continue;
         }
-        match job.read().await {
-            Err(err) => {
-                stream
-                    .send(&new_error(job.id(), err, job.file_num()))
-                    .await?;
-            }
-            Ok(Some(block)) => {
-                stream.send(&new_block(block)).await?;
-            }
-            Ok(None) => {
-                if job.job_completed() {
-                    job_log = serialize_transfer_job(job, true, false, "");
-                    finished.push(job.id());
-                    match job.job_error() {
-                        Some(err) => {
-                            job_log = serialize_transfer_job(job, false, false, &err);
-                            stream
-                                .send(&new_error(job.id(), err, job.file_num()))
-                                .await?
-                        }
-                        None => stream.send(&new_done(job.id(), job.file_num())).await?,
+        for _ in 0..MAX_BLOCKS_PER_TICK {
+            match job.read().await {
+                Err(err) => {
+                    if fed_any {
+                        stream.flush().await?;
+                        fed_any = false;
                     }
-                } else {
-                    // waiting confirmation.
+                    stream
+                        .send(&new_error(job.id(), err, job.file_num()))
+                        .await?;
+                    break;
+                }
+                Ok(Some(block)) => {
+                    let is_eof_block = block.data.is_empty();
+                    stream.feed(&new_block(block)).await?;
+                    fed_any = true;
+                    if is_eof_block {
+                        break;
+                    }
+                }
+                Ok(None) => {
+                    if fed_any {
+                        stream.flush().await?;
+                        fed_any = false;
+                    }
+                    if job.job_completed() {
+                        job_log = serialize_transfer_job(job, true, false, "");
+                        finished.push(job.id());
+                        match job.job_error() {
+                            Some(err) => {
+                                job_log = serialize_transfer_job(job, false, false, &err);
+                                stream
+                                    .send(&new_error(job.id(), err, job.file_num()))
+                                    .await?
+                            }
+                            None => stream.send(&new_done(job.id(), job.file_num())).await?,
+                        }
+                    } else {
+                        // waiting confirmation.
+                    }
+                    break;
                 }
             }
         }
         // Break to handle jobs one by one.
         break;
+    }
+    if fed_any {
+        stream.flush().await?;
     }
     for id in finished {
         let _ = remove_job(id, jobs);
@@ -1943,5 +1992,245 @@ mod tests {
         // Cameras and phones name their photos IMG_0001.JPG.
         assert!(is_compressed_file("IMG_0001.JPG"));
         assert!(is_compressed_file("Backup.ZIP"));
+        assert!(is_compressed_file("clip.MP4"));
+        assert!(is_compressed_file("archive.zst"));
+        assert!(is_compressed_file("package.deb"));
+        assert!(!is_compressed_file("dataset.bin"));
+        assert!(!is_compressed_file("server.log"));
+    }
+
+    #[tokio::test]
+    async fn adaptive_compression_bypasses_incompressible_files_and_compresses_text() {
+        let tmp_root = TestTempDir::new("rustdesk_adaptive_compress");
+        std::fs::create_dir_all(&tmp_root.path).expect("create temp dir");
+
+        // 1. Incompressible binary with unknown extension: block 0 probes Zstd, triggers bypass;
+        //    subsequent blocks skip compression and preserve exact bytes.
+        let bin_path = tmp_root.join("random.bin");
+        let mut state = 0x9E37_79B9_7F4A_7C15u64;
+        let mut random_data = vec![0u8; FILE_TRANSFER_BLOCK_SIZE * 2 + 1024];
+        for chunk in random_data.chunks_mut(8) {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            let b = state.to_le_bytes();
+            chunk.copy_from_slice(&b[..chunk.len()]);
+        }
+        std::fs::write(&bin_path, &random_data).unwrap();
+
+        let mut job = TransferJob::new_read(
+            1,
+            JobType::Generic,
+            "".into(),
+            DataSource::FilePath(bin_path.clone()),
+            0,
+            false,
+            false,
+            false,
+        )
+        .unwrap();
+        assert!(!job.open_data_stream().await.unwrap());
+        let b0 = job.read().await.unwrap().unwrap();
+        assert!(!b0.compressed);
+        assert_eq!(b0.data.len(), FILE_TRANSFER_BLOCK_SIZE);
+        assert_eq!(job.skip_compress_file_num, Some(0));
+        let b1 = job.read().await.unwrap().unwrap();
+        assert!(!b1.compressed);
+        assert_eq!(b1.data.len(), FILE_TRANSFER_BLOCK_SIZE);
+        let b2 = job.read().await.unwrap().unwrap();
+        assert!(!b2.compressed);
+        assert_eq!(b2.data.len(), 1024);
+
+        // 2. Highly compressible text file stays compressed (> 10% savings).
+        let txt_path = tmp_root.join("logs.txt");
+        let text_data = b"RustDesk LAN high-throughput file transfer benchmark line\n".repeat(16_384);
+        std::fs::write(&txt_path, &text_data).unwrap();
+        let mut txt_job = TransferJob::new_read(
+            2,
+            JobType::Generic,
+            "".into(),
+            DataSource::FilePath(txt_path),
+            0,
+            false,
+            false,
+            false,
+        )
+        .unwrap();
+        assert!(!txt_job.open_data_stream().await.unwrap());
+        let tb0 = txt_job.read().await.unwrap().unwrap();
+        assert!(tb0.compressed);
+        assert!(tb0.data.len() < FILE_TRANSFER_BLOCK_SIZE / 2);
+        assert_eq!(txt_job.skip_compress_file_num, None);
+        assert_eq!(decompress(&tb0.data), &text_data[..FILE_TRANSFER_BLOCK_SIZE]);
+    }
+
+    #[tokio::test]
+    #[ignore]
+    async fn bench_file_transfer_throughput_before_vs_after() {
+        use hbb_common::{protobuf::Message as _, sodiumoxide::crypto::secretbox, tcp::FramedStream};
+        use std::time::Instant;
+
+        let tmp_root = TestTempDir::new("rustdesk_ft_bench");
+        std::fs::create_dir_all(&tmp_root.path).expect("create temp dir");
+        const SIZE: usize = 64 * 1024 * 1024; // 64 MiB
+
+        // Build 64 MiB incompressible (.bin, simulating .iso/.mp4/binary) + 64 MiB compressible (.log).
+        let mut state = 0x1234_5678_9ABC_DEF0u64;
+        let mut incomp = vec![0u8; SIZE];
+        for chunk in incomp.chunks_mut(8) {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            chunk.copy_from_slice(&state.to_le_bytes());
+        }
+        let incomp_path = tmp_root.join("payload_64m.bin");
+        std::fs::write(&incomp_path, &incomp).unwrap();
+
+        let comp: Vec<u8> = b"2026-12-08 INFO RustDesk LAN stream metrics fps=144 bitrate=80000kbps\n"
+            .iter()
+            .copied()
+            .cycle()
+            .take(SIZE)
+            .collect();
+        let comp_path = tmp_root.join("payload_64m.log");
+        std::fs::write(&comp_path, &comp).unwrap();
+
+        let key = secretbox::gen_key();
+        for (label, path) in [("incompressible_64MiB", &incomp_path), ("compressible_64MiB", &comp_path)] {
+            // --- Legacy model: 128 KiB block + zstd-3 per block + 1 block per 1ms tick + send/flush ---
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let key_r = key.clone();
+            let rx_legacy = tokio::spawn(async move {
+                let (sock, peer_addr) = listener.accept().await.unwrap();
+                sock.set_nodelay(true).unwrap();
+                let mut stream = Stream::Tcp(FramedStream::from(sock, peer_addr));
+                stream.set_key(key_r);
+                let mut received = 0usize;
+                while let Some(Ok(raw)) = stream.next().await {
+                    let msg = Message::parse_from_bytes(&raw).unwrap();
+                    if let Some(message::Union::FileResponse(fr)) = msg.union {
+                        match fr.union {
+                            Some(file_response::Union::Block(b)) => {
+                                if b.compressed {
+                                    received += decompress(&b.data).len();
+                                } else {
+                                    received += b.data.len();
+                                }
+                            }
+                            Some(file_response::Union::Done(_)) => break,
+                            _ => {}
+                        }
+                    }
+                }
+                received
+            });
+            let sock = tokio::net::TcpStream::connect(addr).await.unwrap();
+            sock.set_nodelay(true).unwrap();
+            let mut tx = Stream::Tcp(FramedStream::from(sock, addr));
+            tx.set_key(key.clone());
+            let mut file = File::open(path).await.unwrap();
+            let mut tick = tokio::time::interval(Duration::from_millis(1));
+            let t0 = Instant::now();
+            loop {
+                tick.tick().await;
+                let mut buf = vec![0u8; 128 * 1024];
+                let mut off = 0;
+                while off < buf.len() {
+                    let n = file.read(&mut buf[off..]).await.unwrap();
+                    if n == 0 {
+                        break;
+                    }
+                    off += n;
+                }
+                buf.truncate(off);
+                if off == 0 {
+                    tx.send(&new_done(1, 0)).await.unwrap();
+                    break;
+                }
+                let mut compressed = false;
+                let tmp = hbb_common::compress::compress_with_level(&buf, 3);
+                if !tmp.is_empty() && tmp.len() < buf.len() {
+                    buf = tmp;
+                    compressed = true;
+                }
+                tx.send(&new_block(FileTransferBlock {
+                    id: 1,
+                    file_num: 0,
+                    data: buf.into(),
+                    compressed,
+                    ..Default::default()
+                }))
+                .await
+                .unwrap();
+            }
+            let got = rx_legacy.await.unwrap();
+            assert_eq!(got, SIZE);
+            let legacy_dt = t0.elapsed();
+            let legacy_mbs = (SIZE as f64 / (1024.0 * 1024.0)) / legacy_dt.as_secs_f64();
+
+            // --- Optimized TransferJob + handle_read_jobs (512 KiB x 4 burst + adaptive bypass + zstd-1) ---
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let key_r = key.clone();
+            let rx_opt = tokio::spawn(async move {
+                let (sock, peer_addr) = listener.accept().await.unwrap();
+                sock.set_nodelay(true).unwrap();
+                let mut stream = Stream::Tcp(FramedStream::from(sock, peer_addr));
+                stream.set_key(key_r);
+                let mut received = 0usize;
+                while let Some(Ok(raw)) = stream.next().await {
+                    let msg = Message::parse_from_tokio_bytes(&raw.freeze()).unwrap();
+                    if let Some(message::Union::FileResponse(fr)) = msg.union {
+                        match fr.union {
+                            Some(file_response::Union::Block(b)) => {
+                                if b.compressed {
+                                    received += decompress(&b.data).len();
+                                } else {
+                                    received += b.data.len();
+                                }
+                            }
+                            Some(file_response::Union::Done(_)) => break,
+                            _ => {}
+                        }
+                    }
+                }
+                received
+            });
+            let sock = tokio::net::TcpStream::connect(addr).await.unwrap();
+            sock.set_nodelay(true).unwrap();
+            let mut tx = Stream::Tcp(FramedStream::from(sock, addr));
+            tx.set_key(key.clone());
+            let mut jobs = vec![TransferJob::new_read(
+                2,
+                JobType::Generic,
+                "".into(),
+                DataSource::FilePath(path.clone()),
+                0,
+                false,
+                false,
+                false,
+            )
+            .unwrap()];
+            let mut tick = tokio::time::interval(Duration::from_millis(1));
+            let t1 = Instant::now();
+            while !jobs.is_empty() {
+                tick.tick().await;
+                handle_read_jobs(&mut jobs, &mut tx).await.unwrap();
+            }
+            let got = rx_opt.await.unwrap();
+            assert_eq!(got, SIZE);
+            let opt_dt = t1.elapsed();
+            let opt_mbs = (SIZE as f64 / (1024.0 * 1024.0)) / opt_dt.as_secs_f64();
+
+            println!(
+                "[BENCH fs {label}] legacy (128K/1ms/zstd3): {:.1} MiB/s ({:.0} ms) | optimized (512Kx4/adaptive/zstd1): {:.1} MiB/s ({:.0} ms) | speedup: {:.2}x",
+                legacy_mbs,
+                legacy_dt.as_secs_f64() * 1000.0,
+                opt_mbs,
+                opt_dt.as_secs_f64() * 1000.0,
+                opt_mbs / legacy_mbs
+            );
+        }
     }
 }
