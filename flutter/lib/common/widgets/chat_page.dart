@@ -5,12 +5,14 @@ import 'package:flutter_hbb/models/chat_model.dart';
 import 'package:get/get.dart';
 import 'package:provider/provider.dart';
 
+import '../../mobile/pages/home_page.dart';
+
 enum ChatPageType {
   mobileMain,
   desktopCM,
 }
 
-class ChatPage extends StatelessWidget {
+class ChatPage extends StatelessWidget implements PageShape {
   late final ChatModel chatModel;
   final ChatPageType? type;
 
@@ -18,10 +20,13 @@ class ChatPage extends StatelessWidget {
     this.chatModel = chatModel ?? gFFI.chatModel;
   }
 
+  @override
   final title = translate("Chat");
 
+  @override
   final icon = unreadTopRightBuilder(gFFI.chatModel.mobileUnreadSum);
 
+  @override
   final appBarActions = [
     PopupMenuButton<MessageKey>(
         tooltip: "",

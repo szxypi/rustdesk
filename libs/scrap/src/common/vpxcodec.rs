@@ -132,7 +132,14 @@ impl EncoderApi for VpxEncoder {
                 if config.codec == VpxVideoCodecId::VP9 {
                     let pixels = config.width as u64 * config.height as u64;
                     let high_res = pixels >= 2560 * 1440;
-                    let cpu_used: c_int = if high_res { 8 } else { 7 };
+                    // VP9 realtime speed 9 for >=2K/4K, 8 for 1080p, 7 below.
+                    let cpu_used: c_int = if high_res {
+                        9
+                    } else if pixels >= 1920 * 1080 {
+                        8
+                    } else {
+                        7
+                    };
                     call_vpx!(vpx_codec_control_(&mut ctx, VP8E_SET_CPUUSED as _, cpu_used));
                     call_vpx!(vpx_codec_control_(
                         &mut ctx,
@@ -144,13 +151,17 @@ impl EncoderApi for VpxEncoder {
                         VP9E_SET_TILE_COLUMNS as _,
                         4 as c_int
                     ));
-                    if high_res {
-                        call_vpx_allow_err!(vpx_codec_control_(
-                            &mut ctx,
-                            VP9E_SET_TILE_ROWS as _,
-                            1 as c_int
-                        ));
-                    }
+                    call_vpx_allow_err!(vpx_codec_control_(
+                        &mut ctx,
+                        VP8E_SET_ENABLEAUTOALTREF as _,
+                        0 as c_int
+                    ));
+                    call_vpx_allow_err!(vpx_codec_control_(
+                        &mut ctx,
+                        VP9E_SET_NOISE_SENSITIVITY as _,
+                        0 as c_int
+                    ));
+                    // Keep AQ_MODE=3 (cyclic refresh): accelerates static-block skipping on screen content.
                     call_vpx_allow_err!(vpx_codec_control_(
                         &mut ctx,
                         VP9E_SET_AQ_MODE as _,
@@ -191,8 +202,12 @@ impl EncoderApi for VpxEncoder {
         {
             frames.push(VpxEncoder::create_frame(frame));
         }
-        for ref frame in self.flush().with_context(|| "Failed to flush")? {
-            frames.push(VpxEncoder::create_frame(frame));
+        // With g_lag_in_frames == 0, realtime frames emit synchronously on encode();
+        // only flush when encode produced no packets.
+        if frames.is_empty() {
+            for ref frame in self.flush().with_context(|| "Failed to flush")? {
+                frames.push(VpxEncoder::create_frame(frame));
+            }
         }
 
         // to-do: flush periodically, e.g. 1 second
@@ -607,3 +622,132 @@ impl Drop for Image {
 }
 
 unsafe impl Send for vpx_codec_ctx_t {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::codec::EncoderCfg;
+
+    fn make_synthetic_i420(fmt: &EncodeYuvFormat, frame_idx: usize) -> Vec<u8> {
+        let mut buf = vec![0x80u8; fmt.h * fmt.stride[0] * 2];
+        // Synthetic desktop frame: solid background + moving window block.
+        let sy = fmt.stride[0];
+        for y in 0..fmt.h {
+            let row_val = ((y / 16) as u8).wrapping_mul(7).wrapping_add(32);
+            let row = &mut buf[y * sy..y * sy + fmt.w];
+            row.fill(row_val);
+        }
+        let bw = (fmt.w / 4).min(640);
+        let bh = (fmt.h / 4).min(360);
+        let x0 = (frame_idx * 37) % (fmt.w - bw);
+        let y0 = (frame_idx * 23) % (fmt.h - bh);
+        for y in y0..y0 + bh {
+            let row = &mut buf[y * sy + x0..y * sy + x0 + bw];
+            for (i, px) in row.iter_mut().enumerate() {
+                *px = ((i + y + frame_idx * 13) & 0xFF) as u8;
+            }
+        }
+        buf
+    }
+
+    #[test]
+    fn vp9_realtime_encode_decode_roundtrip() {
+        let cfg = EncoderCfg::VPX(VpxEncoderConfig {
+            width: 640,
+            height: 360,
+            quality: 1.0,
+            codec: VpxVideoCodecId::VP9,
+            keyframe_interval: None,
+        });
+        let mut enc = VpxEncoder::new(cfg, false).unwrap();
+        let mut dec = VpxDecoder::new(VpxDecoderConfig {
+            codec: VpxVideoCodecId::VP9,
+        })
+        .unwrap();
+        let yuv = make_synthetic_i420(&enc.yuvfmt(), 0);
+        let vf = enc.encode_to_message(EncodeInput::YUV(&yuv), 0).unwrap();
+        let pkts = &vf.vp9s().frames;
+        assert!(!pkts.is_empty());
+        let decoded: Vec<_> = dec.decode(&pkts[0].data).unwrap().collect();
+        assert_eq!(decoded.len(), 1);
+        assert_eq!(decoded[0].width(), 640);
+        assert_eq!(decoded[0].height(), 360);
+    }
+
+    #[test]
+    #[ignore = "microbenchmark: run with --release -- --ignored --nocapture"]
+    fn bench_vp9_2k_4k_ab() {
+        use std::time::Instant;
+        for (label, w, h, frames) in [("2K", 2560u32, 1440u32, 20usize), ("4K", 3840u32, 2160u32, 12usize)] {
+            let cfg = VpxEncoderConfig {
+                width: w,
+                height: h,
+                quality: 1.0,
+                codec: VpxVideoCodecId::VP9,
+                keyframe_interval: None,
+            };
+            let mut tuned = VpxEncoder::new(EncoderCfg::VPX(cfg), false).unwrap();
+            let fmt = tuned.yuvfmt();
+            let inputs: Vec<Vec<u8>> = (0..frames).map(|i| make_synthetic_i420(&fmt, i)).collect();
+
+            // Baseline encoder with legacy controls (cpu_used=7, AQ=3, tile_rows=0, flush every frame).
+            let mut base = VpxEncoder::new(EncoderCfg::VPX(cfg), false).unwrap();
+            unsafe {
+                vpx_codec_control_(&mut base.ctx, VP8E_SET_CPUUSED as _, 7 as c_int);
+                vpx_codec_control_(&mut base.ctx, VP9E_SET_TILE_ROWS as _, 0 as c_int);
+                vpx_codec_control_(&mut base.ctx, VP9E_SET_AQ_MODE as _, 3 as c_int);
+            }
+
+            let mut base_pkts = Vec::with_capacity(frames);
+            let t0 = Instant::now();
+            for (i, yuv) in inputs.iter().enumerate() {
+                for f in base.encode((i * 16) as i64, yuv, STRIDE_ALIGN).unwrap() {
+                    base_pkts.push(f.data.to_vec());
+                }
+                for f in base.flush().unwrap() {
+                    base_pkts.push(f.data.to_vec());
+                }
+            }
+            let base_enc_ms = t0.elapsed().as_secs_f64() * 1e3 / frames as f64;
+
+            let mut tuned_pkts = Vec::with_capacity(frames);
+            let t1 = Instant::now();
+            for (i, yuv) in inputs.iter().enumerate() {
+                let vf = tuned.encode_to_message(EncodeInput::YUV(yuv), (i * 16) as i64).unwrap();
+                for f in &vf.vp9s().frames {
+                    tuned_pkts.push(f.data.to_vec());
+                }
+            }
+            let tuned_enc_ms = t1.elapsed().as_secs_f64() * 1e3 / frames as f64;
+
+            // Baseline vs tuned decoder (ROW_MT + LOOP_FILTER_OPT).
+            let mut base_dec = VpxDecoder::new(VpxDecoderConfig { codec: VpxVideoCodecId::VP9 }).unwrap();
+            unsafe {
+                vpx_codec_control_(&mut base_dec.ctx, vp8_dec_control_id::VP9D_SET_ROW_MT as _, 0 as c_int);
+                vpx_codec_control_(&mut base_dec.ctx, vp8_dec_control_id::VP9D_SET_LOOP_FILTER_OPT as _, 0 as c_int);
+            }
+            let t2 = Instant::now();
+            for pkt in &base_pkts {
+                let _ = base_dec.decode(pkt).unwrap().count();
+            }
+            let base_dec_ms = t2.elapsed().as_secs_f64() * 1e3 / base_pkts.len().max(1) as f64;
+
+            let mut tuned_dec = VpxDecoder::new(VpxDecoderConfig { codec: VpxVideoCodecId::VP9 }).unwrap();
+            let t3 = Instant::now();
+            for pkt in &tuned_pkts {
+                let _ = tuned_dec.decode(pkt).unwrap().count();
+            }
+            let tuned_dec_ms = t3.elapsed().as_secs_f64() * 1e3 / tuned_pkts.len().max(1) as f64;
+
+            println!(
+                "BENCH VP9 {label} ({w}x{h}, {frames}f): enc base={base_enc_ms:.2}ms ({:.1}fps) vs tuned={tuned_enc_ms:.2}ms ({:.1}fps, {:.2}x) | dec base={base_dec_ms:.2}ms ({:.1}fps) vs tuned={tuned_dec_ms:.2}ms ({:.1}fps, {:.2}x)",
+                1000.0 / base_enc_ms,
+                1000.0 / tuned_enc_ms,
+                base_enc_ms / tuned_enc_ms.max(1e-9),
+                1000.0 / base_dec_ms,
+                1000.0 / tuned_dec_ms,
+                base_dec_ms / tuned_dec_ms.max(1e-9),
+            );
+        }
+    }
+}

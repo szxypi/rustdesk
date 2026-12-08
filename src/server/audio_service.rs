@@ -159,6 +159,23 @@ mod pa_impl {
                 };
                 send_f32(data, &mut encoder, &sp);
             }
+
+            #[cfg(target_os = "android")]
+            if scrap::android::ffi::get_audio_raw(&mut android_data, &mut vec![]).is_some() {
+                // Keep `android_data` as the reusable receive buffer: overwriting it with
+                // an exact-capacity aligned buffer only made the next `get_audio_raw`
+                // reallocate it, which dropped the alignment again.
+                let aligned = align_to_32_if_needed(&android_data);
+                let bytes = aligned.as_deref().unwrap_or(&android_data[..]);
+                // SAFETY: `bytes` is 4-byte aligned (either checked above or freshly
+                // allocated with align 4), and only whole f32s are read from it.
+                let data = unsafe {
+                    std::slice::from_raw_parts::<f32>(bytes.as_ptr() as _, bytes.len() / 4)
+                };
+                send_f32(data, &mut encoder, &sp);
+            } else {
+                hbb_common::sleep(0.1).await;
+            }
         }
         Ok(())
     }

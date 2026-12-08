@@ -132,6 +132,8 @@ class AllPeersLoader {
     _isCleared = false;
     gFFI.recentPeersModel.addListener(_mergeAllPeers);
     gFFI.lanPeersModel.addListener(_mergeAllPeers);
+    gFFI.abModel.addPeerUpdateListener(_listenerKey, _mergeAllPeers);
+    gFFI.groupModel.addPeerUpdateListener(_listenerKey, _mergeAllPeers);
     platformFFI.registerEventHandler(_cbQueryOnlines, _listenerKey,
         (evt) async {
       _updateOnlineState(evt);
@@ -141,6 +143,8 @@ class AllPeersLoader {
   void clear() {
     gFFI.recentPeersModel.removeListener(_mergeAllPeers);
     gFFI.lanPeersModel.removeListener(_mergeAllPeers);
+    gFFI.abModel.removePeerUpdateListener(_listenerKey);
+    gFFI.groupModel.removePeerUpdateListener(_listenerKey);
     platformFFI.unregisterEventHandler(_cbQueryOnlines, _listenerKey);
     _queryOnlineTimer?.cancel();
     _lastQueryOnlineOptions = const [];
@@ -160,6 +164,8 @@ class AllPeersLoader {
     if (gFFI.lanPeersModel.peers.isEmpty) {
       bind.mainLoadLanPeers();
     }
+    // No need to care about peers from abModel, and group model.
+    // Because they will pull data in `refreshCurrentUser()` on startup.
 
     final startTime = DateTime.now();
     _mergeAllPeers();
@@ -174,6 +180,8 @@ class AllPeersLoader {
       return;
     }
     peers = mergeAutocompletePeers(
+      addressBookPeers: gFFI.abModel.allPeers(),
+      groupPeers: gFFI.groupModel.peers,
       lanPeers: gFFI.lanPeersModel.peers,
       recentPeers: gFFI.recentPeersModel.peers,
       restRecentPeerIds: gFFI.recentPeersModel.restPeerIds,
@@ -349,28 +357,17 @@ class AutocompletePeerTileState extends State<AutocompletePeerTile> {
                                                         8, widget.peer.online),
                                                     Expanded(
                                                         child: Text(
-                                                      widget.peer.alias
-                                                              .isNotEmpty
-                                                          ? widget.peer.alias
-                                                          : (widget.peer.ip
-                                                                  .isNotEmpty
-                                                              ? (widget
-                                                                      .peer
-                                                                      .hostname
-                                                                      .isNotEmpty
-                                                                  ? widget.peer
-                                                                      .hostname
-                                                                  : widget.peer
-                                                                      .lanConnectTarget)
-                                                              : formatID(widget
-                                                                  .peer.id)),
+                                                      widget.peer.alias.isEmpty
+                                                          ? formatID(
+                                                              widget.peer.id)
+                                                          : widget.peer.alias,
                                                       overflow:
                                                           TextOverflow.ellipsis,
                                                       style: Theme.of(context)
                                                           .textTheme
                                                           .titleSmall,
                                                     )),
-                                                    widget.peer.ip.isNotEmpty
+                                                    widget.peer.alias.isNotEmpty
                                                         ? Padding(
                                                             padding:
                                                                 const EdgeInsets
@@ -378,31 +375,13 @@ class AutocompletePeerTileState extends State<AutocompletePeerTile> {
                                                                     left: 5,
                                                                     right: 5),
                                                             child: Text(
-                                                              widget.peer
-                                                                  .lanConnectTarget,
+                                                              "(${widget.peer.id})",
                                                               style: greyStyle,
                                                               overflow:
                                                                   TextOverflow
                                                                       .ellipsis,
                                                             ))
-                                                        : (widget.peer.alias
-                                                                .isNotEmpty
-                                                            ? Padding(
-                                                                padding:
-                                                                    const EdgeInsets
-                                                                        .only(
-                                                                        left: 5,
-                                                                        right:
-                                                                            5),
-                                                                child: Text(
-                                                                  "(${widget.peer.id})",
-                                                                  style:
-                                                                      greyStyle,
-                                                                  overflow:
-                                                                      TextOverflow
-                                                                          .ellipsis,
-                                                                ))
-                                                            : Container()),
+                                                        : Container(),
                                                   ])),
                                               Align(
                                                 alignment: Alignment.centerLeft,
@@ -421,6 +400,26 @@ class AutocompletePeerTileState extends State<AutocompletePeerTile> {
                     )
                   ],
                 ))));
-    return child;
+    final colors = _frontN(widget.peer.tags, 25)
+        .map((e) => gFFI.abModel.getCurrentAbTagColor(e))
+        .toList();
+    return Tooltip(
+      message: !(isDesktop || isWebDesktop)
+          ? ''
+          : widget.peer.tags.isNotEmpty
+              ? '${translate('Tags')}: ${widget.peer.tags.join(', ')}'
+              : '',
+      child: Stack(children: [
+        child,
+        if (colors.isNotEmpty)
+          Positioned(
+            top: 5,
+            right: 10,
+            child: CustomPaint(
+              painter: TagPainter(radius: 3, colors: colors),
+            ),
+          )
+      ]),
+    );
   }
 }

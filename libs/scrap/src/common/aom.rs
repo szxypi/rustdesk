@@ -84,7 +84,7 @@ mod webrtc {
 
     fn get_super_block_size(width: u32, height: u32, threads: u32) -> aom_superblock_size_t {
         use aom_superblock_size::*;
-        let resolution = width * height;
+        let resolution = (width as u64) * (height as u64);
         if threads >= 4 && resolution >= 960 * 540 && resolution < 1920 * 1080 {
             AOM_SUPERBLOCK_SIZE_64X64
         } else {
@@ -144,11 +144,23 @@ mod webrtc {
             }};
         }
 
+        let pixels = (cfg.g_w as u64) * (cfg.g_h as u64);
+        let high_res = pixels >= 2560 * 1440;
         call_ctl!(ctx, AOME_SET_CPUUSED, get_cpu_speed(cfg.g_w, cfg.g_h));
-        call_ctl!(ctx, AV1E_SET_ENABLE_CDEF, 1);
+        if high_res {
+            // Best-effort speed 11 on libaom >= 3.6; older libaom keeps 10 cleanly.
+            call_ctl!(ctx, AOME_SET_CPUUSED, 11 as std::os::raw::c_int);
+        }
+        // Disable expensive CDEF in-loop filter on >=2K realtime LAN (speeds up both encode & decode).
+        call_ctl!(
+            ctx,
+            AV1E_SET_ENABLE_CDEF,
+            if high_res { 0 } else { 1 }
+        );
         call_ctl!(ctx, AV1E_SET_ENABLE_TPL_MODEL, 0);
         call_ctl!(ctx, AV1E_SET_DELTAQ_MODE, 0);
         call_ctl!(ctx, AV1E_SET_ENABLE_ORDER_HINT, 0);
+        // Keep AQ_MODE=3 (cyclic refresh) and PALETTE=1: improves both screen-content speed & decode efficiency.
         call_ctl!(ctx, AV1E_SET_AQ_MODE, 3);
         call_ctl!(ctx, AOME_SET_MAX_INTRA_BITRATE_PCT, 300);
         call_ctl!(ctx, AV1E_SET_COEFF_COST_UPD_FREQ, 3);
@@ -164,9 +176,6 @@ mod webrtc {
             AV1E_SET_TILE_COLUMNS
         };
         call_ctl!(ctx, tile_set, tile_log2(cfg.g_threads));
-        if (cfg.g_w as u64) * (cfg.g_h as u64) >= 2560 * 1440 {
-            call_ctl!(ctx, AV1E_SET_TILE_ROWS, 1 as std::os::raw::c_uint);
-        }
         call_ctl!(ctx, AV1E_SET_ROW_MT, 1);
         call_ctl!(ctx, AV1E_SET_ENABLE_OBMC, 0);
         call_ctl!(ctx, AV1E_SET_NOISE_SENSITIVITY, 0);
@@ -463,6 +472,18 @@ impl AomDecoder {
             0,
             AOM_DECODER_ABI_VERSION as _,
         ));
+        // Tile-column MT already saturates cores on 2K/4K streams; libaom's default
+        // decoder ROW_MT adds row-sync contention that slows 2K/4K realtime decode.
+        call_aom_allow_err!(aom_codec_control(
+            &mut ctx,
+            aom_dec_control_id::AV1D_SET_ROW_MT as i32,
+            0 as std::os::raw::c_uint
+        ));
+        call_aom_allow_err!(aom_codec_control(
+            &mut ctx,
+            aom_dec_control_id::AV1D_SET_SKIP_FILM_GRAIN as i32,
+            1 as std::os::raw::c_int
+        ));
         Ok(Self { ctx })
     }
 
@@ -584,3 +605,130 @@ impl Drop for Image {
 }
 
 unsafe impl Send for aom_codec_ctx_t {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::codec::EncoderCfg;
+
+    fn make_synthetic_i420(fmt: &EncodeYuvFormat, frame_idx: usize) -> Vec<u8> {
+        let mut buf = vec![0x80u8; fmt.h * fmt.stride[0] * 2];
+        let sy = fmt.stride[0];
+        for y in 0..fmt.h {
+            let row_val = ((y / 16) as u8).wrapping_mul(7).wrapping_add(32);
+            buf[y * sy..y * sy + fmt.w].fill(row_val);
+        }
+        let bw = (fmt.w / 4).min(640);
+        let bh = (fmt.h / 4).min(360);
+        let x0 = (frame_idx * 37) % (fmt.w - bw);
+        let y0 = (frame_idx * 23) % (fmt.h - bh);
+        for y in y0..y0 + bh {
+            let row = &mut buf[y * sy + x0..y * sy + x0 + bw];
+            for (i, px) in row.iter_mut().enumerate() {
+                *px = ((i + y + frame_idx * 13) & 0xFF) as u8;
+            }
+        }
+        buf
+    }
+
+    #[test]
+    fn av1_realtime_encode_decode_roundtrip() {
+        let cfg = EncoderCfg::AOM(AomEncoderConfig {
+            width: 640,
+            height: 360,
+            quality: 1.0,
+            keyframe_interval: None,
+        });
+        let mut enc = AomEncoder::new(cfg, false).unwrap();
+        let mut dec = AomDecoder::new().unwrap();
+        let yuv = make_synthetic_i420(&enc.yuvfmt(), 0);
+        let vf = enc.encode_to_message(EncodeInput::YUV(&yuv), 0).unwrap();
+        let pkts = &vf.av1s().frames;
+        assert!(!pkts.is_empty());
+        let decoded: Vec<_> = dec.decode(&pkts[0].data).unwrap().collect();
+        assert_eq!(decoded.len(), 1);
+        assert_eq!(decoded[0].width(), 640);
+        assert_eq!(decoded[0].height(), 360);
+    }
+
+    #[test]
+    #[ignore = "microbenchmark: run with --release -- --ignored --nocapture"]
+    fn bench_av1_2k_4k_ab() {
+        use aome_enc_control_id::*;
+        use std::time::Instant;
+        for (label, w, h, frames) in [("2K", 2560u32, 1440u32, 16usize), ("4K", 3840u32, 2160u32, 10usize)] {
+            let cfg = AomEncoderConfig {
+                width: w,
+                height: h,
+                quality: 1.0,
+                keyframe_interval: None,
+            };
+            let mut tuned = AomEncoder::new(EncoderCfg::AOM(cfg), false).unwrap();
+            let fmt = tuned.yuvfmt();
+            let inputs: Vec<Vec<u8>> = (0..frames).map(|i| make_synthetic_i420(&fmt, i)).collect();
+
+            // Baseline encoder with prior controls (cpu_used=10, CDEF=1, AQ=3, PALETTE=1, SB=DYNAMIC, tile_rows=0).
+            let mut base = AomEncoder::new(EncoderCfg::AOM(cfg), false).unwrap();
+            unsafe {
+                aom_codec_control(&mut base.ctx, AOME_SET_CPUUSED as i32, 10 as std::os::raw::c_int);
+                aom_codec_control(&mut base.ctx, AV1E_SET_ENABLE_CDEF as i32, 1 as std::os::raw::c_uint);
+                aom_codec_control(&mut base.ctx, AV1E_SET_AQ_MODE as i32, 3 as std::os::raw::c_uint);
+                aom_codec_control(&mut base.ctx, AV1E_SET_ENABLE_PALETTE as i32, 1 as std::os::raw::c_int);
+                aom_codec_control(&mut base.ctx, AV1E_SET_TILE_ROWS as i32, 0 as std::os::raw::c_uint);
+                aom_codec_control(
+                    &mut base.ctx,
+                    AV1E_SET_SUPERBLOCK_SIZE as i32,
+                    aom_superblock_size::AOM_SUPERBLOCK_SIZE_DYNAMIC as std::os::raw::c_uint,
+                );
+            }
+
+            let mut base_pkts = Vec::with_capacity(frames);
+            let t0 = Instant::now();
+            for (i, yuv) in inputs.iter().enumerate() {
+                let vf = base.encode_to_message(EncodeInput::YUV(yuv), (i * 16) as i64).unwrap();
+                for f in &vf.av1s().frames {
+                    base_pkts.push(f.data.to_vec());
+                }
+            }
+            let base_enc_ms = t0.elapsed().as_secs_f64() * 1e3 / frames as f64;
+
+            let mut tuned_pkts = Vec::with_capacity(frames);
+            let t1 = Instant::now();
+            for (i, yuv) in inputs.iter().enumerate() {
+                let vf = tuned.encode_to_message(EncodeInput::YUV(yuv), (i * 16) as i64).unwrap();
+                for f in &vf.av1s().frames {
+                    tuned_pkts.push(f.data.to_vec());
+                }
+            }
+            let tuned_enc_ms = t1.elapsed().as_secs_f64() * 1e3 / frames as f64;
+
+            let mut base_dec = AomDecoder::new().unwrap();
+            unsafe {
+                // Baseline upstream decoder left libaom's default AV1D_SET_ROW_MT=1.
+                aom_codec_control(&mut base_dec.ctx, aom_dec_control_id::AV1D_SET_ROW_MT as i32, 1 as std::os::raw::c_uint);
+            }
+            let t2 = Instant::now();
+            for pkt in &base_pkts {
+                let _ = base_dec.decode(pkt).unwrap().count();
+            }
+            let base_dec_ms = t2.elapsed().as_secs_f64() * 1e3 / base_pkts.len().max(1) as f64;
+
+            let mut tuned_dec = AomDecoder::new().unwrap();
+            let t3 = Instant::now();
+            for pkt in &tuned_pkts {
+                let _ = tuned_dec.decode(pkt).unwrap().count();
+            }
+            let tuned_dec_ms = t3.elapsed().as_secs_f64() * 1e3 / tuned_pkts.len().max(1) as f64;
+
+            println!(
+                "BENCH AV1 {label} ({w}x{h}, {frames}f): enc base={base_enc_ms:.2}ms ({:.1}fps) vs tuned={tuned_enc_ms:.2}ms ({:.1}fps, {:.2}x) | dec base={base_dec_ms:.2}ms ({:.1}fps) vs tuned={tuned_dec_ms:.2}ms ({:.1}fps, {:.2}x)",
+                1000.0 / base_enc_ms,
+                1000.0 / tuned_enc_ms,
+                base_enc_ms / tuned_enc_ms.max(1e-9),
+                1000.0 / base_dec_ms,
+                1000.0 / tuned_dec_ms,
+                base_dec_ms / tuned_dec_ms.max(1e-9),
+            );
+        }
+    }
+}

@@ -6,12 +6,91 @@
 
 include!(concat!(env!("OUT_DIR"), "/yuv_ffi.rs"));
 
+#[cfg(not(target_os = "ios"))]
 use crate::PixelBuffer;
 use crate::{generate_call_macro, EncodeYuvFormat, TraitPixelBuffer};
 use hbb_common::{bail, log, ResultType};
 
 generate_call_macro!(call_yuv, false);
 
+// Parallelize only at >=2K where libyuv work outweighs std::thread::scope spawn overhead.
+const PARALLEL_CSC_MIN_PIXELS: usize = 2560 * 1440;
+const PARALLEL_CSC_MIN_HEIGHT: usize = 64;
+const PARALLEL_CSC_MAX_BANDS: usize = 4;
+
+#[derive(Clone, Copy)]
+pub(crate) struct SendConstPtr(pub(crate) *const u8);
+unsafe impl Send for SendConstPtr {}
+unsafe impl Sync for SendConstPtr {}
+
+#[derive(Clone, Copy)]
+pub(crate) struct SendMutPtr(pub(crate) *mut u8);
+unsafe impl Send for SendMutPtr {}
+unsafe impl Sync for SendMutPtr {}
+
+#[inline]
+pub(crate) fn csc_band_count(width: usize, height: usize) -> usize {
+    if width.saturating_mul(height) < PARALLEL_CSC_MIN_PIXELS || height < PARALLEL_CSC_MIN_HEIGHT {
+        return 1;
+    }
+    num_cpus::get().clamp(1, PARALLEL_CSC_MAX_BANDS)
+}
+
+#[inline]
+pub(crate) fn csc_band_range(height: usize, band: usize, bands: usize) -> (usize, usize) {
+    let y0 = (height * band / bands) & !1;
+    let y1 = if band + 1 == bands {
+        height
+    } else {
+        (height * (band + 1) / bands) & !1
+    };
+    (y0, y1)
+}
+
+#[inline]
+pub(crate) fn run_parallel_bands<F>(width: usize, height: usize, f: F) -> ResultType<()>
+where
+    F: Fn(usize, usize) -> i32 + Sync,
+{
+    let bands = csc_band_count(width, height);
+    if bands <= 1 {
+        let rc = f(0, height);
+        if rc != 0 {
+            bail!("libyuv conversion failed: errcode={rc}");
+        }
+        return Ok(());
+    }
+    let mut err_code = 0i32;
+    std::thread::scope(|scope| {
+        let mut handles = Vec::with_capacity(bands - 1);
+        for band in 1..bands {
+            let (y0, y1) = csc_band_range(height, band, bands);
+            if y1 > y0 {
+                let f_ref = &f;
+                handles.push(scope.spawn(move || f_ref(y0, y1 - y0)));
+            }
+        }
+        let (y0, y1) = csc_band_range(height, 0, bands);
+        if y1 > y0 {
+            let rc = f(y0, y1 - y0);
+            if rc != 0 {
+                err_code = rc;
+            }
+        }
+        for h in handles {
+            let rc = h.join().unwrap_or(-1);
+            if rc != 0 && err_code == 0 {
+                err_code = rc;
+            }
+        }
+    });
+    if err_code != 0 {
+        bail!("libyuv parallel conversion failed: errcode={err_code}");
+    }
+    Ok(())
+}
+
+#[cfg(not(target_os = "ios"))]
 pub fn convert_to_yuv(
     captured: &PixelBuffer,
     dst_fmt: EncodeYuvFormat,
@@ -67,24 +146,43 @@ pub fn convert_to_yuv(
             let dst_y = dst.as_mut_ptr();
             let dst_u = dst[dst_fmt.u..].as_mut_ptr();
             let dst_v = dst[dst_fmt.v..].as_mut_ptr();
-            let f = match src_pixfmt {
+            let f: unsafe extern "C" fn(
+                *const u8,
+                std::os::raw::c_int,
+                *mut u8,
+                std::os::raw::c_int,
+                *mut u8,
+                std::os::raw::c_int,
+                *mut u8,
+                std::os::raw::c_int,
+                std::os::raw::c_int,
+                std::os::raw::c_int,
+            ) -> std::os::raw::c_int = match src_pixfmt {
                 crate::Pixfmt::BGRA => ARGBToI420,
                 crate::Pixfmt::RGBA => ABGRToI420,
                 crate::Pixfmt::RGB565LE => RGB565ToI420,
                 _ => bail!(unsupported),
             };
-            call_yuv!(f(
-                src.as_ptr(),
-                src_stride[0] as _,
-                dst_y,
-                dst_stride_y as _,
-                dst_u,
-                dst_stride_uv as _,
-                dst_v,
-                dst_stride_uv as _,
-                src_width as _,
-                src_height as _,
-            ));
+            let src_ptr = SendConstPtr(src.as_ptr());
+            let dst_y_ptr = SendMutPtr(dst_y);
+            let dst_u_ptr = SendMutPtr(dst_u);
+            let dst_v_ptr = SendMutPtr(dst_v);
+            let src_s = src_stride[0];
+            run_parallel_bands(src_width, src_height, |y0, band_h| unsafe {
+                let uv_y0 = y0 >> 1;
+                f(
+                    src_ptr.0.add(y0 * src_s),
+                    src_s as _,
+                    dst_y_ptr.0.add(y0 * dst_stride_y),
+                    dst_stride_y as _,
+                    dst_u_ptr.0.add(uv_y0 * dst_stride_uv),
+                    dst_stride_uv as _,
+                    dst_v_ptr.0.add(uv_y0 * dst_stride_uv),
+                    dst_stride_uv as _,
+                    src_width as _,
+                    band_h as _,
+                )
+            })?;
         }
         (crate::Pixfmt::BGRA, crate::Pixfmt::NV12)
         | (crate::Pixfmt::RGBA, crate::Pixfmt::NV12)
@@ -115,22 +213,37 @@ pub fn convert_to_yuv(
                 }
                 _ => bail!(unsupported),
             };
-            let f = match src_pixfmt {
+            let f: unsafe extern "C" fn(
+                *const u8,
+                std::os::raw::c_int,
+                *mut u8,
+                std::os::raw::c_int,
+                *mut u8,
+                std::os::raw::c_int,
+                std::os::raw::c_int,
+                std::os::raw::c_int,
+            ) -> std::os::raw::c_int = match src_pixfmt {
                 crate::Pixfmt::BGRA => ARGBToNV12,
                 crate::Pixfmt::RGBA => ABGRToNV12,
                 crate::Pixfmt::RGB565LE => ARGBToNV12,
                 _ => bail!(unsupported),
             };
-            call_yuv!(f(
-                input,
-                input_stride as _,
-                dst_y,
-                dst_stride_y as _,
-                dst_uv,
-                dst_stride_uv as _,
-                src_width as _,
-                src_height as _,
-            ));
+            let src_ptr = SendConstPtr(input);
+            let dst_y_ptr = SendMutPtr(dst_y);
+            let dst_uv_ptr = SendMutPtr(dst_uv);
+            run_parallel_bands(src_width, src_height, |y0, band_h| unsafe {
+                let uv_y0 = y0 >> 1;
+                f(
+                    src_ptr.0.add(y0 * input_stride),
+                    input_stride as _,
+                    dst_y_ptr.0.add(y0 * dst_stride_y),
+                    dst_stride_y as _,
+                    dst_uv_ptr.0.add(uv_y0 * dst_stride_uv),
+                    dst_stride_uv as _,
+                    src_width as _,
+                    band_h as _,
+                )
+            })?;
         }
         (crate::Pixfmt::BGRA, crate::Pixfmt::I444)
         | (crate::Pixfmt::RGBA, crate::Pixfmt::I444)
@@ -176,18 +289,24 @@ pub fn convert_to_yuv(
                 _ => bail!(unsupported),
             };
 
-            call_yuv!(ARGBToI444(
-                input,
-                input_stride as _,
-                dst_y,
-                dst_stride_y as _,
-                dst_u,
-                dst_stride_u as _,
-                dst_v,
-                dst_stride_v as _,
-                src_width as _,
-                src_height as _,
-            ));
+            let src_ptr = SendConstPtr(input);
+            let dst_y_ptr = SendMutPtr(dst_y);
+            let dst_u_ptr = SendMutPtr(dst_u);
+            let dst_v_ptr = SendMutPtr(dst_v);
+            run_parallel_bands(src_width, src_height, |y0, band_h| unsafe {
+                ARGBToI444(
+                    src_ptr.0.add(y0 * input_stride),
+                    input_stride as _,
+                    dst_y_ptr.0.add(y0 * dst_stride_y),
+                    dst_stride_y as _,
+                    dst_u_ptr.0.add(y0 * dst_stride_u),
+                    dst_stride_u as _,
+                    dst_v_ptr.0.add(y0 * dst_stride_v),
+                    dst_stride_v as _,
+                    src_width as _,
+                    band_h as _,
+                )
+            })?;
         }
         _ => {
             bail!(unsupported);
@@ -196,6 +315,7 @@ pub fn convert_to_yuv(
     Ok(())
 }
 
+#[cfg(not(target_os = "ios"))]
 pub fn convert(captured: &PixelBuffer, pixfmt: crate::Pixfmt, dst: &mut Vec<u8>) -> ResultType<()> {
     if captured.pixfmt() == pixfmt {
         dst.extend_from_slice(captured.data());
@@ -216,18 +336,249 @@ pub fn convert(captured: &PixelBuffer, pixfmt: crate::Pixfmt, dst: &mut Vec<u8>)
     match (src_pixfmt, pixfmt) {
         (crate::Pixfmt::BGRA, crate::Pixfmt::RGBA) | (crate::Pixfmt::RGBA, crate::Pixfmt::BGRA) => {
             dst.resize(src.len(), 0);
-            call_yuv!(ABGRToARGB(
-                src.as_ptr(),
-                src_stride[0] as _,
-                dst.as_mut_ptr(),
-                src_stride[0] as _,
-                src_width as _,
-                src_height as _,
-            ));
+            let src_ptr = SendConstPtr(src.as_ptr());
+            let dst_ptr = SendMutPtr(dst.as_mut_ptr());
+            let stride = src_stride[0];
+            run_parallel_bands(src_width, src_height, |y0, band_h| unsafe {
+                ABGRToARGB(
+                    src_ptr.0.add(y0 * stride),
+                    stride as _,
+                    dst_ptr.0.add(y0 * stride),
+                    stride as _,
+                    src_width as _,
+                    band_h as _,
+                )
+            })?;
         }
         _ => {
             bail!(unsupported);
         }
     }
     Ok(())
+}
+
+#[cfg(all(test, not(target_os = "ios")))]
+mod tests {
+    use super::*;
+    use crate::{ImageFormat, ImageRgb};
+
+    fn make_pattern_bgra(w: usize, h: usize) -> Vec<u8> {
+        let mut buf = vec![0u8; w * h * 4];
+        for y in 0..h {
+            for x in 0..w {
+                let idx = (y * w + x) * 4;
+                buf[idx] = ((x * 3 + y) & 0xFF) as u8;
+                buf[idx + 1] = ((x + y * 5) & 0xFF) as u8;
+                buf[idx + 2] = ((x ^ y) & 0xFF) as u8;
+                buf[idx + 3] = 255;
+            }
+        }
+        buf
+    }
+
+    #[test]
+    fn parallel_bgra_to_i420_and_nv12_match_single_thread_bit_exact() {
+        let (w, h) = (2560usize, 1440usize);
+        let bgra = make_pattern_bgra(w, h);
+        let stride_y = w;
+        let stride_uv = w / 2;
+        let fmt_i420 = EncodeYuvFormat {
+            pixfmt: crate::Pixfmt::I420,
+            w,
+            h,
+            stride: vec![stride_y, stride_uv, stride_uv],
+            u: stride_y * h,
+            v: stride_y * h + stride_uv * (h / 2),
+        };
+        let mut par_i420 = Vec::new();
+        let mut mid = Vec::new();
+        let pb = PixelBuffer::new(&bgra, crate::Pixfmt::BGRA, w, h);
+        convert_to_yuv(&pb, fmt_i420.clone(), &mut par_i420, &mut mid).unwrap();
+
+        let mut seq_i420 = vec![0u8; h * stride_y * 2];
+        unsafe {
+            assert_eq!(
+                ARGBToI420(
+                    bgra.as_ptr(),
+                    (w * 4) as _,
+                    seq_i420.as_mut_ptr(),
+                    stride_y as _,
+                    seq_i420[fmt_i420.u..].as_mut_ptr(),
+                    stride_uv as _,
+                    seq_i420[fmt_i420.v..].as_mut_ptr(),
+                    stride_uv as _,
+                    w as _,
+                    h as _,
+                ),
+                0
+            );
+        }
+        assert_eq!(par_i420, seq_i420);
+
+        // Also verify NV12 bit-exactness.
+        let fmt_nv12 = EncodeYuvFormat {
+            pixfmt: crate::Pixfmt::NV12,
+            w,
+            h,
+            stride: vec![w, w],
+            u: w * h,
+            v: 0,
+        };
+        let mut par_nv12 = Vec::new();
+        convert_to_yuv(&pb, fmt_nv12.clone(), &mut par_nv12, &mut mid).unwrap();
+        let mut seq_nv12 = vec![0u8; par_nv12.len()];
+        unsafe {
+            assert_eq!(
+                ARGBToNV12(
+                    bgra.as_ptr(),
+                    (w * 4) as _,
+                    seq_nv12.as_mut_ptr(),
+                    w as _,
+                    seq_nv12[fmt_nv12.u..].as_mut_ptr(),
+                    w as _,
+                    w as _,
+                    h as _,
+                ),
+                0
+            );
+        }
+        assert_eq!(par_nv12, seq_nv12);
+
+        // Also verify decode-side I420 -> ARGB parallel vs single-thread bit-exactness.
+        let mut par_rgb = ImageRgb::new(ImageFormat::ARGB, 1);
+        par_rgb.w = w;
+        par_rgb.h = h;
+        par_rgb.raw.resize(w * h * 4, 0);
+        crate::common::parallel_i420_to_rgb(
+            &seq_i420,
+            stride_y as i32,
+            &seq_i420[fmt_i420.u..],
+            stride_uv as i32,
+            &seq_i420[fmt_i420.v..],
+            stride_uv as i32,
+            &mut par_rgb.raw,
+            (w * 4) as i32,
+            w,
+            h,
+            ImageFormat::ARGB,
+        );
+        let mut seq_rgb = vec![0u8; w * h * 4];
+        unsafe {
+            assert_eq!(
+                I420ToARGB(
+                    seq_i420.as_ptr(),
+                    stride_y as _,
+                    seq_i420[fmt_i420.u..].as_ptr(),
+                    stride_uv as _,
+                    seq_i420[fmt_i420.v..].as_ptr(),
+                    stride_uv as _,
+                    seq_rgb.as_mut_ptr(),
+                    (w * 4) as _,
+                    w as _,
+                    h as _,
+                ),
+                0
+            );
+        }
+        assert_eq!(par_rgb.raw, seq_rgb);
+    }
+
+    #[test]
+    #[ignore = "microbenchmark: run with --release -- --ignored --nocapture"]
+    fn bench_csc_2k_4k_ab() {
+        use std::time::Instant;
+        for (label, w, h, iters) in [
+            ("1080p", 1920usize, 1080usize, 80usize),
+            ("2K", 2560usize, 1440usize, 60usize),
+            ("4K", 3840usize, 2160usize, 40usize),
+        ] {
+            let bgra = make_pattern_bgra(w, h);
+            let stride_y = w;
+            let stride_uv = w / 2;
+            let fmt = EncodeYuvFormat {
+                pixfmt: crate::Pixfmt::I420,
+                w,
+                h,
+                stride: vec![stride_y, stride_uv, stride_uv],
+                u: stride_y * h,
+                v: stride_y * h + stride_uv * (h / 2),
+            };
+            let pb = PixelBuffer::new(&bgra, crate::Pixfmt::BGRA, w, h);
+            let mut yuv = vec![0u8; h * stride_y * 2];
+            let mut mid = Vec::new();
+            let mut rgb = vec![0u8; w * h * 4];
+
+            // Warm up
+            convert_to_yuv(&pb, fmt.clone(), &mut yuv, &mut mid).unwrap();
+
+            let t0 = Instant::now();
+            for _ in 0..iters {
+                unsafe {
+                    ARGBToI420(
+                        bgra.as_ptr(),
+                        (w * 4) as _,
+                        yuv.as_mut_ptr(),
+                        stride_y as _,
+                        yuv[fmt.u..].as_mut_ptr(),
+                        stride_uv as _,
+                        yuv[fmt.v..].as_mut_ptr(),
+                        stride_uv as _,
+                        w as _,
+                        h as _,
+                    );
+                }
+            }
+            let seq_enc_ms = t0.elapsed().as_secs_f64() * 1e3 / iters as f64;
+
+            let t1 = Instant::now();
+            for _ in 0..iters {
+                convert_to_yuv(&pb, fmt.clone(), &mut yuv, &mut mid).unwrap();
+            }
+            let par_enc_ms = t1.elapsed().as_secs_f64() * 1e3 / iters as f64;
+
+            let t2 = Instant::now();
+            for _ in 0..iters {
+                unsafe {
+                    I420ToARGB(
+                        yuv.as_ptr(),
+                        stride_y as _,
+                        yuv[fmt.u..].as_ptr(),
+                        stride_uv as _,
+                        yuv[fmt.v..].as_ptr(),
+                        stride_uv as _,
+                        rgb.as_mut_ptr(),
+                        (w * 4) as _,
+                        w as _,
+                        h as _,
+                    );
+                }
+            }
+            let seq_dec_ms = t2.elapsed().as_secs_f64() * 1e3 / iters as f64;
+
+            let t3 = Instant::now();
+            for _ in 0..iters {
+                crate::common::parallel_i420_to_rgb(
+                    &yuv,
+                    stride_y as i32,
+                    &yuv[fmt.u..],
+                    stride_uv as i32,
+                    &yuv[fmt.v..],
+                    stride_uv as i32,
+                    &mut rgb,
+                    (w * 4) as i32,
+                    w,
+                    h,
+                    ImageFormat::ARGB,
+                );
+            }
+            let par_dec_ms = t3.elapsed().as_secs_f64() * 1e3 / iters as f64;
+
+            println!(
+                "BENCH CSC {label} ({w}x{h}, {} bands): BGRA->I420 seq={seq_enc_ms:.2}ms vs par={par_enc_ms:.2}ms ({:.2}x) | I420->ARGB seq={seq_dec_ms:.2}ms vs par={par_dec_ms:.2}ms ({:.2}x)",
+                csc_band_count(w, h),
+                seq_enc_ms / par_enc_ms.max(1e-9),
+                seq_dec_ms / par_dec_ms.max(1e-9),
+            );
+        }
+    }
 }

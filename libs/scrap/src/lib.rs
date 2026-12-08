@@ -20,4 +20,7 @@ pub mod wayland;
 #[cfg(dxgi)]
 pub mod dxgi;
 
+#[cfg(target_os = "android")]
+pub mod android;
+
 mod common;

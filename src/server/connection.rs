@@ -50,6 +50,8 @@ use base::{
     fs::{self, can_enable_overwrite_detection, JobType},
     message_proto::{option_message::BoolOption, permission_info::Permission},
 };
+#[cfg(any(target_os = "android", target_os = "ios"))]
+use scrap::android::{call_main_service_key_event, call_main_service_pointer_input};
 use scrap::camera;
 use serde_derive::Serialize;
 use serde_json::{json, value::Value};
@@ -387,7 +389,6 @@ pub struct Connection<'a> {
     read_jobs: Vec<fs::TransferJob>,
     timer: crate::RustDeskInterval,
     file_timer: crate::RustDeskInterval,
-    last_file_log: Instant,
     file_transfer: Option<(String, bool)>,
     view_camera: bool,
     terminal: bool,
@@ -609,6 +610,7 @@ impl Connection<'_> {
         let (tx_video, mut rx_video) = mpsc::unbounded_channel::<(Instant, Arc<Message>)>();
         let (tx_input, _rx_input) = std_mpsc::channel();
         let (tx_from_authed, mut rx_from_authed) = mpsc::unbounded_channel::<ipc::Data>();
+        let mut hbbs_rx = crate::hbbs_http::sync::signal_receiver();
         let (tx_post_seq, rx_post_seq) = mpsc::unbounded_channel();
         tokio::spawn(async move {
             Self::post_seq_loop(rx_post_seq).await;
@@ -634,7 +636,6 @@ impl Connection<'_> {
             read_jobs: Vec::new(),
             timer: crate::rustdesk_interval(time::interval(SEC30)),
             file_timer: crate::rustdesk_interval(time::interval(SEC30)),
-            last_file_log: Instant::now() - Duration::from_secs(1),
             file_transfer: None,
             view_camera: false,
             terminal: false,
@@ -1122,15 +1123,10 @@ impl Connection<'_> {
                 },
                 _ = conn.file_timer.tick() => {
                     if !conn.read_jobs.is_empty() {
-                        const FILE_LOG_IPC_INTERVAL: Duration = Duration::from_millis(100);
-                        if conn.last_file_log.elapsed() >= FILE_LOG_IPC_INTERVAL {
-                            conn.last_file_log = Instant::now();
-                            conn.send_to_cm(ipc::Data::FileTransferLog(("transfer".to_string(), fs::serialize_transfer_jobs(&conn.read_jobs))));
-                        }
+                        conn.send_to_cm(ipc::Data::FileTransferLog(("transfer".to_string(), fs::serialize_transfer_jobs(&conn.read_jobs))));
                         match fs::handle_read_jobs(&mut conn.read_jobs, conn.stream).await {
                             Ok(log) => {
                                 if !log.is_empty() {
-                                    conn.last_file_log = Instant::now();
                                     conn.send_to_cm(ipc::Data::FileTransferLog(("transfer".to_string(), log)));
                                 }
                             }
@@ -1143,132 +1139,84 @@ impl Connection<'_> {
                         conn.file_timer = crate::rustdesk_interval(time::interval_at(Instant::now() + SEC30, SEC30));
                     }
                 }
-                Some((instant, value)) = rx_video.recv(), if rx.is_empty() => {
-                    const MAX_VIDEO_BURST: usize = 4;
-                    let mut burst = 0usize;
-                    let mut next_item = Some((instant, value));
-                    let mut send_err: Option<String> = None;
-                    while let Some((inst, val)) = next_item.take() {
-                        if !conn.video_ack_required {
-                            if let Some(message::Union::VideoFrame(vf)) = &val.union {
-                                video_service::notify_video_frame_fetched(vf.display as usize, id, Some(inst.into()));
-                            }
-                        }
-                        if let Err(err) = conn.stream.feed(&val as &Message).await {
-                            send_err = Some(err.to_string());
-                            break;
-                        }
-                        burst += 1;
-                        if burst < MAX_VIDEO_BURST && rx.is_empty() {
-                            if let Ok(item) = rx_video.try_recv() {
-                                next_item = Some(item);
-                            }
+                Ok(conns) = hbbs_rx.recv() => {
+                    if conns.contains(&id) {
+                        manual_disconnect = true;
+                        conn.send_close_reason_no_retry("Closed manually by web console").await;
+                        conn.on_close("web console", true).await;
+                        break;
+                    }
+                }
+                Some((instant, value)) = rx_video.recv() => {
+                    if !conn.video_ack_required {
+                        if let Some(message::Union::VideoFrame(vf)) = &value.union {
+                            video_service::notify_video_frame_fetched(vf.display as usize, id, Some(instant.into()));
                         }
                     }
-                    if send_err.is_none() {
-                        if let Err(err) = conn.stream.flush().await {
-                            send_err = Some(err.to_string());
-                        }
-                    }
-                    if let Some(err) = send_err {
-                        conn.on_close(&err, false).await;
+                    if let Err(err) = conn.stream.send(&value as &Message).await {
+                        conn.on_close(&err.to_string(), false).await;
                         break;
                     }
                 },
                 Some((instant, value)) = rx.recv() => {
-                    const MAX_CTRL_BURST: usize = 16;
-                    let mut burst = 0usize;
-                    let mut next_item = Some((instant, value));
-                    let mut should_break = false;
-                    let mut fed_any = false;
-                    while let Some((inst, val)) = next_item.take() {
-                        let latency = inst.elapsed().as_millis() as i64;
-                        #[allow(unused_mut)]
-                        let mut msg = val;
+                    let latency = instant.elapsed().as_millis() as i64;
+                    #[allow(unused_mut)]
+                    let mut msg = value;
 
-                        if latency > 1000 {
-                            if matches!(&msg.union, Some(message::Union::AudioFrame(_))) {
-                                if burst + 1 < MAX_CTRL_BURST {
-                                    if let Ok(item) = rx.try_recv() {
-                                        next_item = Some(item);
-                                        burst += 1;
-                                    }
+                    if latency > 1000 {
+                        match &msg.union {
+                            Some(message::Union::AudioFrame(_)) => {
+                                // log::info!("audio frame latency {}", instant.elapsed().as_secs_f32());
+                                continue;
+                            }
+                            _ => {}
+                        }
+                    }
+                    match &msg.union {
+                        Some(message::Union::Misc(m)) => {
+                            match &m.union {
+                                Some(misc::Union::StopService(_)) => {
+                                    conn.send_close_reason_no_retry("").await;
+                                    conn.on_close("stop service", false).await;
+                                    break;
+                                }
+                                _ => {},
+                            }
+                        }
+                        Some(message::Union::PeerInfo(_pi)) => {
+                            conn.refresh_video_display(None);
+                            #[cfg(target_os = "macos")]
+                            conn.retina.set_displays(&_pi.displays);
+                        }
+                        Some(message::Union::CursorPosition(pos)) => {
+                            #[cfg(not(any(target_os = "android", target_os = "ios")))]
+                            {
+                                if conn.follow_remote_cursor {
+                                    conn.handle_cursor_switch_display(pos.clone()).await;
+                                }
+                            }
+                            #[cfg(target_os = "macos")]
+                            if let Some(new_msg) = conn.retina.on_cursor_pos(&pos, conn.display_idx) {
+                                msg = Arc::new(new_msg);
+                            }
+                        }
+                        Some(message::Union::MultiClipboards(_multi_clipboards)) => {
+                            #[cfg(not(target_os = "ios"))]
+                            if let Some(msg_out) = crate::clipboard::get_msg_if_not_support_multi_clip(&conn.lr.version, &conn.lr.my_platform, _multi_clipboards) {
+                                if let Err(err) = conn.stream.send(&msg_out).await {
+                                    conn.on_close(&err.to_string(), false).await;
+                                    break;
                                 }
                                 continue;
                             }
                         }
-                        let mut handled_special = false;
-                        match &msg.union {
-                            Some(message::Union::Misc(m)) => {
-                                match &m.union {
-                                    Some(misc::Union::StopService(_)) => {
-                                        if fed_any {
-                                            allow_err!(conn.stream.flush().await);
-                                        }
-                                        conn.send_close_reason_no_retry("").await;
-                                        conn.on_close("stop service", false).await;
-                                        should_break = true;
-                                        break;
-                                    }
-                                    _ => {},
-                                }
-                            }
-                            Some(message::Union::PeerInfo(_pi)) => {
-                                conn.refresh_video_display(None);
-                                #[cfg(target_os = "macos")]
-                                conn.retina.set_displays(&_pi.displays);
-                            }
-                            Some(message::Union::CursorPosition(pos)) => {
-                                #[cfg(not(any(target_os = "android", target_os = "ios")))]
-                                {
-                                    if conn.follow_remote_cursor {
-                                        conn.handle_cursor_switch_display(pos.clone()).await;
-                                    }
-                                }
-                                #[cfg(target_os = "macos")]
-                                if let Some(new_msg) = conn.retina.on_cursor_pos(&pos, conn.display_idx) {
-                                    msg = Arc::new(new_msg);
-                                }
-                            }
-                            Some(message::Union::MultiClipboards(_multi_clipboards)) => {
-                                #[cfg(not(target_os = "ios"))]
-                                if let Some(msg_out) = crate::clipboard::get_msg_if_not_support_multi_clip(&conn.lr.version, &conn.lr.my_platform, _multi_clipboards) {
-                                    if let Err(err) = conn.stream.feed(&msg_out).await {
-                                        conn.on_close(&err.to_string(), false).await;
-                                        should_break = true;
-                                        break;
-                                    }
-                                    fed_any = true;
-                                    handled_special = true;
-                                }
-                            }
-                            _ => {}
-                        }
+                        _ => {}
+                    }
 
-                        if !handled_special {
-                            let msg: &Message = &msg;
-                            if let Err(err) = conn.stream.feed(msg).await {
-                                conn.on_close(&err.to_string(), false).await;
-                                should_break = true;
-                                break;
-                            }
-                            fed_any = true;
-                        }
-                        burst += 1;
-                        if burst < MAX_CTRL_BURST {
-                            if let Ok(item) = rx.try_recv() {
-                                next_item = Some(item);
-                            }
-                        }
-                    }
-                    if should_break {
+                    let msg: &Message = &msg;
+                    if let Err(err) = conn.stream.send(msg).await {
+                        conn.on_close(&err.to_string(), false).await;
                         break;
-                    }
-                    if fed_any {
-                        if let Err(err) = conn.stream.flush().await {
-                            conn.on_close(&err.to_string(), false).await;
-                            break;
-                        }
                     }
                 },
                 Some(data) = rx_from_authed.recv() => {
@@ -1488,6 +1436,7 @@ impl Connection<'_> {
         if let Some(mut forward) = self.port_forward_socket.take() {
             log::info!("Running port forwarding loop");
             self.stream.set_raw();
+            let mut hbbs_rx = crate::hbbs_http::sync::signal_receiver();
             loop {
                 tokio::select! {
                     Some(data) = rx_from_cm.recv() => {
@@ -1528,6 +1477,12 @@ impl Connection<'_> {
                     _ = self.timer.tick() => {
                         if last_recv_time.elapsed() >= H1 {
                             bail!("Timeout");
+                        }
+                    }
+                    Ok(conns) = hbbs_rx.recv() => {
+                        if conns.contains(&self.inner.id) {
+                            // todo: check reconnect
+                            bail!("Closed manually by the web console");
                         }
                     }
                 }
@@ -1672,8 +1627,16 @@ impl Connection<'_> {
     }
 
     fn get_api_server(&mut self) {
-        self.server_audit_conn.clear();
-        self.server_audit_file.clear();
+        self.server_audit_conn = crate::get_audit_server(
+            Config::get_option("api-server"),
+            Config::get_option("custom-rendezvous-server"),
+            "conn".to_owned(),
+        );
+        self.server_audit_file = crate::get_audit_server(
+            Config::get_option("api-server"),
+            Config::get_option("custom-rendezvous-server"),
+            "file".to_owned(),
+        );
     }
 
     fn conn_audit_ref(&self) -> Option<&str> {
@@ -1756,7 +1719,31 @@ impl Connection<'_> {
         });
     }
 
-    fn post_alarm_audit(&self, _typ: AlarmAuditType, _info: Value) {}
+    fn post_alarm_audit(&self, typ: AlarmAuditType, info: Value) {
+        let url = crate::get_audit_server(
+            Config::get_option("api-server"),
+            Config::get_option("custom-rendezvous-server"),
+            "alarm".to_owned(),
+        );
+        if url.is_empty() {
+            return;
+        }
+        let mut v = Value::default();
+        v["id"] = json!(Config::get_id());
+        v["uuid"] = json!(crate::encode64(hbb_common::get_uuid()));
+        v["typ"] = json!(typ as i8);
+        v["info"] = serde_json::Value::String(info.to_string());
+        v["conn_id"] = json!(self.inner.id());
+        v["nonce"] = json!(uuid::Uuid::new_v4().to_string());
+        if typ == AlarmAuditType::IpWhitelist || typ == AlarmAuditType::IdWhitelist {
+            if let Some(audit_ref) = self.conn_audit_ref() {
+                v["conn_audit_ref"] = json!(audit_ref);
+            }
+        }
+        tokio::spawn(async move {
+            allow_err!(Self::post_audit_async(url, v).await);
+        });
+    }
 
     fn post_session_scope_violation_alarm(&self, message: &'static str) {
         let conn_type = self
@@ -1775,8 +1762,103 @@ impl Connection<'_> {
         );
     }
 
-    async fn post_audit_async(_url: String, _v: Value) -> ResultType<String> {
-        Ok(String::new())
+    async fn post_audit_async(url: String, v: Value) -> ResultType<String> {
+        // Audit records are compliance evidence; retry transport errors and
+        // 5xx (e.g. a reverse proxy answering while the api server restarts)
+        // so transient failures don't silently drop them. A 4xx is a
+        // deterministic rejection and fails immediately.
+        //
+        // The delays, not the attempt count, are what cover the case this exists
+        // for: a proxy answering 502 during a restart fails fast, so without them
+        // every attempt lands within a few seconds and none outlives the restart.
+        //
+        // The window is bounded on the other side: the api server only remembers a
+        // record's nonce for five minutes, so a retry arriving after that expired
+        // would be stored a second time. Counting attempts cannot bound it - one
+        // attempt is already up to 84s (post_request_ retries the TLS handshake up
+        // to four times at 12s each, then the TCP-proxy fallback adds 36s), and a
+        // suspend between attempts stretches the wall clock without limit. So stop
+        // by elapsed time instead, early enough that the last attempt still lands
+        // inside the server's window.
+        const RETRY_DEADLINE: Duration = Duration::from_secs(120);
+        // One delay per retry, so the attempt count follows from the table and the
+        // two cannot drift apart.
+        const RETRY_BACKOFF_SECS: [u64; 2] = [10, 30];
+        const ATTEMPTS: usize = RETRY_BACKOFF_SECS.len() + 1;
+        let body = v.to_string();
+        let started = Instant::now();
+        let mut attempt = 0usize;
+        loop {
+            attempt += 1;
+            let (retryable, err) =
+                match crate::post_request_with_status(url.clone(), body.clone(), "").await {
+                    Ok((status, text)) => {
+                        if (200..300).contains(&status) {
+                            // Success is an empty body. hbbs reports handler
+                            // failures (e.g. a db write error) as 200 with an
+                            // {"error": ...} body - retryable: the server
+                            // releases the record's nonce when its write fails,
+                            // so trying again is what stores the record. Any
+                            // other nonempty body did not come from the audit
+                            // handler (a proxy interposing a 2xx maintenance
+                            // page, a malformed error) and must not be mistaken
+                            // for storage, so it is retried rather than dropped.
+                            if text.trim().is_empty() {
+                                return Ok(text);
+                            }
+                            let server_err = serde_json::from_str::<Value>(&text)
+                                .ok()
+                                .and_then(|v| v.get("error")?.as_str().map(|s| s.to_owned()))
+                                .filter(|e| !e.is_empty());
+                            let (label, detail) = match &server_err {
+                                Some(e) => ("server error", e.as_str()),
+                                None => ("unexpected response body", text.as_str()),
+                            };
+                            let brief: String = detail.chars().take(128).collect();
+                            (true, format!("{}: {}", label, brief))
+                        } else {
+                            let brief: String = text.chars().take(128).collect();
+                            // 408 and 429 are the transient 4xx: the request timed
+                            // out upstream, or a proxy is shedding load. Every other
+                            // 4xx is a deterministic rejection and retrying it would
+                            // only delay the log line.
+                            let transient = status >= 500 || status == 408 || status == 429;
+                            (transient, format!("status {}: {}", status, brief))
+                        }
+                    }
+                    Err(e) => (true, e.to_string()),
+                };
+            let elapsed = started.elapsed();
+            if !retryable || attempt >= ATTEMPTS || elapsed >= RETRY_DEADLINE {
+                log::error!(
+                    "Audit post dropped (attempt {}/{}, {:?} elapsed): {}",
+                    attempt,
+                    ATTEMPTS,
+                    elapsed,
+                    err
+                );
+                bail!("{}", err);
+            }
+            log::warn!(
+                "Audit post failed (attempt {}/{}): {}",
+                attempt,
+                ATTEMPTS,
+                err
+            );
+            // In range by construction: the guard above returns at ATTEMPTS.
+            time::sleep(Duration::from_secs(RETRY_BACKOFF_SECS[attempt - 1])).await;
+            // Re-checked after the delay so no attempt starts past the deadline;
+            // the check above alone would let one begin up to a backoff later.
+            if started.elapsed() >= RETRY_DEADLINE {
+                log::error!(
+                    "Audit post dropped (attempt {}/{}, deadline passed during backoff): {}",
+                    attempt,
+                    ATTEMPTS,
+                    err
+                );
+                bail!("{}", err);
+            }
+        }
     }
 
     fn set_conn_audit_primary_auth(&mut self, method: ConnAuditPrimaryAuth) {
@@ -1867,6 +1949,33 @@ impl Connection<'_> {
             return true;
         }
         if self.require_2fa.is_some() && !self.is_recent_session(true) && !self.from_switch {
+            self.require_2fa.as_ref().map(|totp| {
+                let bot = crate::auth_2fa::TelegramBot::get();
+                let bot = match bot {
+                    Ok(Some(bot)) => bot,
+                    Err(err) => {
+                        log::error!("Failed to get telegram bot: {}", err);
+                        return;
+                    }
+                    _ => return,
+                };
+                let code = totp.generate_current();
+                if let Ok(code) = code {
+                    let text = format!(
+                        "2FA code: {}\n\nA new connection has been established to your device with ID {}. The source IP address is {}.",
+                        code,
+                        Config::get_id(),
+                        self.ip,
+                    );
+                    tokio::spawn(async move {
+                        if let Err(err) =
+                            crate::auth_2fa::send_2fa_code_to_telegram(&text, bot).await
+                        {
+                            log::error!("Failed to send 2fa code to telegram bot: {}", err);
+                        }
+                    });
+                }
+            });
             self.awaiting_2fa = true;
             self.send_login_error(crate::client::REQUIRE_2FA).await;
             // Keep the connection alive so the client can continue with 2FA.
@@ -2906,6 +3015,7 @@ impl Connection<'_> {
                     #[cfg(windows)]
                     if !crate::platform::is_prelogin()
                         && !err.to_string().contains(crate::platform::EXPLORER_EXE)
+                        && !crate::hbbs_http::sync::is_pro()
                     {
                         allow_err!(tx_from_cm_clone.send(Data::CmErr(err.to_string())));
                     }
@@ -3026,9 +3136,7 @@ impl Connection<'_> {
                 },
             );
 
-            if !crate::common::is_direct_ip_access(&lr.username)
-                && !crate::lan::is_lan_direct_username(&lr.username)
-                && lr.username != Config::get_id()
+            if !crate::common::is_direct_ip_access(&lr.username) && lr.username != Config::get_id()
             {
                 self.send_login_error_before_close(crate::client::LOGIN_MSG_OFFLINE)
                     .await;
@@ -4209,7 +4317,7 @@ impl Connection<'_> {
             return Some("No active console user logged on, please connect and logon first.");
         }
 
-        if crate::platform::is_installed() || crate::platform::is_root() {
+        if crate::platform::is_installed() {
             return self.handle_installed_user();
         }
 
@@ -4752,10 +4860,7 @@ impl Connection<'_> {
             err = "No permission".to_string();
         } else {
             err = "No need to elevate".to_string();
-            if !crate::platform::is_installed()
-                && !crate::platform::is_root()
-                && !portable_client::running()
-            {
+            if !crate::platform::is_installed() && !portable_client::running() {
                 err = portable_client::start_portable_service(para)
                     .err()
                     .map_or("".to_string(), |e| e.to_string());
@@ -5813,11 +5918,7 @@ impl Connection<'_> {
 
     #[cfg(windows)]
     fn portable_check(&mut self) {
-        if self.portable.is_installed
-            || crate::platform::is_root()
-            || !self.is_remote()
-            || !self.keyboard
-        {
+        if self.portable.is_installed || !self.is_remote() || !self.keyboard {
             return;
         }
         let running = portable_client::running();
@@ -5835,30 +5936,30 @@ impl Connection<'_> {
                 msg.set_misc(misc);
                 self.inner.send(msg.into());
             }
-            let uac = crate::video_service::IS_UAC_RUNNING.lock().unwrap().clone()
-                || crate::platform::is_locked()
-                || crate::platform::is_prelogin();
-            let blocked = uac && !running;
-            if p.last_uac != blocked {
-                p.last_uac = blocked;
-                let mut misc = Misc::new();
-                misc.set_uac(blocked);
-                let mut msg = Message::new();
-                msg.set_misc(misc);
-                self.inner.send(msg.into());
+            let uac = crate::video_service::IS_UAC_RUNNING.lock().unwrap().clone();
+            if p.last_uac != uac {
+                p.last_uac = uac;
+                if !uac || !running {
+                    let mut misc = Misc::new();
+                    misc.set_uac(uac);
+                    let mut msg = Message::new();
+                    msg.set_misc(misc);
+                    self.inner.send(msg.into());
+                }
             }
             let foreground_window_elevated = crate::video_service::IS_FOREGROUND_WINDOW_ELEVATED
                 .lock()
                 .unwrap()
                 .clone();
-            let elevated_blocked = foreground_window_elevated && !running;
-            if p.last_foreground_window_elevated != elevated_blocked {
-                p.last_foreground_window_elevated = elevated_blocked;
-                let mut misc = Misc::new();
-                misc.set_foreground_window_elevated(elevated_blocked);
-                let mut msg = Message::new();
-                msg.set_misc(misc);
-                self.inner.send(msg.into());
+            if p.last_foreground_window_elevated != foreground_window_elevated {
+                p.last_foreground_window_elevated = foreground_window_elevated;
+                if !foreground_window_elevated || !running {
+                    let mut misc = Misc::new();
+                    misc.set_foreground_window_elevated(foreground_window_elevated);
+                    let mut msg = Message::new();
+                    msg.set_misc(misc);
+                    self.inner.send(msg.into());
+                }
             }
         }
     }
@@ -6897,7 +6998,7 @@ pub struct PortableState {
 impl Default for PortableState {
     fn default() -> Self {
         Self {
-            is_installed: crate::platform::is_installed() || crate::platform::is_root(),
+            is_installed: crate::platform::is_installed(),
             last_uac: Default::default(),
             last_foreground_window_elevated: Default::default(),
             last_running: Default::default(),
@@ -7565,13 +7666,8 @@ mod test {
             let addr: SocketAddr = format!("192.0.2.{}:1", i + 1).parse().unwrap();
             let server = server.clone();
             handshakes.push(tokio::spawn(async move {
-                crate::server::create_direct_lan_connection(
-                    server,
-                    served,
-                    addr,
-                    Default::default(),
-                )
-                .await
+                crate::server::create_tcp_connection(server, served, addr, true, Default::default())
+                    .await
             }));
         }
         for _ in 0..200 {
@@ -7585,10 +7681,11 @@ mod test {
 
         let (served, _controller, _) = stalled_incoming().await;
         let addr: SocketAddr = "192.0.2.200:1".parse().unwrap();
-        let refused = crate::server::create_direct_lan_connection(
+        let refused = crate::server::create_tcp_connection(
             server.clone(),
             served,
             addr,
+            true,
             Default::default(),
         )
         .await;
@@ -7632,7 +7729,7 @@ mod test {
         let (mut controller, (accepted, addr)) = (controller.unwrap(), accepted.unwrap());
         let served = Stream::Tcp(hbb_common::tcp::FramedStream::from(accepted, addr));
         let handshake = tokio::spawn(async move {
-            crate::server::create_direct_lan_connection(server, served, addr, Default::default())
+            crate::server::create_tcp_connection(server, served, addr, true, Default::default())
                 .await
         });
         let n = MAX_UNAUTHORIZED_MESSAGE + 1;

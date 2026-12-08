@@ -30,6 +30,9 @@ cfg_if! {
     } else if #[cfg(dxgi)] {
         mod dxgi;
         pub use self::dxgi::*;
+    } else if #[cfg(target_os = "android")] {
+        mod android;
+        pub use self::android::*;
     } else {
         //TODO: Fallback implementation.
     }
@@ -39,6 +42,8 @@ pub mod codec;
 pub mod convert;
 #[cfg(feature = "hwcodec")]
 pub mod hwcodec;
+#[cfg(feature = "mediacodec")]
+pub mod mediacodec;
 pub mod vpxcodec;
 #[cfg(feature = "vram")]
 pub mod vram;
@@ -47,6 +52,7 @@ pub const STRIDE_ALIGN: usize = 64; // commonly used in libvpx vpx_img_alloc cal
 pub const HW_STRIDE_ALIGN: usize = 0; // recommended by av_frame_get_buffer
 
 pub mod aom;
+#[cfg(not(any(target_os = "ios")))]
 pub mod camera;
 pub mod record;
 mod vpx;
@@ -114,15 +120,39 @@ impl Default for ImageTexture {
 
 #[inline]
 pub fn would_block_if_equal(old: &mut Vec<u8>, b: &[u8]) -> std::io::Result<()> {
-    if b == &old[..] {
+    if old.len() != b.len() {
+        old.clear();
+        old.extend_from_slice(b);
+        return Ok(());
+    }
+    // Page-wise dirty compare+copy avoids rewriting untouched 4 KiB pages on partial
+    // 2K/4K screen updates (e.g., cursor/terminal/clock changes in a 33 MiB 4K buffer),
+    // while keeping full-static frames at pure memcmp speed with zero writes.
+    const PAGE: usize = 4096;
+    let mut changed = false;
+    let mut old_chunks = old.chunks_exact_mut(PAGE);
+    let mut new_chunks = b.chunks_exact(PAGE);
+    for (o, n) in (&mut old_chunks).zip(&mut new_chunks) {
+        if o != n {
+            o.copy_from_slice(n);
+            changed = true;
+        }
+    }
+    let old_rem = old_chunks.into_remainder();
+    let new_rem = new_chunks.remainder();
+    if old_rem != new_rem {
+        old_rem.copy_from_slice(new_rem);
+        changed = true;
+    }
+    if !changed {
         return Err(std::io::ErrorKind::WouldBlock.into());
     }
-    old.clear();
-    old.extend_from_slice(b);
     Ok(())
 }
 
 pub trait TraitCapturer {
+    // We doesn't support
+    #[cfg(not(any(target_os = "ios")))]
     fn frame<'a>(&'a mut self, timeout: std::time::Duration) -> std::io::Result<Frame<'a>>;
 
     #[cfg(windows)]
@@ -166,11 +196,13 @@ pub trait TraitPixelBuffer {
     fn pixfmt(&self) -> Pixfmt;
 }
 
+#[cfg(not(any(target_os = "ios")))]
 pub enum Frame<'a> {
     PixelBuffer(PixelBuffer<'a>),
     Texture((*mut c_void, usize)),
 }
 
+#[cfg(not(any(target_os = "ios")))]
 impl Frame<'_> {
     pub fn valid<'a>(&'a self) -> bool {
         match self {
@@ -439,76 +471,82 @@ pub trait GoogleImage {
         let stride = self.stride();
         let planes = self.planes();
         unsafe {
+            let y_ptr = convert::SendConstPtr(planes[0]);
+            let u_ptr = convert::SendConstPtr(planes[1]);
+            let v_ptr = convert::SendConstPtr(planes[2]);
+            let dst_ptr = convert::SendMutPtr(rgb.raw.as_mut_ptr());
+            let w = self.width();
+            let h = self.height();
+            let s0 = stride[0];
+            let s1 = stride[1];
+            let s2 = stride[2];
             match (self.chroma(), rgb.fmt()) {
-                (Chroma::I420, ImageFormat::Raw) => {
-                    super::I420ToRAW(
-                        planes[0],
-                        stride[0],
-                        planes[1],
-                        stride[1],
-                        planes[2],
-                        stride[2],
-                        rgb.raw.as_mut_ptr(),
-                        bytes_per_row as _,
-                        self.width() as _,
-                        self.height() as _,
-                    );
+                (Chroma::I420, ImageFormat::Raw)
+                | (Chroma::I420, ImageFormat::ARGB)
+                | (Chroma::I420, ImageFormat::ABGR) => {
+                    let f: unsafe extern "C" fn(
+                        *const u8,
+                        i32,
+                        *const u8,
+                        i32,
+                        *const u8,
+                        i32,
+                        *mut u8,
+                        i32,
+                        i32,
+                        i32,
+                    ) -> i32 = match rgb.fmt() {
+                        ImageFormat::Raw => super::I420ToRAW,
+                        ImageFormat::ARGB => super::I420ToARGB,
+                        ImageFormat::ABGR => super::I420ToABGR,
+                    };
+                    let _ = convert::run_parallel_bands(w, h, |y0, band_h| {
+                        let uv_y0 = y0 >> 1;
+                        f(
+                            y_ptr.0.offset((y0 as isize) * (s0 as isize)),
+                            s0,
+                            u_ptr.0.offset((uv_y0 as isize) * (s1 as isize)),
+                            s1,
+                            v_ptr.0.offset((uv_y0 as isize) * (s2 as isize)),
+                            s2,
+                            dst_ptr.0.add(y0 * bytes_per_row),
+                            bytes_per_row as _,
+                            w as _,
+                            band_h as _,
+                        )
+                    });
                 }
-                (Chroma::I420, ImageFormat::ARGB) => {
-                    super::I420ToARGB(
-                        planes[0],
-                        stride[0],
-                        planes[1],
-                        stride[1],
-                        planes[2],
-                        stride[2],
-                        rgb.raw.as_mut_ptr(),
-                        bytes_per_row as _,
-                        self.width() as _,
-                        self.height() as _,
-                    );
-                }
-                (Chroma::I420, ImageFormat::ABGR) => {
-                    super::I420ToABGR(
-                        planes[0],
-                        stride[0],
-                        planes[1],
-                        stride[1],
-                        planes[2],
-                        stride[2],
-                        rgb.raw.as_mut_ptr(),
-                        bytes_per_row as _,
-                        self.width() as _,
-                        self.height() as _,
-                    );
-                }
-                (Chroma::I444, ImageFormat::ARGB) => {
-                    super::I444ToARGB(
-                        planes[0],
-                        stride[0],
-                        planes[1],
-                        stride[1],
-                        planes[2],
-                        stride[2],
-                        rgb.raw.as_mut_ptr(),
-                        bytes_per_row as _,
-                        self.width() as _,
-                        self.height() as _,
-                    );
-                }
-                (Chroma::I444, ImageFormat::ABGR) => {
-                    super::I444ToABGR(
-                        planes[0],
-                        stride[0],
-                        planes[1],
-                        stride[1],
-                        planes[2],
-                        stride[2],
-                        rgb.raw.as_mut_ptr(),
-                        bytes_per_row as _,
-                        self.width() as _,
-                        self.height() as _,
-                    );
+                (Chroma::I444, ImageFormat::ARGB) | (Chroma::I444, ImageFormat::ABGR) => {
+                    let f: unsafe extern "C" fn(
+                        *const u8,
+                        i32,
+                        *const u8,
+                        i32,
+                        *const u8,
+                        i32,
+                        *mut u8,
+                        i32,
+                        i32,
+                        i32,
+                    ) -> i32 = match rgb.fmt() {
+                        ImageFormat::ARGB => super::I444ToARGB,
+                        ImageFormat::ABGR => super::I444ToABGR,
+                        ImageFormat::Raw => unreachable!(),
+                    };
+                    let _ = convert::run_parallel_bands(w, h, |y0, band_h| {
+                        f(
+                            y_ptr.0.offset((y0 as isize) * (s0 as isize)),
+                            s0,
+                            u_ptr.0.offset((y0 as isize) * (s1 as isize)),
+                            s1,
+                            v_ptr.0.offset((y0 as isize) * (s2 as isize)),
+                            s2,
+                            dst_ptr.0.add(y0 * bytes_per_row),
+                            bytes_per_row as _,
+                            w as _,
+                            band_h as _,
+                        )
+                    });
                 }
                 // (Chroma::I444, ImageFormat::Raw), new version libyuv have I444ToRAW
                 _ => log::error!("unsupported pixfmt: {:?}", self.chroma()),
@@ -527,5 +565,133 @@ pub trait GoogleImage {
             let v = slice::from_raw_parts(planes[2], n);
             (y, u, v)
         }
+    }
+}
+
+#[cfg(target_os = "android")]
+pub fn screen_size() -> (u16, u16, u16) {
+    SCREEN_SIZE.lock().unwrap().clone()
+}
+
+#[cfg(target_os = "android")]
+pub fn is_start() -> Option<bool> {
+    android::is_start()
+}
+
+#[cfg(test)]
+pub(crate) fn parallel_i420_to_rgb(
+    y: &[u8],
+    sy: i32,
+    u: &[u8],
+    su: i32,
+    v: &[u8],
+    sv: i32,
+    dst: &mut [u8],
+    dst_stride: i32,
+    w: usize,
+    h: usize,
+    fmt: ImageFormat,
+) {
+    let f: unsafe extern "C" fn(
+        *const u8,
+        i32,
+        *const u8,
+        i32,
+        *const u8,
+        i32,
+        *mut u8,
+        i32,
+        i32,
+        i32,
+    ) -> i32 = match fmt {
+        ImageFormat::Raw => super::I420ToRAW,
+        ImageFormat::ARGB => super::I420ToARGB,
+        ImageFormat::ABGR => super::I420ToABGR,
+    };
+    let y_ptr = convert::SendConstPtr(y.as_ptr());
+    let u_ptr = convert::SendConstPtr(u.as_ptr());
+    let v_ptr = convert::SendConstPtr(v.as_ptr());
+    let dst_ptr = convert::SendMutPtr(dst.as_mut_ptr());
+    convert::run_parallel_bands(w, h, |y0, band_h| unsafe {
+        let uv_y0 = y0 >> 1;
+        f(
+            y_ptr.0.offset((y0 as isize) * (sy as isize)),
+            sy,
+            u_ptr.0.offset((uv_y0 as isize) * (su as isize)),
+            su,
+            v_ptr.0.offset((uv_y0 as isize) * (sv as isize)),
+            sv,
+            dst_ptr.0.offset((y0 as isize) * (dst_stride as isize)),
+            dst_stride,
+            w as _,
+            band_h as _,
+        )
+    })
+    .unwrap();
+}
+
+#[cfg(test)]
+mod common_perf_tests {
+    use super::*;
+
+    #[test]
+    fn would_block_if_equal_handles_static_partial_and_tail_bytes() {
+        let mut old = Vec::new();
+        let mut frame = vec![0x11u8; 4096 * 4 + 137];
+        assert!(would_block_if_equal(&mut old, &frame).is_ok());
+        assert_eq!(old, frame);
+
+        // Identical frame returns WouldBlock.
+        assert_eq!(
+            would_block_if_equal(&mut old, &frame).unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock
+        );
+
+        // Partial page update in the middle + tail remainder both propagate.
+        frame[4096 * 2 + 17] = 0x99;
+        assert!(would_block_if_equal(&mut old, &frame).is_ok());
+        assert_eq!(old, frame);
+
+        let last = frame.len() - 1;
+        frame[last] = 0xEE;
+        assert!(would_block_if_equal(&mut old, &frame).is_ok());
+        assert_eq!(old, frame);
+    }
+
+    #[test]
+    #[ignore = "microbenchmark: run with --release -- --ignored --nocapture"]
+    fn bench_would_block_if_equal_4k_ab() {
+        use std::time::Instant;
+        let len = 3840 * 2160 * 4; // 33.18 MB 4K BGRA frame
+        let base = vec![0x2Au8; len];
+        let mut partial = base.clone();
+        // Dirty 5% of screen (cursor + active window region).
+        for b in &mut partial[..len / 20] {
+            *b ^= 0xFF;
+        }
+        const ITERS: usize = 60;
+
+        let mut old_legacy = base.clone();
+        let t0 = Instant::now();
+        for _ in 0..ITERS {
+            old_legacy.copy_from_slice(&base);
+            if partial != old_legacy {
+                old_legacy.clear();
+                old_legacy.extend_from_slice(&partial);
+            }
+        }
+        let legacy_ms = t0.elapsed().as_secs_f64() * 1e3 / ITERS as f64;
+
+        let mut old_new = base.clone();
+        let t1 = Instant::now();
+        for _ in 0..ITERS {
+            old_new[..len / 20].copy_from_slice(&base[..len / 20]);
+            let _ = would_block_if_equal(&mut old_new, &partial);
+        }
+        let new_ms = t1.elapsed().as_secs_f64() * 1e3 / ITERS as f64;
+        println!(
+            "BENCH would_block_if_equal 4K 5%-dirty ({ITERS}x): legacy_full_copy={legacy_ms:.2}ms vs page_dirty_copy={new_ms:.2}ms ({:.2}x)",
+            legacy_ms / new_ms.max(1e-9)
+        );
     }
 }
