@@ -10,7 +10,11 @@ fn ordinary_congestion_waits_between_bounded_cuts() {
         }
         qos.user_network_delay(1, delay);
         let first_cut = qos.fps();
-        assert!((24..FPS).contains(&first_cut), "delay={delay}: {first_cut}");
+        let min_first_cut = FPS - (FPS / 5).max(1);
+        assert!(
+            (min_first_cut..FPS).contains(&first_cut),
+            "delay={delay}: {first_cut}"
+        );
         for _ in 0..2 {
             qos.user_network_delay(1, delay);
             assert_eq!(qos.fps(), first_cut, "wait for new evidence after a cut");

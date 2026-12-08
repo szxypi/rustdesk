@@ -57,6 +57,8 @@ pub struct Capturer {
     duplication: ComPtr<IDXGIOutputDuplication>,
     fastlane: bool,
     surface: ComPtr<IDXGISurface>,
+    staging_texture: ComPtr<ID3D11Texture2D>,
+    staging_desc: Option<(u32, u32, u32)>,
     texture: ComPtr<ID3D11Texture2D>,
     width: usize,
     height: usize,
@@ -175,6 +177,8 @@ impl Capturer {
             fastlane: desc.DesktopImageInSystemMemory == TRUE
                 && desc.ModeDesc.Format != DXGI_FORMAT_R16G16B16A16_FLOAT,
             surface: ComPtr(ptr::null_mut()),
+            staging_texture: ComPtr(ptr::null_mut()),
+            staging_desc: None,
             texture: ComPtr(ptr::null_mut()),
             width: display.width() as usize,
             height: display.height() as usize,
@@ -324,13 +328,13 @@ impl Capturer {
                             let content_desc = D3D11_VIDEO_PROCESSOR_CONTENT_DESC {
                                 InputFrameFormat: D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE,
                                 InputFrameRate: DXGI_RATIONAL {
-                                    Numerator: 30,
+                                    Numerator: 60,
                                     Denominator: 1,
                                 },
                                 InputWidth: input_width as _,
                                 InputHeight: input_height as _,
                                 OutputFrameRate: DXGI_RATIONAL {
-                                    Numerator: 30,
+                                    Numerator: 60,
                                     Denominator: 1,
                                 },
                                 OutputWidth: output_width as _,
@@ -503,27 +507,31 @@ impl Capturer {
             (*source).GetDesc(&mut texture_desc);
         }
 
-        texture_desc.Usage = D3D11_USAGE_STAGING;
-        texture_desc.BindFlags = 0;
-        texture_desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
-        texture_desc.MiscFlags = 0;
+        let key = (texture_desc.Width, texture_desc.Height, texture_desc.Format);
+        if self.staging_texture.is_null() || self.staging_desc != Some(key) {
+            texture_desc.Usage = D3D11_USAGE_STAGING;
+            texture_desc.BindFlags = 0;
+            texture_desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+            texture_desc.MiscFlags = 0;
 
-        let mut readable = ptr::null_mut();
-        wrap_hresult((*self.device.0).CreateTexture2D(
-            &mut texture_desc,
-            ptr::null(),
-            &mut readable,
-        ))?;
-        (*readable).SetEvictionPriority(DXGI_RESOURCE_PRIORITY_MAXIMUM);
-        let readable = ComPtr(readable);
+            let mut readable = ptr::null_mut();
+            wrap_hresult((*self.device.0).CreateTexture2D(
+                &mut texture_desc,
+                ptr::null(),
+                &mut readable,
+            ))?;
+            (*readable).SetEvictionPriority(DXGI_RESOURCE_PRIORITY_MAXIMUM);
+            self.staging_texture = ComPtr(readable);
+            self.staging_desc = Some(key);
+        }
 
         let mut surface = ptr::null_mut();
-        (*readable.0).QueryInterface(
+        (*self.staging_texture.0).QueryInterface(
             &IID_IDXGISurface,
             &mut surface as *mut *mut _ as *mut *mut _,
         );
 
-        (*self.context.0).CopyResource(readable.0 as *mut _, source as *mut _);
+        (*self.context.0).CopyResource(self.staging_texture.0 as *mut _, source as *mut _);
 
         Ok(surface)
     }

@@ -48,10 +48,10 @@ delay:
 */
 
 // Constants
-pub const FPS: u32 = 30;
+pub const FPS: u32 = 60;
 pub const MIN_FPS: u32 = 1;
-pub const MAX_FPS: u32 = 120;
-pub const INIT_FPS: u32 = 15;
+pub const MAX_FPS: u32 = 144;
+pub const INIT_FPS: u32 = 60;
 const MIN_AUTO_FPS: u32 = 5;
 
 // Bitrate ratio constants for different quality levels
@@ -468,11 +468,11 @@ impl VideoQoS {
 
         // For bad network, small fps means quick reaction and high quality
         let (min_fps, normal_fps) = if target_ratio >= BR_BEST {
-            (8, 16)
+            (8, 30)
         } else if target_ratio >= BR_BALANCED {
-            (10, 20)
+            (10, 40)
         } else {
-            (12, 24)
+            (12, 48)
         };
 
         // Calculate minimum acceptable delay-fps product
@@ -502,11 +502,11 @@ impl VideoQoS {
             // Adaptive FPS adjustment based on network delay:
             if avg_delay < 50 {
                 user.delay.quick_increase_fps_count += 1;
-                let mut step = if fps < normal_fps { 1 } else { 0 };
+                let mut step = if fps < normal_fps { 2 } else { 0 };
                 if user.delay.quick_increase_fps_count >= 3 {
                     // After 3 consecutive good samples, increase more aggressively
                     user.delay.quick_increase_fps_count = 0;
-                    step = 5;
+                    step = (fps / 6).max(5);
                 }
                 fps = min_fps.max(fps + step);
             } else if avg_delay < 100 {
@@ -755,9 +755,15 @@ impl VideoQoS {
         let current_ratio = self.ratio;
         let current_bitrate = self.bitrate();
 
-        // Calculate ratio for adding 150kbps bandwidth
-        let ratio_add_150kbps = if current_bitrate > 0 {
-            Some((current_bitrate + 150) as f32 * current_ratio / current_bitrate as f32)
+        // Cap bitrate ramp-up per window proportionally so 2K/4K LAN streams recover
+        // promptly after congestion while remaining smooth at low bitrates.
+        let max_add_kbps = if max_delay < 50 {
+            (current_bitrate / 4).max(500)
+        } else {
+            (current_bitrate / 8).max(200)
+        };
+        let ratio_add_cap = if current_bitrate > 0 {
+            Some((current_bitrate + max_add_kbps) as f32 * current_ratio / current_bitrate as f32)
         } else {
             None
         };
@@ -774,23 +780,23 @@ impl VideoQoS {
             v = current_ratio * factor;
         } else if max_delay < 50 {
             if dynamic_screen {
-                v = current_ratio * 1.15;
+                v = current_ratio * 1.2;
             }
         } else if max_delay < 100 {
             if dynamic_screen {
-                v = current_ratio * 1.1;
+                v = current_ratio * 1.12;
             }
         } else if dynamic_screen {
             v = current_ratio * 1.05;
         }
 
         // Limit quality increase rate for better stability
-        if let Some(ratio_add_150kbps) = ratio_add_150kbps {
-            if v > ratio_add_150kbps
-                && ratio_add_150kbps > current_ratio
+        if let Some(ratio_add_cap) = ratio_add_cap {
+            if v > ratio_add_cap
+                && ratio_add_cap > current_ratio
                 && current_ratio >= BR_SPEED
             {
-                v = ratio_add_150kbps;
+                v = ratio_add_cap;
             }
         }
 
@@ -918,19 +924,21 @@ mod tests {
     #[test]
     fn response_timeout_recovers_in_two_good_replies() {
         let mut qos = stable_qos();
+        let expected_braked = FPS / 4;
+        let expected_after_one = expected_braked + (expected_braked / 10).max(1);
         qos.user_delay_response_elapsed(1, 3000);
-        assert_eq!(qos.fps(), 7);
+        assert_eq!(qos.fps(), expected_braked);
         qos.user_network_delay(1, 3200);
         assert_eq!(
             qos.fps(),
-            7,
+            expected_braked,
             "the late reply belongs to the stall that was braked"
         );
         qos.user_delay_response_elapsed(1, 0);
         qos.user_network_delay(1, 10);
         assert_eq!(
             qos.fps(),
-            8,
+            expected_after_one,
             "one good reply must not restore the full frame rate"
         );
         qos.user_network_delay(1, 10);
@@ -946,10 +954,12 @@ mod tests {
     #[test]
     fn restore_aims_lower_after_a_restore_that_congested() {
         let mut qos = stable_qos();
+        let after_first = FPS - (FPS / 2).max(1);
+        let after_second = after_first - (after_first / 2).max(1);
         for _ in 0..2 {
             qos.user_network_delay(1, 1200);
         }
-        assert_eq!(qos.fps(), 8);
+        assert_eq!(qos.fps(), after_second);
         qos.user_network_delay(1, 10);
         qos.user_network_delay(1, 10);
         assert_eq!(qos.fps(), FPS);
@@ -967,6 +977,91 @@ mod tests {
         );
         qos.user_network_delay(1, 10);
         assert_eq!(qos.fps(), FPS, "ordinary recovery can still reach the cap");
+    }
+
+    #[test]
+    fn lan_defaults_and_high_fps_caps() {
+        assert_eq!(FPS, 60);
+        assert_eq!(INIT_FPS, 60);
+        assert_eq!(MAX_FPS, 144);
+
+        let mut qos = VideoQoS::default();
+        assert_eq!(qos.fps(), 60);
+        assert!((qos.spf().as_secs_f64() - (1.0 / 60.0)).abs() < 1e-4);
+
+        qos.users.insert(1, UserData::default());
+        for cap in [60, 90, 120, 144] {
+            qos.user_custom_fps(1, cap);
+            assert_eq!(qos.users[&1].fps_cap(), cap);
+        }
+        // Out-of-range FPS requests are ignored.
+        qos.user_custom_fps(1, 145);
+        assert_eq!(qos.users[&1].fps_cap(), 144);
+        qos.user_custom_fps(1, 0);
+        assert_eq!(qos.users[&1].fps_cap(), 144);
+    }
+
+    #[test]
+    fn lan_startup_reaches_60_120_144_without_stalling() {
+        for cap in [60, 120, 144] {
+            let mut qos = VideoQoS::default();
+            qos.users.insert(
+                1,
+                UserData {
+                    custom_fps: Some(cap),
+                    joined_at: Some(qos.now()),
+                    ..Default::default()
+                },
+            );
+            qos.advance_ms(1000);
+            for _ in 0..4 {
+                qos.user_network_delay(1, 10);
+                qos.advance_ms(1000);
+            }
+            assert_eq!(qos.fps(), cap, "LAN startup should reach {cap} fps promptly");
+        }
+    }
+
+    #[test]
+    fn high_bitrate_4k_abr_cuts_and_recovers_promptly() {
+        let mut qos = stable_qos();
+        qos.abr_config = true;
+        qos.new_display("uhd4k".to_owned());
+        qos.set_support_changing_quality("uhd4k", true);
+        qos.user_image_quality(1, ImageQuality::Best.value());
+        let base_4k = scrap::codec::base_bitrate(3840, 2160) as f32;
+        let initial_ratio = qos.ratio();
+        qos.store_bitrate((base_4k * initial_ratio) as u32);
+        qos.advance_ms(4000);
+
+        // Confirm congestion to trigger ABR cut.
+        for _ in 0..5 {
+            qos.user_network_delay(1, 600);
+            qos.update_display_data("uhd4k", qos.fps() as usize);
+            let ratio = qos.ratio();
+            qos.store_bitrate((base_4k * ratio) as u32);
+            qos.advance_ms(1000);
+        }
+        let cut_ratio = qos.ratio();
+        assert!(
+            cut_ratio < initial_ratio * 0.85,
+            "ABR should cut 4K bitrate on congestion: got {cut_ratio:.3} vs {initial_ratio:.3}"
+        );
+
+        // Healthy LAN replies recover 4K bitrate within a few 3s windows (not stalled at 150kbps/3s).
+        for _ in 0..24 {
+            qos.advance_ms(1000);
+            qos.user_network_delay(1, 10);
+            qos.update_display_data("uhd4k", qos.fps() as usize);
+            let ratio = qos.ratio();
+            qos.store_bitrate((base_4k * ratio) as u32);
+        }
+        assert!(
+            qos.ratio() >= initial_ratio * 0.95,
+            "4K bitrate should recover promptly on healthy LAN: got {:.3} vs {:.3}",
+            qos.ratio(),
+            initial_ratio
+        );
     }
 
     mod adaptation;

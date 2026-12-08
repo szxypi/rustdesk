@@ -25,6 +25,14 @@ const WEBRTC_SUSPECT_GRACE: Duration = Duration::from_secs(3);
 // KCP gets no such hint, only how long since a packet arrived; its endpoint pings an idle peer
 // about every 2s, so this is several missed pings, and matches the 8s WebRTC arrives at.
 const KCP_PEER_SILENCE_LIMIT: Duration = Duration::from_secs(8);
+const DEFAULT_CLIENT_FPS: usize = 60;
+const MIN_CLIENT_FPS: usize = 5;
+const MAX_CLIENT_FPS: usize = 144;
+// Tight client video queue capacity keeps 2K/4K high-FPS latency bounded instead of
+// accumulating multi-second backlogs during momentary decode slowdowns.
+const LOW_LATENCY_VIDEO_QUEUE_SIZE: usize = 24;
+// Bounded burst of UI/input messages dispatched ahead of peer video reads per loop turn.
+const MAX_UI_INPUT_BURST: usize = 8;
 #[cfg(feature = "unix-file-copy-paste")]
 use crate::{clipboard::try_empty_clipboard_files, clipboard_file::unix_file_clip};
 use base::{
@@ -291,6 +299,21 @@ impl<T: InvokeUiSession> Remote<T> {
                 let mut peer_gone = false;
 
                 loop {
+                    let mut close_requested = false;
+                    for _ in 0..MAX_UI_INPUT_BURST {
+                        match self.receiver.try_recv() {
+                            Ok(d) => {
+                                if !self.handle_msg_from_ui(d, &mut peer).await {
+                                    close_requested = true;
+                                    break;
+                                }
+                            }
+                            Err(_) => break,
+                        }
+                    }
+                    if close_requested {
+                        break;
+                    }
                     tokio::select! {
                         res = peer.next() => {
                             if let Some(res) = res {
@@ -1576,9 +1599,9 @@ impl<T: InvokeUiSession> Remote<T> {
         });
         let custom_fps = self.handler.lc.read().unwrap().custom_fps.clone();
         let custom_fps = custom_fps.lock().unwrap().clone();
-        let mut custom_fps = custom_fps.unwrap_or(30);
-        if custom_fps < 5 || custom_fps > 120 {
-            custom_fps = 30;
+        let mut custom_fps = custom_fps.unwrap_or(DEFAULT_CLIENT_FPS);
+        if custom_fps < MIN_CLIENT_FPS || custom_fps > MAX_CLIENT_FPS {
+            custom_fps = DEFAULT_CLIENT_FPS;
         }
         let inactive_threshold = 15;
         let max_queue_len = self
@@ -1622,7 +1645,7 @@ impl<T: InvokeUiSession> Remote<T> {
             }
             if len <= 1 {
                 ctl.idle_counter += 1;
-                if ctl.idle_counter > 3 && last_auto_fps + 3 <= limited_fps {
+                if ctl.idle_counter >= 2 && last_auto_fps + 3 <= limited_fps {
                     return Some(true);
                 }
             }
@@ -1661,10 +1684,10 @@ impl<T: InvokeUiSession> Remote<T> {
         for (display, thread) in self.video_threads.iter_mut() {
             let ctl = &mut thread.fps_control;
             let video_queue = thread.video_queue.read().unwrap();
-            let tolerable = std::cmp::min(min_decode_fps, video_queue.capacity() / 2);
+            let tolerable = std::cmp::min(min_decode_fps / 3, video_queue.capacity() / 2).max(4);
             if ctl.refresh_times < 20 // enough
                     && (video_queue.len() > tolerable
-                            && (ctl.refresh_times == 0 || ctl.last_refresh_instant.map(|t|t.elapsed().as_secs() > 10).unwrap_or(false)))
+                            && (ctl.refresh_times == 0 || ctl.last_refresh_instant.map(|t|t.elapsed().as_secs() > 3).unwrap_or(false)))
             {
                 // Refresh causes client set_display, left frames cause flickering.
                 drop(video_queue);
@@ -1735,6 +1758,14 @@ impl<T: InvokeUiSession> Remote<T> {
                         return true;
                     };
                     if Self::contains_key_frame(&vf) {
+                        let dropped = drain_video_queue(&thread.video_queue.read().unwrap());
+                        if dropped > 0 {
+                            log::debug!(
+                                "Dropped {} stale queued frames on display {} keyframe",
+                                dropped,
+                                display
+                            );
+                        }
                         thread
                             .video_sender
                             .send(MediaData::VideoFrame(Box::new(vf)))
@@ -2909,7 +2940,7 @@ impl<T: InvokeUiSession> Remote<T> {
     }
 
     fn new_video_thread(&mut self, display: usize) {
-        let video_queue = Arc::new(RwLock::new(ArrayQueue::new(client::VIDEO_QUEUE_SIZE)));
+        let video_queue = Arc::new(RwLock::new(ArrayQueue::new(LOW_LATENCY_VIDEO_QUEUE_SIZE)));
         let (video_sender, video_receiver) = std::sync::mpsc::channel::<MediaData>();
         let decode_fps = Arc::new(RwLock::new(None));
         let frame_count = Arc::new(RwLock::new(0));
@@ -3156,6 +3187,14 @@ impl RemoveJob {
     }
 }
 
+fn drain_video_queue(queue: &ArrayQueue<VideoFrame>) -> usize {
+    let mut dropped = 0;
+    while queue.pop().is_some() {
+        dropped += 1;
+    }
+    dropped
+}
+
 #[derive(Debug, Default)]
 struct FpsControl {
     refresh_times: usize,
@@ -3284,6 +3323,70 @@ mod tests {
             let msg = Message::parse_from_bytes(&bytes).unwrap();
             assert_eq!(msg.misc().option().custom_fps, expected);
         }
+    }
+
+    #[tokio::test]
+    async fn fps_control_supports_high_fps_up_to_144() {
+        let (mut remote, mut peer, mut far) = remote_and_peer().await;
+        let (video_sender, _video_receiver) = std::sync::mpsc::channel();
+        remote.video_threads.insert(
+            0,
+            VideoThread {
+                video_queue: Arc::new(RwLock::new(ArrayQueue::new(LOW_LATENCY_VIDEO_QUEUE_SIZE))),
+                video_sender,
+                decode_fps: Arc::new(RwLock::new(Some(200))),
+                frame_count: Default::default(),
+                discard_queue: Default::default(),
+                fps_control: Default::default(),
+            },
+        );
+
+        // Default target FPS when unset is 60.
+        remote
+            .fps_control(true, HashMap::from([(0, 60)]), &mut peer)
+            .await;
+        let bytes = timeout(1000, far.next())
+            .await
+            .expect("default FPS update not sent")
+            .unwrap()
+            .unwrap();
+        let msg = Message::parse_from_bytes(&bytes).unwrap();
+        assert_eq!(msg.misc().option().custom_fps, DEFAULT_CLIENT_FPS as i32);
+
+        // Custom 144 FPS is preserved rather than clamped to 30/120.
+        let msg = remote.handler.lc.write().unwrap().set_custom_fps(144, false);
+        remote
+            .handle_msg_from_ui(Data::Message(msg), &mut peer)
+            .await;
+        let _ = timeout(1000, far.next()).await.unwrap().unwrap().unwrap();
+
+        remote
+            .fps_control(true, HashMap::from([(0, 144)]), &mut peer)
+            .await;
+        let bytes = timeout(1000, far.next())
+            .await
+            .expect("144 FPS update not sent")
+            .unwrap()
+            .unwrap();
+        let msg = Message::parse_from_bytes(&bytes).unwrap();
+        assert_eq!(msg.misc().option().custom_fps, 144);
+    }
+}
+
+#[cfg(test)]
+mod video_queue_tests {
+    use super::*;
+
+    #[test]
+    fn drain_video_queue_clears_stale_frames() {
+        let queue = ArrayQueue::new(LOW_LATENCY_VIDEO_QUEUE_SIZE);
+        for i in 0..5 {
+            let mut vf = VideoFrame::new();
+            vf.display = i;
+            queue.push(vf).unwrap();
+        }
+        assert_eq!(drain_video_queue(&queue), 5);
+        assert!(queue.is_empty());
     }
 }
 

@@ -772,14 +772,14 @@ impl Decoder {
     ) -> ResultType<bool> {
         let mut ret = false;
         for h264 in frames.frames.iter() {
-            for image in decoder.decode(&h264.data)? {
-                // TODO: just process the last frame
+            let images = decoder.decode(&h264.data)?;
+            if let Some(image) = images.last() {
                 if image.to_fmt(rgb, i420).is_ok() {
                     ret = true;
                 }
             }
         }
-        return Ok(ret);
+        Ok(ret)
     }
 
     #[cfg(feature = "vram")]
@@ -887,10 +887,10 @@ pub fn enable_directx_capture() -> bool {
 #[cfg(windows)]
 pub fn allow_d3d_render() -> bool {
     use base::config::keys::OPTION_ALLOW_D3D_RENDER as OPTION;
-    option2bool(OPTION, &hbb_common::config::LocalConfig::get_option(OPTION))
+    hbb_common::config::LocalConfig::get_option(OPTION) != "N"
 }
 
-pub const BR_BEST: f32 = 1.5;
+pub const BR_BEST: f32 = 2.0;
 pub const BR_BALANCED: f32 = 0.67;
 pub const BR_SPEED: f32 = 0.5;
 
@@ -928,19 +928,19 @@ impl Quality {
 
 pub fn base_bitrate(width: u32, height: u32) -> u32 {
     const RESOLUTION_PRESETS: &[(u32, u32, u32)] = &[
-        (640, 480, 400),     // VGA, 307k pixels
-        (800, 600, 500),     // SVGA, 480k pixels
-        (1024, 768, 800),    // XGA, 786k pixels
-        (1280, 720, 1000),   // 720p, 921k pixels
-        (1366, 768, 1100),   // HD, 1049k pixels
-        (1440, 900, 1300),   // WXGA+, 1296k pixels
-        (1600, 900, 1500),   // HD+, 1440k pixels
-        (1920, 1080, 2073),  // 1080p, 2073k pixels
-        (2048, 1080, 2200),  // 2K DCI, 2211k pixels
-        (2560, 1440, 3000),  // 2K QHD, 3686k pixels
-        (3440, 1440, 4000),  // UWQHD, 4953k pixels
-        (3840, 2160, 5000),  // 4K UHD, 8294k pixels
-        (7680, 4320, 12000), // 8K UHD, 33177k pixels
+        (640, 480, 600),     // VGA, 307k pixels
+        (800, 600, 800),     // SVGA, 480k pixels
+        (1024, 768, 1200),   // XGA, 786k pixels
+        (1280, 720, 2500),   // 720p, 921k pixels
+        (1366, 768, 2800),   // HD, 1049k pixels
+        (1440, 900, 3400),   // WXGA+, 1296k pixels
+        (1600, 900, 4000),   // HD+, 1440k pixels
+        (1920, 1080, 6000),  // 1080p, 2073k pixels
+        (2048, 1080, 6500),  // 2K DCI, 2211k pixels
+        (2560, 1440, 12000), // 2K QHD, 3686k pixels
+        (3440, 1440, 16000), // UWQHD, 4953k pixels
+        (3840, 2160, 24000), // 4K UHD, 8294k pixels
+        (7680, 4320, 48000), // 8K UHD, 33177k pixels
     ];
     let pixels = width * height;
 
@@ -954,7 +954,7 @@ pub fn base_bitrate(width: u32, height: u32) -> u32 {
                 pixels - preset_pixels
             }
         })
-        .unwrap_or(((1920 * 1080) as u32, &2073)); // default 1080p
+        .unwrap_or(((1920 * 1080) as u32, &6000)); // default 1080p
 
     let bitrate = (*preset_bitrate as f32 * (pixels as f32 / preset_pixels as f32)).round() as u32;
 
@@ -984,7 +984,7 @@ pub fn codec_thread_num(limit: usize) -> usize {
         info = format!("cpu usage: {:?}", percent);
         if let Some(pecent) = percent {
             if pecent < 100.0 {
-                res = ((100.0 - pecent) * (max as f64) / 200.0).round() as usize;
+                res = ((100.0 - pecent) * (max as f64) * 0.75 / 100.0).round() as usize;
             }
         }
     }
@@ -994,10 +994,10 @@ pub fn codec_thread_num(limit: usize) -> usize {
         // https://man7.org/linux/man-pages/man3/getloadavg.3.html
         let avg = s.load_average();
         info = format!("cpu loadavg: {}", avg.one);
-        res = (((max as f64) - avg.one) * 0.5).round() as usize;
+        res = (((max as f64) - avg.one).max(1.0) * 0.75).round() as usize;
     }
-    res = std::cmp::min(res, max / 2);
-    res = std::cmp::min(res, memory as usize / 2);
+    res = std::cmp::min(res, (max * 3 / 4).max(1));
+    res = std::cmp::min(res, (memory as usize).max(2));
     //  Use common thread count
     res = match res {
         _ if res >= 64 => 64,
@@ -1143,8 +1143,8 @@ pub fn test_av1() {
                 non_key_frame_time,
                 pts.elapsed()
             );
-            key_frame_time < Duration::from_millis(90)
-                && non_key_frame_time < Duration::from_millis(30)
+            key_frame_time < Duration::from_millis(45)
+                && non_key_frame_time < Duration::from_millis(14)
         };
         std::thread::spawn(move || {
             let v = f();
@@ -1154,4 +1154,43 @@ pub fn test_av1() {
             );
         });
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn lan_base_bitrate_scales_for_1080p_2k_and_4k() {
+        let br_1080p = base_bitrate(1920, 1080);
+        let br_2k = base_bitrate(2560, 1440);
+        let br_uwqhd = base_bitrate(3440, 1440);
+        let br_4k = base_bitrate(3840, 2160);
+        let br_8k = base_bitrate(7680, 4320);
+
+        assert_eq!(br_1080p, 6000);
+        assert_eq!(br_2k, 12000);
+        assert_eq!(br_uwqhd, 16000);
+        assert_eq!(br_4k, 24000);
+        assert_eq!(br_8k, 48000);
+        assert!(br_1080p < br_2k && br_2k < br_uwqhd && br_uwqhd < br_4k && br_4k < br_8k);
+    }
+
+    #[test]
+    fn quality_ratios_yield_expected_lan_bitrates() {
+        assert!(BR_SPEED < BR_BALANCED && BR_BALANCED < BR_BEST);
+        assert_eq!(Quality::Low.ratio(), BR_SPEED);
+        assert_eq!(Quality::Balanced.ratio(), BR_BALANCED);
+        assert_eq!(Quality::Best.ratio(), BR_BEST);
+
+        // 4K UHD balanced ~16 Mbps, best ~48 Mbps
+        let br_4k = base_bitrate(3840, 2160) as f32;
+        assert!((br_4k * Quality::Balanced.ratio()) as u32 >= 15_000);
+        assert!((br_4k * Quality::Best.ratio()) as u32 >= 45_000);
+
+        // 2K QHD balanced ~8 Mbps, best ~24 Mbps
+        let br_2k = base_bitrate(2560, 1440) as f32;
+        assert!((br_2k * Quality::Balanced.ratio()) as u32 >= 7_500);
+        assert!((br_2k * Quality::Best.ratio()) as u32 >= 22_000);
+    }
 }

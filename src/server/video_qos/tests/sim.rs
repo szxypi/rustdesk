@@ -206,7 +206,7 @@ pub struct Scenario {
 /// Bitrate at ratio 1.0; balanced quality (0.67) then encodes at about 4 Mbps.
 const BASE_KBPS: f64 = 6000.0;
 /// The frame rate hardware encoders are configured for.
-const ENCODER_CONFIGURED_FPS: f64 = 30.0;
+const ENCODER_CONFIGURED_FPS: f64 = 60.0;
 /// Log-normal spread of frame sizes around their budget.
 const FRAME_SIZE_SIGMA: f64 = 0.35;
 const TICK_MS: u32 = 10;
@@ -805,7 +805,7 @@ pub fn bound_violations(s: &Summary) -> Vec<&'static str> {
             "median target below 90%",
         );
         check(
-            s.cold_start_min_median >= INIT_FPS,
+            s.cold_start_min_median >= INIT_FPS.min(s.limit),
             "cold start below INIT_FPS",
         );
         // Frame age excludes the round trip, so a high RTT earns no allowance.

@@ -177,6 +177,7 @@ struct VideoFrameController {
     display_idx: usize,
     cur: Instant,
     send_conn_ids: HashSet<i32>,
+    rt: Option<tokio::runtime::Runtime>,
 }
 
 impl VideoFrameController {
@@ -185,6 +186,7 @@ impl VideoFrameController {
             display_idx,
             cur: Instant::now(),
             send_conn_ids: HashSet::new(),
+            rt: None,
         }
     }
 
@@ -203,48 +205,138 @@ impl VideoFrameController {
         }
     }
 
-    #[tokio::main(flavor = "current_thread")]
-    async fn try_wait_next(&mut self, fetched_conn_ids: &mut HashSet<i32>, timeout_millis: u64) {
+    fn try_wait_next(&mut self, fetched_conn_ids: &mut HashSet<i32>, timeout_millis: u64) {
         if self.send_conn_ids.is_empty() {
             return;
         }
 
-        let timeout_dur = Duration::from_millis(timeout_millis as u64);
-        let receiver = {
-            match FRAME_FETCHED_NOTIFIERS
-                .lock()
-                .unwrap()
-                .get(&self.display_idx)
-            {
-                Some(notifier) => notifier.1.clone(),
-                None => {
-                    return;
-                }
-            }
+        let receiver = match FRAME_FETCHED_NOTIFIERS
+            .lock()
+            .unwrap()
+            .get(&self.display_idx)
+        {
+            Some(notifier) => notifier.1.clone(),
+            None => return,
         };
-        let mut receiver_guard = receiver.lock().await;
-        match tokio::time::timeout(timeout_dur, receiver_guard.recv()).await {
-            Err(_) => {
-                // break if timeout
-                // log::error!("blocking wait frame receiving timeout {}", timeout_millis);
-            }
-            Ok(Some((id, instant))) => {
+
+        // Fast path: drain already-delivered notifications without entering the Tokio runtime.
+        if let Ok(mut guard) = receiver.try_lock() {
+            while let Ok((id, instant)) = guard.try_recv() {
                 if let Some(tm) = instant {
                     log::trace!("Channel recv latency: {}", tm.elapsed().as_secs_f32());
                 }
                 fetched_conn_ids.insert(id);
             }
-            Ok(None) => {
-                // this branch would never be reached
+            if fetched_conn_ids.len() >= self.send_conn_ids.len() {
+                return;
             }
         }
-        while !receiver_guard.is_empty() {
-            if let Some((id, instant)) = receiver_guard.recv().await {
+
+        let rt = self.rt.get_or_insert_with(|| {
+            tokio::runtime::Builder::new_current_thread()
+                .enable_time()
+                .build()
+                .expect("Failed to create VideoFrameController runtime")
+        });
+        let timeout_dur = Duration::from_millis(timeout_millis);
+        rt.block_on(async {
+            let mut receiver_guard = receiver.lock().await;
+            match tokio::time::timeout(timeout_dur, receiver_guard.recv()).await {
+                Err(_) => {}
+                Ok(Some((id, instant))) => {
+                    if let Some(tm) = instant {
+                        log::trace!("Channel recv latency: {}", tm.elapsed().as_secs_f32());
+                    }
+                    fetched_conn_ids.insert(id);
+                }
+                Ok(None) => {}
+            }
+            while let Ok((id, instant)) = receiver_guard.try_recv() {
                 if let Some(tm) = instant {
                     log::trace!("Channel recv latency: {}", tm.elapsed().as_secs_f32());
                 }
                 fetched_conn_ids.insert(id);
             }
+        });
+    }
+}
+
+#[cfg(windows)]
+struct HighResTimerGuard(bool);
+
+#[cfg(windows)]
+impl HighResTimerGuard {
+    fn new() -> Self {
+        #[link(name = "winmm")]
+        extern "system" {
+            fn timeBeginPeriod(uPeriod: u32) -> u32;
+        }
+        Self(unsafe { timeBeginPeriod(1) == 0 })
+    }
+}
+
+#[cfg(windows)]
+impl Drop for HighResTimerGuard {
+    fn drop(&mut self) {
+        if self.0 {
+            #[link(name = "winmm")]
+            extern "system" {
+                fn timeEndPeriod(uPeriod: u32) -> u32;
+            }
+            unsafe {
+                timeEndPeriod(1);
+            }
+        }
+    }
+}
+
+/// Drift-free frame pacer for 60/120/144 FPS capture loops.
+/// Uses a short yield tail on active motion frames to avoid coarse OS sleep overshoot,
+/// while sleeping purely on static/idle ticks to keep idle CPU low.
+struct FramePacer {
+    next_deadline: Instant,
+}
+
+impl FramePacer {
+    #[cfg(windows)]
+    const SPIN_TAIL: Duration = Duration::from_micros(1500);
+    #[cfg(not(windows))]
+    const SPIN_TAIL: Duration = Duration::from_micros(800);
+
+    fn new(now: Instant) -> Self {
+        Self { next_deadline: now }
+    }
+
+    fn advance(&mut self, now: Instant, spf: Duration) -> Duration {
+        let target = self.next_deadline + spf;
+        if target <= now {
+            // Fell behind (slow frame or idle period): anchor to now without burst catch-up.
+            self.next_deadline = now;
+            Duration::ZERO
+        } else if target - now > spf {
+            // Target FPS increased: adopt the shorter interval immediately.
+            self.next_deadline = now + spf;
+            spf
+        } else {
+            self.next_deadline = target;
+            target - now
+        }
+    }
+
+    fn wait(&mut self, spf: Duration, active_frame: bool) {
+        let remaining = self.advance(Instant::now(), spf);
+        if remaining.is_zero() {
+            return;
+        }
+        if !active_frame {
+            std::thread::sleep(remaining);
+            return;
+        }
+        if remaining > Self::SPIN_TAIL {
+            std::thread::sleep(remaining - Self::SPIN_TAIL);
+        }
+        while Instant::now() < self.next_deadline {
+            std::thread::yield_now();
         }
     }
 }
@@ -711,8 +803,12 @@ fn run(vs: VideoService) -> ResultType<()> {
     }
 
     let mut frame_controller = VideoFrameController::new(display_idx);
+    let mut fetched_conn_ids = HashSet::new();
+    #[cfg(windows)]
+    let _high_res_timer = HighResTimerGuard::new();
 
     let start = time::Instant::now();
+    let mut pacer = FramePacer::new(start);
     let mut last_check_displays = time::Instant::now();
     #[cfg(windows)]
     let mut try_gdi = 1;
@@ -1006,27 +1102,28 @@ fn run(vs: VideoService) -> ResultType<()> {
             }
         }
 
-        let mut fetched_conn_ids = HashSet::new();
-        let timeout_millis = 3_000u64;
-        let wait_begin = Instant::now();
-        while wait_begin.elapsed().as_millis() < timeout_millis as _ {
-            if vs.source.is_monitor() {
-                check_privacy_mode_changed(&sp, display_idx, &c)?;
+        let active_frame = res.is_ok();
+        if !frame_controller.send_conn_ids.is_empty() {
+            fetched_conn_ids.clear();
+            let timeout_millis = 3_000u64;
+            let wait_begin = Instant::now();
+            while sp.ok() && wait_begin.elapsed().as_millis() < timeout_millis as _ {
+                if vs.source.is_monitor() {
+                    check_privacy_mode_changed(&sp, display_idx, &c)?;
+                }
+                frame_controller.try_wait_next(&mut fetched_conn_ids, 50);
+                // break if all connections have received current frame
+                if fetched_conn_ids.len() >= frame_controller.send_conn_ids.len() {
+                    break;
+                }
             }
-            frame_controller.try_wait_next(&mut fetched_conn_ids, 300);
-            // break if all connections have received current frame
-            if fetched_conn_ids.len() >= frame_controller.send_conn_ids.len() {
-                break;
-            }
+            DISPLAY_CONN_IDS.lock().unwrap().remove(&display_idx);
         }
-        DISPLAY_CONN_IDS.lock().unwrap().remove(&display_idx);
 
         let elapsed = now.elapsed();
         // may need to enable frame(timeout)
         log::trace!("{:?} {:?}", time::Instant::now(), elapsed);
-        if elapsed < spf {
-            std::thread::sleep(spf - elapsed);
-        }
+        pacer.wait(spf, active_frame);
     }
 
     Ok(())
@@ -1575,7 +1672,8 @@ fn handle_screenshot(screenshot: Screenshot, msg: String, w: usize, h: usize, da
 
 #[cfg(test)]
 mod tests {
-    use super::refresh_allowed;
+    use super::{refresh_allowed, FramePacer};
+    use std::time::{Duration, Instant};
 
     #[test]
     fn refresh_waits_for_hw_encoder_warmup() {
@@ -1588,5 +1686,26 @@ mod tests {
         assert!(refresh_allowed(false, false, true));
         // Nothing fed yet: no warm-up to lose, and a refresh can restart a stalled capturer.
         assert!(refresh_allowed(true, false, false));
+    }
+
+    #[test]
+    fn frame_pacer_avoids_drift_and_resets_after_stall() {
+        let base = Instant::now();
+        let spf_144 = Duration::from_secs_f64(1.0 / 144.0);
+        let mut pacer = FramePacer::new(base);
+
+        // Frame took 2ms: wait fills exact remainder of 1/144s.
+        let w1 = pacer.advance(base + Duration::from_millis(2), spf_144);
+        assert_eq!(w1, spf_144 - Duration::from_millis(2));
+
+        // Next frame finishes 3ms past first deadline: advances cleanly from previous deadline.
+        let w2 = pacer.advance(base + spf_144 + Duration::from_millis(3), spf_144);
+        assert_eq!(w2, spf_144 - Duration::from_millis(3));
+
+        // Stall longer than spf: returns zero wait and anchors to now (no burst catch-up).
+        let stalled_at = base + Duration::from_millis(50);
+        assert_eq!(pacer.advance(stalled_at, spf_144), Duration::ZERO);
+        let after_stall = pacer.advance(stalled_at + Duration::from_millis(1), spf_144);
+        assert_eq!(after_stall, spf_144 - Duration::from_millis(1));
     }
 }

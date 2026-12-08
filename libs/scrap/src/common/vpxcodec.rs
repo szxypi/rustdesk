@@ -18,6 +18,7 @@ use std::os::raw::{c_int, c_uint};
 use std::{ptr, slice};
 
 generate_call_macro!(call_vpx, false);
+generate_call_macro!(call_vpx_allow_err, true);
 generate_call_ptr_macro!(call_vpx_ptr);
 
 #[derive(Debug)]
@@ -78,10 +79,14 @@ impl EncoderApi for VpxEncoder {
                 c.g_h = config.height;
                 c.g_timebase.num = 1;
                 c.g_timebase.den = 1000; // Output timestamp precision
+                c.g_lag_in_frames = 0; // Zero lookahead for low-latency streaming
                 c.rc_undershoot_pct = 95;
-                // When the data buffer falls below this percentage of fullness, a dropped frame is indicated. Set the threshold to zero (0) to disable this feature.
-                // In dynamic scenes, low bitrate gets low fps while high bitrate gets high fps.
-                c.rc_dropframe_thresh = 25;
+                c.rc_overshoot_pct = 50;
+                c.rc_buf_initial_sz = 300;
+                c.rc_buf_optimal_sz = 400;
+                c.rc_buf_sz = 600;
+                // Disable internal encoder frame-dropping to prevent micro-stutters on 2K/4K LAN.
+                c.rc_dropframe_thresh = 0;
                 c.g_threads = codec_thread_num(64) as _;
                 c.g_error_resilient = VPX_ERROR_RESILIENT_DEFAULT;
                 // https://developers.google.com/media/vp9/bitrate-modes/
@@ -125,47 +130,43 @@ impl EncoderApi for VpxEncoder {
                 ));
 
                 if config.codec == VpxVideoCodecId::VP9 {
-                    // set encoder internal speed settings
-                    // in ffmpeg, it is --speed option
-                    /*
-                    set to 0 or a positive value 1-16, the codec will try to adapt its
-                    complexity depending on the time it spends encoding. Increasing this
-                    number will make the speed go up and the quality go down.
-                    Negative values mean strict enforcement of this
-                    while positive values are adaptive
-                    */
-                    /* https://developers.google.com/media/vp9/live-encoding
-                    Speed 5 to 8 should be used for live / real-time encoding.
-                    Lower numbers (5 or 6) are higher quality but require more CPU power.
-                    Higher numbers (7 or 8) will be lower quality but more manageable for lower latency
-                    use cases and also for lower CPU power devices such as mobile.
-                    */
-                    call_vpx!(vpx_codec_control_(&mut ctx, VP8E_SET_CPUUSED as _, 7,));
-                    // set row level multi-threading
-                    /*
-                    as some people in comments and below have already commented,
-                    more recent versions of libvpx support -row-mt 1 to enable tile row
-                    multi-threading. This can increase the number of tiles by up to 4x in VP9
-                    (since the max number of tile rows is 4, regardless of video height).
-                    To enable this, use -tile-rows N where N is the number of tile rows in
-                    log2 units (so -tile-rows 1 means 2 tile rows and -tile-rows 2 means 4 tile
-                    rows). The total number of active threads will then be equal to
-                    $tile_rows * $tile_columns
-                    */
+                    let pixels = config.width as u64 * config.height as u64;
+                    let high_res = pixels >= 2560 * 1440;
+                    let cpu_used: c_int = if high_res { 8 } else { 7 };
+                    call_vpx!(vpx_codec_control_(&mut ctx, VP8E_SET_CPUUSED as _, cpu_used));
                     call_vpx!(vpx_codec_control_(
                         &mut ctx,
                         VP9E_SET_ROW_MT as _,
                         1 as c_int
                     ));
-
                     call_vpx!(vpx_codec_control_(
                         &mut ctx,
                         VP9E_SET_TILE_COLUMNS as _,
                         4 as c_int
                     ));
+                    if high_res {
+                        call_vpx_allow_err!(vpx_codec_control_(
+                            &mut ctx,
+                            VP9E_SET_TILE_ROWS as _,
+                            1 as c_int
+                        ));
+                    }
+                    call_vpx_allow_err!(vpx_codec_control_(
+                        &mut ctx,
+                        VP9E_SET_AQ_MODE as _,
+                        3 as c_int
+                    ));
+                    call_vpx_allow_err!(vpx_codec_control_(
+                        &mut ctx,
+                        VP9E_SET_TUNE_CONTENT as _,
+                        vp9e_tune_content::VP9E_CONTENT_SCREEN as c_int
+                    ));
+                    call_vpx_allow_err!(vpx_codec_control_(
+                        &mut ctx,
+                        VP9E_SET_FRAME_PARALLEL_DECODING as _,
+                        1 as c_int
+                    ));
                 } else if config.codec == VpxVideoCodecId::VP8 {
-                    // https://github.com/webmproject/libvpx/blob/972149cafeb71d6f08df89e91a0130d6a38c4b15/vpx/vp8cx.h#L172
-                    // https://groups.google.com/a/webmproject.org/g/webm-discuss/c/DJhSrmfQ61M
                     call_vpx!(vpx_codec_control_(&mut ctx, VP8E_SET_CPUUSED as _, 12,));
                 }
 
@@ -315,7 +316,7 @@ impl VpxEncoder {
     #[inline]
     fn create_frame(frame: &EncodeFrame) -> EncodedVideoFrame {
         EncodedVideoFrame {
-            data: Bytes::from(frame.data.to_vec()),
+            data: Bytes::copy_from_slice(frame.data),
             key: frame.key,
             pts: frame.pts,
             ..Default::default()

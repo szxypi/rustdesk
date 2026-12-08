@@ -119,9 +119,9 @@ mod webrtc {
         c.rc_target_bitrate = AomEncoder::bitrate(cfg.width as _, cfg.height as _, cfg.quality);
         c.rc_undershoot_pct = 50;
         c.rc_overshoot_pct = 50;
-        c.rc_buf_initial_sz = 600;
-        c.rc_buf_optimal_sz = 600;
-        c.rc_buf_sz = 1000;
+        c.rc_buf_initial_sz = 400;
+        c.rc_buf_optimal_sz = 400;
+        c.rc_buf_sz = 600;
         c.g_usage = kUsageProfile;
         c.g_error_resilient = 0;
         // Low-latency settings.
@@ -164,6 +164,9 @@ mod webrtc {
             AV1E_SET_TILE_COLUMNS
         };
         call_ctl!(ctx, tile_set, tile_log2(cfg.g_threads));
+        if (cfg.g_w as u64) * (cfg.g_h as u64) >= 2560 * 1440 {
+            call_ctl!(ctx, AV1E_SET_TILE_ROWS, 1 as std::os::raw::c_uint);
+        }
         call_ctl!(ctx, AV1E_SET_ROW_MT, 1);
         call_ctl!(ctx, AV1E_SET_ENABLE_OBMC, 0);
         call_ctl!(ctx, AV1E_SET_NOISE_SENSITIVITY, 0);
@@ -339,7 +342,7 @@ impl AomEncoder {
     #[inline]
     fn create_frame(frame: &EncodeFrame) -> EncodedVideoFrame {
         EncodedVideoFrame {
-            data: Bytes::from(frame.data.to_vec()),
+            data: Bytes::copy_from_slice(frame.data),
             key: frame.key,
             pts: frame.pts,
             ..Default::default()
