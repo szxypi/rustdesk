@@ -4,9 +4,9 @@ import 'dart:convert';
 import 'package:flutter/material.dart';
 import 'package:flutter_hbb/consts.dart';
 import 'package:flutter_hbb/main.dart';
-import 'package:flutter_hbb/mobile/pages/settings_page.dart';
 import 'package:flutter_hbb/models/chat_model.dart';
 import 'package:flutter_hbb/models/platform_model.dart';
+import 'package:flutter_hbb/models/state_model.dart';
 import 'package:get/get.dart';
 import 'package:window_manager/window_manager.dart';
 
@@ -14,9 +14,6 @@ import '../common.dart';
 import '../common/formatter/id_formatter.dart';
 import '../desktop/pages/server_page.dart' as desktop;
 import '../desktop/widgets/tabbar_widget.dart';
-import '../mobile/pages/server_page.dart';
-import '../mobile/widgets/android_file_transfer_setup.dart';
-import '../utils/android_documents.dart';
 import 'model.dart';
 
 const kLoginDialogTag = "LOGIN";
@@ -178,44 +175,7 @@ class ServerModel with ChangeNotifier {
     _loadInitialLanInfo();
 
     timerCallback() async {
-      final rawStatus = await bind.mainGetConnectStatus();
-      var changed = false;
-      if (rawStatus.isNotEmpty) {
-        try {
-          final connectionStatus =
-              jsonDecode(rawStatus) as Map<String, dynamic>;
-          final statusNum = connectionStatus['status_num'] as int? ?? 0;
-          if (statusNum != _connectStatus) {
-            _connectStatus = statusNum;
-            changed = true;
-          }
-          if (connectionStatus['lan_ips'] is List) {
-            final newIps = (connectionStatus['lan_ips'] as List)
-                .map((e) => e.toString())
-                .where((e) => e.isNotEmpty)
-                .toList();
-            if (newIps.length != _lanIps.length ||
-                !List.generate(newIps.length, (i) => newIps[i] == _lanIps[i])
-                    .every((e) => e)) {
-              _lanIps = newIps;
-              changed = true;
-            }
-          }
-          final newPort = connectionStatus['lan_port'] as int?;
-          if (newPort != null && newPort > 0 && newPort != _lanPort) {
-            _lanPort = newPort;
-            changed = true;
-          }
-          final newErr = connectionStatus['lan_error']?.toString() ?? '';
-          if (newErr != _lanError) {
-            _lanError = newErr;
-            changed = true;
-          }
-        } catch (_) {}
-      }
-      if (changed) {
-        notifyListeners();
-      }
+      await refreshLanStatus();
 
       if (desktopType == DesktopType.cm) {
         final res = await bind.cmCheckClientsLength(length: _clients.length);
@@ -463,14 +423,6 @@ class ServerModel with ChangeNotifier {
         stopService();
       }
     } else {
-      if (isAndroid) {
-        try {
-          await AndroidDocuments.requireLogFolder();
-          await showAndroidFileTransferSetup(gFFI);
-        } catch (_) {
-          debugPrint('Folder setup failed; continuing service startup');
-        }
-      }
       await checkRequestNotificationPermission();
       if (bind.mainGetLocalOption(key: kOptionDisableFloatingWindow) != 'Y') {
         await checkFloatingWindowPermission();
@@ -523,6 +475,57 @@ class ServerModel with ChangeNotifier {
     notifyListeners();
     // for androidUpdatekeepScreenOn only
     WakelockManager.disable(_wakelockKey);
+  }
+
+  Future<void> refreshLanStatus() async {
+    if (isTest) return;
+    final rawStatus = await bind.mainGetConnectStatus();
+    if (rawStatus.isEmpty) return;
+    var changed = false;
+    try {
+      final connectionStatus = jsonDecode(rawStatus) as Map<String, dynamic>;
+      final statusNum = connectionStatus['status_num'] as int? ?? 0;
+      if (statusNum != _connectStatus) {
+        _connectStatus = statusNum;
+        changed = true;
+      }
+      if (statusNum == 0) {
+        stateGlobal.svcStatus.value = SvcStatus.connecting;
+      } else if (statusNum == 1) {
+        stateGlobal.svcStatus.value = SvcStatus.ready;
+      } else {
+        stateGlobal.svcStatus.value = SvcStatus.notReady;
+      }
+      if (connectionStatus['lan_ips'] is List) {
+        final newIps = (connectionStatus['lan_ips'] as List)
+            .map((e) => e.toString())
+            .where((e) => e.isNotEmpty)
+            .toList();
+        if (newIps.length != _lanIps.length ||
+            !List.generate(newIps.length, (i) => newIps[i] == _lanIps[i])
+                .every((e) => e)) {
+          _lanIps = newIps;
+          changed = true;
+        }
+      }
+      final newPort = connectionStatus['lan_port'] as int?;
+      if (newPort != null && newPort > 0 && newPort != _lanPort) {
+        _lanPort = newPort;
+        changed = true;
+      }
+      final newErr = connectionStatus['lan_error']?.toString() ?? '';
+      if (newErr != _lanError) {
+        _lanError = newErr;
+        changed = true;
+      }
+      final videoCount = connectionStatus['video_conn_count'];
+      if (videoCount is int) {
+        stateGlobal.videoConnCount.value = videoCount;
+      }
+    } catch (_) {}
+    if (changed) {
+      notifyListeners();
+    }
   }
 
   void _loadInitialLanInfo() {
@@ -745,7 +748,6 @@ class ServerModel with ChangeNotifier {
           crossAxisAlignment: CrossAxisAlignment.start,
           children: [
             Text(translate(contentTitle)),
-            ClientInfo(client),
             Text(
               translate(content),
               style: Theme.of(globalKey.currentContext!).textTheme.bodyMedium,
@@ -866,24 +868,7 @@ class ServerModel with ChangeNotifier {
     }
   }
 
-  void androidUpdatekeepScreenOn() async {
-    if (!isAndroid) return;
-    var floatingWindowDisabled =
-        bind.mainGetLocalOption(key: kOptionDisableFloatingWindow) == "Y" ||
-            !await AndroidPermissionManager.check(kSystemAlertWindow);
-    final keepScreenOn = floatingWindowDisabled
-        ? KeepScreenOn.never
-        : optionToKeepScreenOn(
-            bind.mainGetLocalOption(key: kOptionKeepScreenOn));
-    final on = ((keepScreenOn == KeepScreenOn.serviceOn) && _isStart) ||
-        (keepScreenOn == KeepScreenOn.duringControlled &&
-            _clients.map((e) => !e.disconnected).isNotEmpty);
-    if (on) {
-      WakelockManager.enable(_wakelockKey, isServer: true);
-    } else {
-      WakelockManager.disable(_wakelockKey);
-    }
-  }
+  void androidUpdatekeepScreenOn() async {}
 }
 
 enum ClientType {

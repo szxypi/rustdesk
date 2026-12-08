@@ -40,49 +40,19 @@ lazy_static::lazy_static! {
     static ref TEXTURE_RENDER_KEY: Arc<AtomicI32> = Arc::new(AtomicI32::new(0));
 }
 
-fn initialize(app_dir: &str, custom_client_config: &str) {
-    // On mobile `global_init` below comes after the custom client's signature is verified.
+fn initialize(_app_dir: &str, custom_client_config: &str) {
+    crate::common::init_lan_app_name();
+    crate::common::init_portable_config_dir();
     crate::common::init_sodium();
     flutter::async_tasks::start_flutter_async_runner();
-    // `APP_DIR` is set in `main_get_data_dir_ios()` on iOS.
-    #[cfg(not(target_os = "ios"))]
-    {
-        *config::APP_DIR.write().unwrap() = app_dir.to_owned();
-    }
     // core_main's load_custom_client does not work for flutter since it is only applied to its load_library in main.c
     if custom_client_config.is_empty() {
         crate::load_custom_client();
     } else {
         crate::read_custom_client(custom_client_config);
     }
-    #[cfg(target_os = "android")]
-    {
-        // flexi_logger can't work when android_logger initialized.
-        #[cfg(debug_assertions)]
-        android_logger::init_once(
-            android_logger::Config::default()
-                .with_max_level(log::LevelFilter::Debug) // limit log level
-                .with_tag("ffi"), // logs will show under mytag tag
-        );
-        #[cfg(not(debug_assertions))]
-        crate::platform::android_log::initialize();
-        #[cfg(feature = "mediacodec")]
-        scrap::mediacodec::check_mediacodec();
-    }
-    #[cfg(target_os = "ios")]
-    {
-        use hbb_common::env_logger::*;
-        init_from_env(Env::default().filter_or(DEFAULT_FILTER_ENV, "debug"));
-    }
-    #[cfg(any(target_os = "android", target_os = "ios"))]
-    {
-        let _ = crate::common::global_init();
-    }
-    #[cfg(not(any(target_os = "android", target_os = "ios")))]
-    {
-        // core_main's init_log does not work for flutter since it is only applied to its load_library in main.c
-        hbb_common::init_log(false, "flutter_ffi");
-    }
+    // core_main's init_log does not work for flutter since it is only applied to its load_library in main.c
+    hbb_common::init_log(false, "flutter_ffi");
 }
 
 #[inline]
@@ -1078,8 +1048,6 @@ pub fn main_set_option(key: String, value: String) -> hbb_common::anyhow::Result
             hbb_common::tls::reset_tls_cache();
         }
         set_option(key, value.clone());
-        #[cfg(target_os = "android")]
-        crate::rendezvous_mediator::RendezvousMediator::restart();
     } else {
         set_option(key, value.clone());
     }
@@ -1095,29 +1063,7 @@ pub fn main_get_options_sync() -> SyncReturn<String> {
 }
 
 pub fn main_set_options(json: String) -> hbb_common::anyhow::Result<()> {
-    let mut map: HashMap<String, String> = serde_json::from_str(&json).unwrap_or(HashMap::new());
-    #[cfg(target_os = "android")]
-    {
-        let allow_perm_change_in_accept_window = config::option2bool(
-            keys::OPTION_ENABLE_PERM_CHANGE_IN_ACCEPT_WINDOW,
-            &crate::get_builtin_option(keys::OPTION_ENABLE_PERM_CHANGE_IN_ACCEPT_WINDOW),
-        );
-        if !allow_perm_change_in_accept_window && crate::ui_cm_interface::has_active_clients() {
-            for key in [
-                keys::OPTION_ENABLE_CLIPBOARD,
-                keys::OPTION_ENABLE_FILE_TRANSFER,
-                keys::OPTION_ENABLE_AUDIO,
-            ] {
-                if let Some(value) = map.remove(key) {
-                    log::info!(
-                        "blocked main_set_options item by policy, key={}, value={}",
-                        key,
-                        value
-                    );
-                }
-            }
-        }
-    }
+    let map: HashMap<String, String> = serde_json::from_str(&json).unwrap_or(HashMap::new());
     if !map.is_empty() {
         try_set_options(map)?;
     }
@@ -2193,9 +2139,10 @@ pub fn main_set_home_dir(_home: String) {
     }
 }
 
-// This is a temporary method to get data dir for ios
-pub fn main_get_data_dir_ios(app_dir: String) -> SyncReturn<String> {
-    *config::APP_DIR.write().unwrap() = app_dir;
+// Legacy iOS FFI entrypoint kept for bridge signature compatibility.
+pub fn main_get_data_dir_ios(_app_dir: String) -> SyncReturn<String> {
+    crate::common::init_lan_app_name();
+    crate::common::init_portable_config_dir();
     let data_dir = config::Config::path("data");
     if !data_dir.exists() {
         if let Err(e) = std::fs::create_dir_all(&data_dir) {
@@ -2205,22 +2152,9 @@ pub fn main_get_data_dir_ios(app_dir: String) -> SyncReturn<String> {
     SyncReturn(data_dir.to_string_lossy().to_string())
 }
 
-pub fn main_stop_service() {
-    #[cfg(target_os = "android")]
-    {
-        config::Config::set_option("stop-service".into(), "Y".into());
-        crate::rendezvous_mediator::RendezvousMediator::restart();
-    }
-}
+pub fn main_stop_service() {}
 
-pub fn main_start_service() {
-    #[cfg(target_os = "android")]
-    {
-        config::Config::set_option("stop-service".into(), "".into());
-        crate::rendezvous_mediator::reset_needs_deploy_notification();
-        crate::rendezvous_mediator::RendezvousMediator::restart();
-    }
-}
+pub fn main_start_service() {}
 
 pub fn main_update_temporary_password() {
     update_temporary_password();
@@ -2413,7 +2347,7 @@ pub fn main_get_default_keyboard_shortcuts() -> SyncReturn<String> {
 }
 
 pub fn main_is_installed_lower_version() -> SyncReturn<bool> {
-    SyncReturn(is_installed_lower_version())
+    SyncReturn(false)
 }
 
 pub fn main_is_installed_daemon(prompt: bool) -> SyncReturn<bool> {
@@ -2589,7 +2523,7 @@ pub fn is_disable_group_panel() -> SyncReturn<bool> {
 
 // windows only
 pub fn is_disable_installation() -> SyncReturn<bool> {
-    SyncReturn(config::is_disable_installation())
+    SyncReturn(true)
 }
 
 pub fn is_preset_password() -> bool {
@@ -2810,71 +2744,21 @@ pub fn main_get_common(key: String) -> String {
         return ui_interface::get_lan_info_json();
     } else if key == "local-lan-ips" {
         return serde_json::to_string(&crate::lan::get_local_lan_ips()).unwrap_or_default();
+    } else if key.starts_with("download-data-") || key.starts_with("verified-download-url-") {
+        "error:unsupported".to_owned()
     } else {
-        if key.starts_with("download-data-") {
-            let id = key.replace("download-data-", "");
-            match crate::hbbs_http::downloader::get_download_data(&id) {
-                Ok(data) => serde_json::to_string(&data).unwrap_or_default(),
-                Err(e) => {
-                    format!("error:{}", e)
-                }
-            }
-        } else if let Some(release_page_url) = key.strip_prefix("verified-download-url-") {
-            #[cfg(any(target_os = "windows", target_os = "macos"))]
-            {
-                return match verified_update_artifact_for_release_page_url(release_page_url) {
-                    Ok(artifact) => artifact.url,
-                    Err(e) => format!("error:{}", e),
-                };
-            }
-            #[cfg(not(any(target_os = "windows", target_os = "macos")))]
-            {
-                "error:unsupported".to_owned()
-            }
-        } else {
-            "".to_owned()
-        }
+        "".to_owned()
     }
 }
 
 pub fn main_get_common_sync(key: String) -> SyncReturn<String> {
-    if let Some(args) = key.strip_prefix("resolve-api-server:") {
-        let response = match serde_json::from_str::<(String, String)>(args) {
-            Ok((api, custom)) => serde_json::json!({"url": crate::get_api_server(api, custom)}),
-            Err(err) => {
-                log::trace!("Invalid API server preview arguments: {err}");
-                serde_json::json!({"error": err.to_string()})
-            }
-        };
-        return SyncReturn(response.to_string());
+    if key.starts_with("resolve-api-server:") {
+        return SyncReturn(serde_json::json!({"url": ""}).to_string());
     }
-    // Metadata verification performs blocking network requests. Keep this key on
-    // the asynchronous FFI path to avoid blocking the calling Flutter isolate.
     if key.starts_with("verified-download-url-") {
         return SyncReturn("error:unsupported".to_owned());
     }
     SyncReturn(main_get_common(key))
-}
-
-#[cfg(any(target_os = "windows", target_os = "macos"))]
-fn push_update_me_error(error: String) {
-    let data = HashMap::from([("name", "update-me".to_owned()), ("error", error)]);
-    let _res = flutter::push_global_event(
-        flutter::APP_TYPE_MAIN,
-        serde_json::ser::to_string(&data).unwrap_or("".to_owned()),
-    );
-}
-
-#[cfg(any(target_os = "windows", target_os = "macos"))]
-fn verified_update_artifact_for_release_page_url(
-    release_page_url: &str,
-) -> ResultType<crate::update_metadata::VerifiedUpdateArtifact> {
-    #[cfg(target_os = "windows")]
-    let update_msi = crate::platform::windows::is_msi_installed()? && !crate::is_custom_client();
-    #[cfg(target_os = "macos")]
-    let update_msi = false;
-    let query = crate::updater::current_update_artifact_query(update_msi);
-    crate::updater::verified_update_artifact_for_release_page_url(release_page_url, query)
 }
 
 pub fn main_set_common(_key: String, _value: String) {
@@ -2909,106 +2793,6 @@ pub fn main_set_common(_key: String, _value: String) {
                 serde_json::ser::to_string(&data).unwrap_or("".to_owned()),
             );
         });
-    }
-    #[cfg(any(target_os = "windows", target_os = "macos"))]
-    {
-        use crate::updater::get_update_download_file_from_url;
-        if _key == "download-new-version" {
-            let download_url = _value.clone();
-            let event_key = "download-new-version".to_owned();
-            let data =
-                match crate::updater::verified_update_artifact_for_download_url(&download_url) {
-                    Ok(artifact) => {
-                        if let Some(download_file) =
-                            get_update_download_file_from_url(&artifact.url)
-                        {
-                            let options = crate::hbbs_http::downloader::DownloadOptions {
-                                expected_size: artifact.size,
-                                artifact_sha256: artifact.sha256,
-                            };
-                            match crate::hbbs_http::downloader::download_file(
-                                artifact.url,
-                                Some(download_file),
-                                options,
-                            ) {
-                                Ok(id) => HashMap::from([("name", event_key), ("id", id)]),
-                                Err(e) => {
-                                    HashMap::from([("name", event_key), ("error", e.to_string())])
-                                }
-                            }
-                        } else {
-                            HashMap::from([
-                                ("name", event_key),
-                                ("error", "Invalid download url".to_owned()),
-                            ])
-                        }
-                    }
-                    Err(e) => HashMap::from([
-                        ("name", event_key),
-                        ("error", format!("Failed to verify update metadata, {}", e)),
-                    ]),
-                };
-            let _res = flutter::push_global_event(
-                flutter::APP_TYPE_MAIN,
-                serde_json::ser::to_string(&data).unwrap_or("".to_owned()),
-            );
-        } else if _key == "update-me" {
-            let artifact = match crate::updater::verified_update_artifact_for_download_url(&_value)
-            {
-                Ok(artifact) => artifact,
-                Err(e) => {
-                    let error = format!("Failed to verify update metadata, {}", e);
-                    log::error!("{}", error);
-                    push_update_me_error(error);
-                    return;
-                }
-            };
-            let Some(new_version_file) = get_update_download_file_from_url(&artifact.url) else {
-                let error = "Failed to resolve downloaded update file path".to_owned();
-                log::error!("{}", error);
-                push_update_me_error(error);
-                return;
-            };
-            let Some(new_version_file_str) = new_version_file.to_str() else {
-                let error = "Invalid UTF-8 path for downloaded update file".to_owned();
-                log::error!("{}", error);
-                push_update_me_error(error);
-                return;
-            };
-            log::debug!(
-                "New version file is downloaded, update begin, {:?}",
-                new_version_file_str
-            );
-            #[cfg(target_os = "windows")]
-            let update_res = crate::platform::update_to_verified(
-                new_version_file_str,
-                &artifact.sha256,
-                artifact.size,
-            );
-            #[cfg(target_os = "macos")]
-            let update_res = crate::platform::macos::update_to_verified_dmg(
-                new_version_file_str,
-                &artifact.sha256,
-                Some(artifact.size),
-            );
-            if update_res.is_err() {
-                crate::updater::remove_update_file(&new_version_file);
-            }
-            match update_res {
-                Ok(_) => log::info!("Update process is launched successfully!"),
-                Err(e) => {
-                    let error = format!("Failed to update to new version, {}", e);
-                    log::error!("{}", error);
-                    push_update_me_error(error);
-                }
-            }
-        }
-    }
-
-    if _key == "remove-downloader" {
-        crate::hbbs_http::downloader::remove(&_value);
-    } else if _key == "cancel-downloader" {
-        crate::hbbs_http::downloader::cancel(&_value);
     }
 
     #[cfg(target_os = "linux")]
@@ -3069,147 +2853,5 @@ pub fn session_get_common(
         Some(v)
     } else {
         None
-    }
-}
-
-#[cfg(target_os = "android")]
-pub mod server_side {
-    use hbb_common::{config, log};
-    use jni::{
-        errors::{Error as JniError, Result as JniResult},
-        objects::{JClass, JObject, JString},
-        sys::{jboolean, jstring},
-        JNIEnv,
-    };
-
-    use crate::start_server;
-
-    #[no_mangle]
-    pub unsafe extern "system" fn Java_ffi_FFI_startServer(
-        env: JNIEnv,
-        _class: JClass,
-        app_dir: JString,
-        home_dir: JString,
-        custom_client_config: JString,
-    ) {
-        log::debug!("startServer from jvm");
-        // Started at boot, the service runs without the Flutter side and its `initialize`.
-        crate::common::init_sodium();
-        let mut env = env;
-        if let Ok(app_dir) = env.get_string(&app_dir) {
-            *config::APP_DIR.write().unwrap() = app_dir.into();
-        }
-        if let Ok(home_dir) = env.get_string(&home_dir) {
-            *config::APP_HOME_DIR.write().unwrap() = home_dir.into();
-        }
-        #[cfg(not(debug_assertions))]
-        crate::platform::android_log::initialize();
-        if let Ok(custom_client_config) = env.get_string(&custom_client_config) {
-            if !custom_client_config.is_empty() {
-                let custom_client_config: String = custom_client_config.into();
-                crate::read_custom_client(&custom_client_config);
-            }
-        }
-        std::thread::spawn(move || start_server(true));
-    }
-
-    #[no_mangle]
-    pub unsafe extern "system" fn Java_ffi_FFI_startService(_env: JNIEnv, _class: JClass) {
-        log::debug!("startService from jvm");
-        config::Config::set_option("stop-service".into(), "".into());
-        crate::rendezvous_mediator::reset_needs_deploy_notification();
-        crate::rendezvous_mediator::RendezvousMediator::restart();
-    }
-
-    #[no_mangle]
-    pub unsafe extern "system" fn Java_ffi_FFI_translateLocale(
-        env: JNIEnv,
-        _class: JClass,
-        locale: JString,
-        input: JString,
-    ) -> jstring {
-        let mut env = env;
-        let res = if let (Ok(input), Ok(locale)) = (env.get_string(&input), env.get_string(&locale))
-        {
-            let input: String = input.into();
-            let locale: String = locale.into();
-            crate::client::translate_locale(input, &locale)
-        } else {
-            "".into()
-        };
-        return env.new_string(res).unwrap_or(input).into_raw();
-    }
-
-    #[no_mangle]
-    pub unsafe extern "system" fn Java_ffi_FFI_refreshScreen(_env: JNIEnv, _class: JClass) {
-        crate::server::video_service::refresh()
-    }
-
-    /// Close outgoing sessions when the UI goes away but the process may not,
-    /// so a session cannot outlive the UI that is able to close it.
-    #[no_mangle]
-    pub unsafe extern "system" fn Java_ffi_FFI_closeAllSessions(_env: JNIEnv, _class: JClass) {
-        let closed = crate::flutter::sessions::close_all_sessions();
-        if closed > 0 {
-            log::info!("closed {} outgoing session(s)", closed);
-        }
-    }
-
-    #[no_mangle]
-    pub unsafe extern "system" fn Java_ffi_FFI_getLocalOption(
-        env: JNIEnv,
-        _class: JClass,
-        key: JString,
-    ) -> jstring {
-        let mut env = env;
-        let res = if let Ok(key) = env.get_string(&key) {
-            let key: String = key.into();
-            super::get_local_option(key)
-        } else {
-            "".into()
-        };
-        return env.new_string(res).unwrap_or_default().into_raw();
-    }
-
-    #[no_mangle]
-    pub unsafe extern "system" fn Java_ffi_FFI_getBuildinOption(
-        env: JNIEnv,
-        _class: JClass,
-        key: JString,
-    ) -> jstring {
-        let mut env = env;
-        let res = if let Ok(key) = env.get_string(&key) {
-            let key: String = key.into();
-            super::get_builtin_option(&key)
-        } else {
-            "".into()
-        };
-        return env.new_string(res).unwrap_or_default().into_raw();
-    }
-
-    #[no_mangle]
-    pub unsafe extern "system" fn Java_ffi_FFI_isServiceClipboardEnabled(
-        env: JNIEnv,
-        _class: JClass,
-    ) -> jboolean {
-        jboolean::from(crate::server::is_clipboard_service_ok())
-    }
-
-    /// Keeps `enable-keyboard` in step with InputService when the Flutter UI is not running.
-    #[no_mangle]
-    pub unsafe extern "system" fn Java_ffi_FFI_setInputServiceOpen(
-        _env: JNIEnv,
-        _class: JClass,
-        open: jboolean,
-    ) {
-        // Config must not load before startServer sets APP_DIR; MainService syncs again after it.
-        if config::APP_DIR.read().unwrap().is_empty() {
-            return;
-        }
-        let key = super::keys::OPTION_ENABLE_KEYBOARD;
-        let value = if open == 0 { "N" } else { "Y" };
-        if let Err(e) = super::main_set_option(key.to_owned(), value.to_owned()) {
-            log::error!("Failed to sync input service state: {}", e);
-        }
     }
 }

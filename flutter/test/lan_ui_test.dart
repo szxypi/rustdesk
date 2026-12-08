@@ -1,5 +1,6 @@
 import 'package:flutter/services.dart';
 import 'package:flutter_hbb/common/formatter/id_formatter.dart';
+import 'package:flutter_hbb/common/lan_l10n.dart';
 import 'package:flutter_hbb/consts.dart';
 import 'package:flutter_hbb/models/peer_model.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -96,6 +97,183 @@ void main() {
         );
         expect(formatted.text, target);
       }
+    });
+  });
+
+  group('LAN l10n, upgrade suppression & status formatting', () {
+    test('every LAN translation key provides non-empty zh-cn, zh-tw and en',
+        () {
+      expect(kLanTranslations, isNotEmpty);
+      final cjkRegex = RegExp(r'[\u4e00-\u9fff]');
+      for (final entry in kLanTranslations.entries) {
+        final zhCn = entry.value['zh-cn'] ?? '';
+        final zhTw = entry.value['zh-tw'] ?? '';
+        final en = entry.value['en'] ?? '';
+        expect(en.trim(), isNotEmpty, reason: 'Missing en for ${entry.key}');
+        expect(zhCn.trim(), isNotEmpty,
+            reason: 'Missing zh-cn for ${entry.key}');
+        expect(zhTw.trim(), isNotEmpty,
+            reason: 'Missing zh-tw for ${entry.key}');
+        expect(cjkRegex.hasMatch(zhCn), isTrue,
+            reason: 'zh-cn must contain Chinese characters for ${entry.key}');
+        expect(cjkRegex.hasMatch(zhTw), isTrue,
+            reason: 'zh-tw must contain Chinese characters for ${entry.key}');
+      }
+    });
+
+    test('resolveLanLang handles saved options and OS locales', () {
+      expect(resolveLanLang('zh-cn', 'en_US'), 'zh-cn');
+      expect(resolveLanLang('cn', 'en_US'), 'zh-cn');
+      expect(resolveLanLang('zh-tw', 'zh_CN'), 'zh-tw');
+      expect(resolveLanLang('en', 'zh_CN'), 'en');
+      expect(resolveLanLang('', 'zh_CN'), 'zh-cn');
+      expect(resolveLanLang('', 'zh_Hans_CN'), 'zh-cn');
+      expect(resolveLanLang('', 'zh_TW'), 'zh-tw');
+      expect(resolveLanLang('', 'zh_HK'), 'zh-tw');
+      expect(resolveLanLang('', 'en_US'), 'en');
+    });
+
+    test('upgrade/install prompt card is permanently suppressed', () {
+      expect(shouldShowUpgradeOrInstallCard(), isFalse);
+    });
+
+    test('formats left-pane and bottom-bar statuses across all states', () {
+      // Ready with default port (zh-cn)
+      expect(
+        formatLanLeftStatus(
+          stopped: false,
+          statusNum: 1,
+          port: 21118,
+          error: '',
+          lang: 'zh-cn',
+        ),
+        '局域网就绪 · 端口 21118',
+      );
+      expect(
+        formatLanBottomStatus(
+          stopped: false,
+          statusNum: 1,
+          primaryIp: '192.168.82.12',
+          port: 21118,
+          error: '',
+          lang: 'zh-cn',
+        ),
+        '局域网直连就绪 · 192.168.82.12:21118',
+      );
+
+      // Ready with fallback port (en)
+      expect(
+        formatLanLeftStatus(
+          stopped: false,
+          statusNum: 1,
+          port: 21128,
+          error: '',
+          lang: 'en',
+        ),
+        'LAN Ready · Port 21128',
+      );
+      expect(
+        formatLanBottomStatus(
+          stopped: false,
+          statusNum: 1,
+          primaryIp: '192.168.82.12',
+          port: 21128,
+          error: '',
+          lang: 'en',
+        ),
+        'LAN Direct Ready · 192.168.82.12:21128',
+      );
+
+      // Starting
+      expect(
+        formatLanLeftStatus(
+          stopped: false,
+          statusNum: 0,
+          port: 21118,
+          error: '',
+          lang: 'zh-cn',
+        ),
+        '启动中...',
+      );
+      expect(
+        formatLanBottomStatus(
+          stopped: false,
+          statusNum: 0,
+          primaryIp: '192.168.82.12',
+          port: 21118,
+          error: '',
+          lang: 'zh-cn',
+        ),
+        '正在启动局域网服务...',
+      );
+
+      // Stopped
+      expect(
+        formatLanLeftStatus(
+          stopped: true,
+          statusNum: -1,
+          port: 21118,
+          error: '',
+          lang: 'zh-cn',
+        ),
+        '已停止',
+      );
+      expect(
+        formatLanBottomStatus(
+          stopped: true,
+          statusNum: -1,
+          primaryIp: '192.168.82.12',
+          port: 21118,
+          error: '',
+          lang: 'zh-cn',
+          serviceNotRunningText: '服务未运行',
+        ),
+        '服务未运行',
+      );
+
+      // Port in use error
+      expect(
+        formatLanLeftStatus(
+          stopped: false,
+          statusNum: -1,
+          port: 21118,
+          error: 'Address already in use (os error 10048)',
+          lang: 'zh-cn',
+        ),
+        '端口被占用',
+      );
+      expect(
+        formatLanBottomStatus(
+          stopped: false,
+          statusNum: -1,
+          primaryIp: '192.168.82.12',
+          port: 21118,
+          error: 'Address already in use',
+          lang: 'zh-cn',
+        ),
+        '端口被占用 (Address already in use)',
+      );
+
+      // Generic error
+      expect(
+        formatLanBottomStatus(
+          stopped: false,
+          statusNum: -1,
+          primaryIp: '',
+          port: 21118,
+          error: '',
+          lang: 'zh-cn',
+        ),
+        '局域网服务不可用',
+      );
+
+      // Discovered count & fallback tip
+      expect(formatLanDiscoveredCount(3, 'zh-cn'), '已发现 3 台设备');
+      expect(formatLanDiscoveredCount(3, 'en'), '3 devices found');
+      expect(
+        formatLanFallbackPortTip(21128, 'zh-cn'),
+        '默认端口 21118 被占用，已自动切换至端口 21128',
+      );
     });
   });
 }

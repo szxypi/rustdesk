@@ -24,8 +24,6 @@ use std::{
     sync::{Arc, Mutex},
 };
 
-#[cfg(feature = "flutter")]
-use crate::hbbs_http::account;
 #[cfg(not(any(target_os = "ios")))]
 use crate::ipc;
 
@@ -147,28 +145,11 @@ pub fn run_without_install() {
 
 #[inline]
 pub fn show_run_without_install() -> bool {
-    let mut it = std::env::args();
-    if let Some(tmp) = it.next() {
-        if crate::is_setup(&tmp) {
-            return it.next() == None;
-        }
-    }
     false
 }
 
 #[inline]
 pub fn get_license() -> String {
-    #[cfg(windows)]
-    if let Ok(lic) = crate::platform::windows::get_license_from_exe_name() {
-        #[cfg(feature = "flutter")]
-        return format!("Key: {}\nHost: {}\nAPI: {}", lic.key, lic.host, lic.api);
-        // default license format is html formed (sciter)
-        #[cfg(not(feature = "flutter"))]
-        return format!(
-            "<br /> Key: {} <br /> Host: {} API: {}",
-            lic.key, lic.host, lic.api
-        );
-    }
     Default::default()
 }
 
@@ -622,13 +603,7 @@ pub fn set_share_rdp(_enable: bool) {
 
 #[inline]
 pub fn is_installed_lower_version() -> bool {
-    #[cfg(not(windows))]
-    return false;
-    #[cfg(windows)]
-    {
-        let b = crate::platform::windows::get_reg("BuildDate");
-        return crate::BUILD_DATE.cmp(&b).is_gt();
-    }
+    false
 }
 
 #[inline]
@@ -646,34 +621,28 @@ pub fn check_mouse_time() {
     }
 }
 
-#[cfg(feature = "flutter")]
-#[inline]
-fn effective_direct_listen_port() -> u16 {
-    get_option("direct-access-port")
-        .trim()
-        .parse::<u16>()
-        .ok()
-        .filter(|p| *p > 0)
-        .unwrap_or_else(crate::lan::get_direct_listen_port)
-}
-
 #[inline]
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
 pub fn get_connect_status() -> UiStatus {
     let mut status = UI_STATUS.lock().unwrap().clone();
-    let lan_running = crate::lan::is_direct_server_running();
-    let lan_error = crate::lan::get_direct_server_bind_error();
+    let lan_status = crate::lan::get_effective_lan_server_status();
     let service_stopped = get_option("stop-service") == "Y";
-    if service_stopped || !lan_error.is_empty() {
+    if service_stopped || !lan_status.error.is_empty() {
         status.status_num = -1;
-    } else if lan_running || status.status_num == 1 {
+    } else if lan_status.running || status.status_num == 1 {
         status.status_num = 1;
     }
     #[cfg(feature = "flutter")]
     {
         status.lan_ips = crate::lan::get_local_lan_ips();
-        status.lan_port = effective_direct_listen_port();
-        status.lan_error = lan_error;
+        status.lan_port = if lan_status.port > 0 {
+            lan_status.port
+        } else if lan_status.configured_port > 0 {
+            lan_status.configured_port
+        } else {
+            crate::lan::DEFAULT_DIRECT_PORT
+        };
+        status.lan_error = lan_status.error;
     }
     status
 }
@@ -682,19 +651,26 @@ pub fn get_connect_status() -> UiStatus {
 pub fn get_lan_info_json() -> String {
     let ips = crate::lan::get_local_lan_ips();
     let primary_ip = crate::lan::get_primary_lan_ip();
-    let port = effective_direct_listen_port();
-    let error = crate::lan::get_direct_server_bind_error();
+    let lan_status = crate::lan::get_effective_lan_server_status();
     let service_stopped = get_option("stop-service") == "Y";
     let ipc_ready = UI_STATUS.lock().unwrap().status_num == 1;
     let running = !service_stopped
-        && error.is_empty()
-        && (crate::lan::is_direct_server_running() || ipc_ready);
+        && lan_status.error.is_empty()
+        && (lan_status.running || ipc_ready);
+    let port = if lan_status.port > 0 {
+        lan_status.port
+    } else if lan_status.configured_port > 0 {
+        lan_status.configured_port
+    } else {
+        crate::lan::DEFAULT_DIRECT_PORT
+    };
     serde_json::json!({
         "ips": ips,
         "primary_ip": primary_ip,
         "port": port,
+        "configured_port": lan_status.configured_port,
         "running": running,
-        "error": error,
+        "error": lan_status.error,
         "hostname": crate::common::hostname(),
     })
     .to_string()
@@ -1200,81 +1176,14 @@ impl DeployResult {
     }
 }
 
-pub fn deploy_device(token: String, new_id: Option<String>) -> DeployResult {
-    if Config::no_register_device() {
-        return DeployResult::Error("Cannot deploy an unregistrable device!".to_owned());
-    }
-    let token = token.trim();
-    if token.is_empty() {
-        return DeployResult::Error("token is required!".to_owned());
-    }
-    #[cfg(any(target_os = "android", target_os = "ios"))]
-    let local_id = Config::get_id();
-    #[cfg(not(any(target_os = "android", target_os = "ios")))]
-    let local_id = ipc::get_id();
-    let id_to_deploy = new_id.clone().unwrap_or_else(|| local_id.clone());
-    let uuid = crate::encode64(hbb_common::get_uuid());
-    let pk = crate::encode64(Config::get_key_pair().1);
-    let body = serde_json::json!({
-        "id": id_to_deploy,
-        "uuid": uuid,
-        "pk": pk,
-    });
-    let header = "Authorization: Bearer ".to_owned() + token;
-    let url = get_api_server() + "/api/devices/deploy";
-    let text = match crate::post_request_sync(url, body.to_string(), &header) {
-        Ok(text) => text,
-        Err(err) => return DeployResult::Error(format!("Request failed: {}", err)),
-    };
-    let parsed: serde_json::Value = serde_json::from_str(&text).unwrap_or(serde_json::Value::Null);
-    match parsed["result"].as_str().unwrap_or("") {
-        "OK" => {
-            if let Some(new_id) = new_id {
-                if new_id != local_id {
-                    #[cfg(any(target_os = "android", target_os = "ios"))]
-                    {
-                        Config::set_key_confirmed(false);
-                        Config::set_id(&new_id);
-                    }
-                    #[cfg(not(any(target_os = "android", target_os = "ios")))]
-                    if let Err(err) = ipc::set_config("id", new_id) {
-                        return DeployResult::Error(format!(
-                            "Failed to persist deployed id locally: {}",
-                            err
-                        ));
-                    }
-                }
-            }
-            #[cfg(not(any(target_os = "android", target_os = "ios")))]
-            if let Err(err) = ipc::notify_deployed() {
-                log::warn!("Failed to notify deployed state: {}", err);
-            }
-            #[cfg(target_os = "android")]
-            {
-                crate::rendezvous_mediator::NEEDS_DEPLOY
-                    .store(false, std::sync::atomic::Ordering::SeqCst);
-                crate::rendezvous_mediator::reset_needs_deploy_notification();
-                crate::rendezvous_mediator::RendezvousMediator::restart();
-            }
-            DeployResult::Ok
-        }
-        "NOT_ENABLED" => DeployResult::NotEnabled,
-        "INVALID_INPUT" => DeployResult::InvalidInput,
-        "ID_TAKEN" => DeployResult::IdTaken(id_to_deploy),
-        _ => {
-            if text.is_empty() {
-                DeployResult::Error("Unknown response.".to_owned())
-            } else {
-                DeployResult::Error(text)
-            }
-        }
-    }
+pub fn deploy_device(_token: String, _new_id: Option<String>) -> DeployResult {
+    DeployResult::NotEnabled
 }
 
 #[inline]
 pub fn has_hwcodec() -> bool {
     // Has real hardware codec using gpu
-    (cfg!(feature = "hwcodec") && cfg!(not(target_os = "ios"))) || cfg!(feature = "mediacodec")
+    cfg!(feature = "hwcodec")
 }
 
 #[inline]
@@ -1408,18 +1317,14 @@ fn check_connect_status(reconnect: bool) -> mpsc::UnboundedSender<ipc::Data> {
 }
 
 #[cfg(feature = "flutter")]
-pub fn account_auth(op: String, id: String, uuid: String, remember_me: bool) {
-    account::OidcSession::account_auth(get_api_server(), op, id, uuid, remember_me);
-}
+pub fn account_auth(_op: String, _id: String, _uuid: String, _remember_me: bool) {}
 
 #[cfg(feature = "flutter")]
-pub fn account_auth_cancel() {
-    account::OidcSession::auth_cancel();
-}
+pub fn account_auth_cancel() {}
 
 #[cfg(feature = "flutter")]
 pub fn account_auth_result() -> String {
-    serde_json::to_string(&account::OidcSession::get_result()).unwrap_or_default()
+    "{}".to_owned()
 }
 
 #[cfg(feature = "flutter")]
@@ -1786,17 +1691,11 @@ pub fn verify2fa(code: String) -> bool {
 }
 
 pub fn has_valid_bot() -> bool {
-    crate::auth_2fa::TelegramBot::get().map_or(false, |bot| bot.is_some())
+    false
 }
 
-pub fn verify_bot(token: String) -> String {
-    match crate::auth_2fa::get_chatid_telegram(&token) {
-        Err(err) => err.to_string(),
-        Ok(None) => {
-            "To activate the bot, simply send a message beginning with a forward slash (\"/\") like \"/hello\" to its chat.".to_owned()
-        }
-        _ => "".to_owned(),
-    }
+pub fn verify_bot(_token: String) -> String {
+    "".to_owned()
 }
 
 pub fn check_hwcodec() {

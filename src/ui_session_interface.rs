@@ -15,8 +15,7 @@ use base::message_proto::*;
 #[cfg(feature = "flutter")]
 use bytes::Bytes;
 use hbb_common::{
-    allow_err,
-    config::{Config, LocalConfig, PeerConfig},
+    config::{LocalConfig, PeerConfig},
     get_version_number, log,
     rendezvous_proto::ConnType,
     tokio::{
@@ -51,10 +50,6 @@ use crate::client::{
 use crate::common::GrabState;
 use crate::keyboard;
 use crate::{client::Data, client::Interface};
-
-#[cfg(any(target_os = "android", target_os = "ios", test))]
-#[path = "platform/mobile_wheel.rs"]
-mod mobile_wheel;
 
 const CHANGE_RESOLUTION_VALID_TIMEOUT_SECS: u64 = 15;
 
@@ -572,25 +567,12 @@ impl<T: InvokeUiSession> Session<T> {
         self.send(Data::Message(msg));
     }
 
-    pub fn get_audit_server(&self, typ: String) -> String {
-        if LocalConfig::get_option("access_token").is_empty() {
-            return "".to_owned();
-        }
-        crate::get_audit_server(
-            Config::get_option("api-server"),
-            Config::get_option("custom-rendezvous-server"),
-            typ,
-        )
+    pub fn get_audit_server(&self, _typ: String) -> String {
+        "".to_owned()
     }
 
     pub fn send_note(&self, note: String) {
-        let url = self.get_audit_server("conn".to_string());
-        let id = self.get_id();
-        let session_id = self.lc.read().unwrap().session_id;
-        *self.last_audit_note.lock().unwrap() = note.clone();
-        std::thread::spawn(move || {
-            send_note(url, id, session_id, note);
-        });
+        *self.last_audit_note.lock().unwrap() = note;
     }
 
     #[cfg(not(feature = "flutter"))]
@@ -1256,14 +1238,7 @@ impl<T: InvokeUiSession> Session<T> {
         } else {
             (x, y)
         };
-        #[cfg(any(target_os = "android", target_os = "ios"))]
-        let (x, y) = if event_type == MOUSE_TYPE_WHEEL || event_type == MOUSE_TYPE_TRACKPAD {
-            mobile_wheel::mobile_wheel_delta((x, y), &self.lc.read().unwrap().reverse_mouse_wheel)
-        } else {
-            (x, y)
-        };
 
-        // #[cfg(not(any(target_os = "android", target_os = "ios")))]
         let (alt, ctrl, shift, command) =
             keyboard::client::get_modifiers_state(alt, ctrl, shift, command);
         let is_left = (mask & (MOUSE_BUTTON_LEFT << 3)) > 0;
@@ -2100,10 +2075,4 @@ async fn start_one_port_forward<T: InvokeUiSession>(
         handler.on_error(&format!("Failed to listen on {}: {}", port, err));
     }
     log::info!("port forward (:{}) exit", port);
-}
-
-#[tokio::main(flavor = "current_thread")]
-async fn send_note(url: String, id: String, sid: u64, note: String) {
-    let body = serde_json::json!({ "id": id, "session_id": sid, "note": note });
-    allow_err!(crate::post_request(url, body.to_string(), "").await);
 }

@@ -8,6 +8,7 @@ import 'package:flutter/gestures.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_hbb/common/formatter/id_formatter.dart';
+import 'package:flutter_hbb/common/lan_l10n.dart';
 import 'package:flutter_hbb/desktop/widgets/refresh_wrapper.dart';
 import 'package:flutter_hbb/desktop/widgets/tabbar_widget.dart';
 import 'package:flutter_hbb/main.dart';
@@ -29,10 +30,6 @@ import 'package:window_size/window_size.dart' as window_size;
 
 import '../consts.dart';
 import 'common/widgets/overlay.dart';
-import 'mobile/pages/file_manager_page.dart';
-import 'mobile/pages/remote_page.dart';
-import 'mobile/pages/view_camera_page.dart';
-import 'mobile/pages/terminal_page.dart';
 import 'desktop/pages/remote_page.dart' as desktop_remote;
 import 'desktop/pages/file_manager_page.dart' as desktop_file_manager;
 import 'desktop/pages/view_camera_page.dart' as desktop_view_camera;
@@ -1602,7 +1599,21 @@ Future<void> initGlobalFFI() async {
   Get.put<FFI>(_globalFFI, permanent: true);
 }
 
+String activeLanLang() {
+  var saved = '';
+  if (!isTest) {
+    try {
+      saved = bind.mainGetLocalOption(key: 'lang');
+    } catch (_) {}
+  }
+  return resolveLanLang(saved, localeName);
+}
+
 String translate(String name) {
+  final lanTranslated = lookupLanTranslation(name, activeLanLang());
+  if (lanTranslated != null) {
+    return lanTranslated;
+  }
   if (name.startsWith('Failed to') && name.contains(': ')) {
     return name.split(': ').map((x) => translate(x)).join(': ');
   }
@@ -2661,103 +2672,48 @@ connect(BuildContext context, String id,
         'loginMethod': loginMethod,
       });
     }
-  } else {
+  } else if (isWeb) {
     if (isFileTransfer) {
-      if (isWeb) {
-        Navigator.push(
-          context,
-          MaterialPageRoute(
-            builder: (BuildContext context) =>
-                desktop_file_manager.FileManagerPage(
-                    id: id,
-                    loginMethod: loginMethod,
-                    password: password,
-                    isSharedPassword: isSharedPassword),
-          ),
-        );
-      } else {
-        Navigator.push(
-          context,
-          MaterialPageRoute(
-            builder: (BuildContext context) => FileManagerPage(
-                id: id,
-                loginMethod: loginMethod,
-                password: password,
-                isSharedPassword: isSharedPassword,
-                forceRelay: forceRelay),
-          ),
-        );
-      }
-    } else if (isViewCamera) {
-      if (isWeb) {
-        Navigator.push(
-          context,
-          MaterialPageRoute(
-            builder: (BuildContext context) =>
-                desktop_view_camera.ViewCameraPage(
-              key: ValueKey(id),
-              id: id,
-              loginMethod: loginMethod,
-              toolbarState: ToolbarState(),
-              password: password,
-              isSharedPassword: isSharedPassword,
-            ),
-          ),
-        );
-      } else {
-        Navigator.push(
-          context,
-          MaterialPageRoute(
-            builder: (BuildContext context) => ViewCameraPage(
-                id: id,
-                loginMethod: loginMethod,
-                password: password,
-                isSharedPassword: isSharedPassword,
-                forceRelay: forceRelay),
-          ),
-        );
-      }
-    } else if (isTerminal) {
       Navigator.push(
         context,
         MaterialPageRoute(
-          builder: (BuildContext context) => TerminalPage(
+          builder: (BuildContext context) =>
+              desktop_file_manager.FileManagerPage(
+                  id: id,
+                  loginMethod: loginMethod,
+                  password: password,
+                  isSharedPassword: isSharedPassword),
+        ),
+      );
+    } else if (isViewCamera) {
+      Navigator.push(
+        context,
+        MaterialPageRoute(
+          builder: (BuildContext context) =>
+              desktop_view_camera.ViewCameraPage(
+            key: ValueKey(id),
             id: id,
             loginMethod: loginMethod,
+            toolbarState: ToolbarState(),
             password: password,
             isSharedPassword: isSharedPassword,
-            forceRelay: forceRelay,
           ),
         ),
       );
     } else {
-      if (isWeb) {
-        Navigator.push(
-          context,
-          MaterialPageRoute(
-            builder: (BuildContext context) => desktop_remote.RemotePage(
-              key: ValueKey(id),
-              id: id,
-              loginMethod: loginMethod,
-              toolbarState: ToolbarState(),
-              password: password,
-              isSharedPassword: isSharedPassword,
-            ),
+      Navigator.push(
+        context,
+        MaterialPageRoute(
+          builder: (BuildContext context) => desktop_remote.RemotePage(
+            key: ValueKey(id),
+            id: id,
+            loginMethod: loginMethod,
+            toolbarState: ToolbarState(),
+            password: password,
+            isSharedPassword: isSharedPassword,
           ),
-        );
-      } else {
-        Navigator.push(
-          context,
-          MaterialPageRoute(
-            builder: (BuildContext context) => RemotePage(
-                id: id,
-                loginMethod: loginMethod,
-                password: password,
-                isSharedPassword: isSharedPassword,
-                forceRelay: forceRelay),
-          ),
-        );
-      }
+        ),
+      );
     }
     stateGlobal.isInMainPage = false;
   }
@@ -3667,20 +3623,12 @@ Future<bool> setServerConfig(
       return false;
     }
   }
-  final oldApiServer = await bind.mainGetApiServer();
-
   // should set one by one
   await bind.mainSetOption(
       key: 'custom-rendezvous-server', value: config.idServer);
   await bind.mainSetOption(key: 'relay-server', value: config.relayServer);
   await bind.mainSetOption(key: 'api-server', value: config.apiServer);
   await bind.mainSetOption(key: 'key', value: config.key);
-  final newApiServer = await bind.mainGetApiServer();
-  if (oldApiServer.isNotEmpty &&
-      oldApiServer != newApiServer &&
-      gFFI.userModel.isLogin) {
-    gFFI.userModel.logOut(apiServer: oldApiServer);
-  }
   return true;
 }
 
@@ -4070,21 +4018,7 @@ disableWindowMovable(int? windowId) {
 }
 
 Widget netWorkErrorWidget() {
-  return Center(
-      child: Column(
-    mainAxisAlignment: MainAxisAlignment.center,
-    crossAxisAlignment: CrossAxisAlignment.center,
-    children: [
-      if (!gFFI.userModel.networkErrorFromServer.value)
-        Text(translate("network_error_tip")),
-      ElevatedButton(
-              onPressed: gFFI.userModel.refreshCurrentUser,
-              child: Text(translate("Retry")))
-          .marginSymmetric(vertical: 16),
-      SelectableText(gFFI.userModel.networkError.value,
-          style: TextStyle(fontSize: 11, color: Colors.red)),
-    ],
-  ));
+  return const SizedBox.shrink();
 }
 
 List<ResizeEdge>? get windowManagerEnableResizeEdges => isWindows

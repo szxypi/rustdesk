@@ -1470,14 +1470,11 @@ fn try_send_close_event(event_stream: &Option<StreamSink<EventToUI>>) {
     }
 }
 
-#[cfg(not(target_os = "ios"))]
 pub fn update_text_clipboard_required() {
     let is_required = sessions::get_sessions()
         .iter()
         .filter(|s| s.connection_round_state.lock().unwrap().is_connected())
         .any(|s| s.is_default() && s.is_text_clipboard_required());
-    #[cfg(target_os = "android")]
-    let _ = scrap::android::ffi::call_clipboard_manager_enable_client_clipboard(is_required);
     Client::set_is_text_clipboard_required(is_required);
 }
 
@@ -1541,14 +1538,9 @@ fn send_clipboard_msg_impl(msg: Message, _is_file: bool, except_session_id: Opti
 }
 
 // Server Side
-#[cfg(not(any(target_os = "ios")))]
 pub mod connection_manager {
     use std::collections::HashMap;
 
-    #[cfg(any(target_os = "android"))]
-    use hbb_common::log;
-    #[cfg(any(target_os = "android"))]
-    use scrap::android::call_main_service_set_by_name;
     use serde_json::json;
 
     use crate::ui_cm_interface::InvokeUiCM;
@@ -1562,13 +1554,6 @@ pub mod connection_manager {
         //TODO port_forward
         fn add_connection(&self, client: &crate::ui_cm_interface::Client) {
             let client_json = serde_json::to_string(&client).unwrap_or("".into());
-            // send to Android service, active notification no matter UI is shown or not.
-            #[cfg(target_os = "android")]
-            if let Err(e) =
-                call_main_service_set_by_name("add_connection", Some(&client_json), None)
-            {
-                log::debug!("call_main_service_set_by_name fail,{}", e);
-            }
             // send to UI, refresh widget
             self.push_event("add_connection", &[("client", &client_json)]);
         }
@@ -1601,13 +1586,6 @@ pub mod connection_manager {
 
         fn update_voice_call_state(&self, client: &crate::ui_cm_interface::Client) {
             let client_json = serde_json::to_string(&client).unwrap_or("".into());
-            // send to Android service, active notification no matter UI is shown or not.
-            #[cfg(target_os = "android")]
-            if let Err(e) =
-                call_main_service_set_by_name("update_voice_call_state", Some(&client_json), None)
-            {
-                log::debug!("call_main_service_set_by_name fail,{}", e);
-            }
             self.push_event("update_voice_call_state", &[("client", &client_json)]);
         }
 
@@ -1638,7 +1616,6 @@ pub mod connection_manager {
         }
     }
 
-    #[cfg(not(any(target_os = "android", target_os = "ios")))]
     fn start_listen_ipc() {
         use crate::ui_cm_interface::{start_ipc, ConnectionManager};
 
@@ -1653,23 +1630,7 @@ pub mod connection_manager {
 
     #[inline]
     pub fn cm_init() {
-        #[cfg(not(any(target_os = "android", target_os = "ios")))]
         start_listen_ipc();
-    }
-
-    #[cfg(target_os = "android")]
-    use hbb_common::tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender};
-
-    #[cfg(target_os = "android")]
-    pub fn start_channel(
-        rx: UnboundedReceiver<crate::ipc::Data>,
-        tx: UnboundedSender<crate::ipc::Data>,
-    ) {
-        use crate::ui_cm_interface::start_listen;
-        let cm = crate::ui_cm_interface::ConnectionManager {
-            ui_handler: FlutterHandler {},
-        };
-        std::thread::spawn(move || start_listen(cm, rx, tx));
     }
 }
 

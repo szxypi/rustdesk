@@ -1,15 +1,17 @@
 // main window right pane
 
-import 'dart:async';
-import 'dart:convert';
 import 'dart:math';
 
 import 'package:flutter/material.dart';
+import 'package:flutter_hbb/common/lan_l10n.dart';
 import 'package:flutter_hbb/common/widgets/connection_page_title.dart';
 import 'package:flutter_hbb/consts.dart';
+import 'package:flutter_hbb/desktop/pages/desktop_setting_page.dart';
 import 'package:flutter_hbb/desktop/widgets/popup_menu.dart';
+import 'package:flutter_hbb/models/server_model.dart';
 import 'package:flutter_hbb/models/state_model.dart';
 import 'package:get/get.dart';
+import 'package:provider/provider.dart';
 import 'package:window_manager/window_manager.dart';
 import 'package:flutter_hbb/models/peer_model.dart';
 
@@ -33,31 +35,49 @@ class OnlineStatusWidget extends StatefulWidget {
 /// State for the connection page.
 class _OnlineStatusWidgetState extends State<OnlineStatusWidget> {
   final _svcStopped = Get.find<RxBool>(tag: 'stop-service');
-  final _lanAddressSummary = ''.obs;
-  final _lanError = ''.obs;
-  Timer? _updateTimer;
 
-  double get em => 14.0;
-  double? get height => bind.isIncomingOnly() ? null : em * 3;
+  double get em => 13.5;
+  double? get height => bind.isIncomingOnly() ? null : 42.0;
 
   @override
   void initState() {
     super.initState();
-    _updateTimer = periodic_immediate(const Duration(seconds: 2), () async {
-      await updateStatus();
-    });
+    gFFI.serverModel.refreshLanStatus();
   }
 
-  @override
-  void dispose() {
-    _updateTimer?.cancel();
-    super.dispose();
+  Widget _actionChip({
+    required IconData icon,
+    required String label,
+    required VoidCallback onTap,
+  }) {
+    final textColor =
+        Theme.of(context).textTheme.bodyMedium?.color?.withOpacity(0.75);
+    return InkWell(
+      borderRadius: BorderRadius.circular(6),
+      onTap: onTap,
+      child: Padding(
+        padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
+        child: Row(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            Icon(icon, size: 14, color: textColor),
+            const SizedBox(width: 4),
+            Text(
+              label,
+              style: TextStyle(fontSize: 12.5, color: textColor),
+            ),
+          ],
+        ),
+      ),
+    );
   }
 
   @override
   Widget build(BuildContext context) {
     final isIncomingOnly = bind.isIncomingOnly();
-    startServiceWidget() => Offstage(
+    final lang = activeLanLang();
+
+    Widget startServiceWidget() => Offstage(
           offstage: !_svcStopped.value,
           child: InkWell(
                   onTap: () async {
@@ -66,99 +86,133 @@ class _OnlineStatusWidgetState extends State<OnlineStatusWidget> {
                   child: Text(translate("Start service"),
                       style: TextStyle(
                           decoration: TextDecoration.underline, fontSize: em)))
-              .marginOnly(left: em),
+              .marginOnly(left: 10),
         );
 
-    basicWidget() => Row(
-          crossAxisAlignment: CrossAxisAlignment.center,
-          children: [
-            Container(
-              height: 8,
-              width: 8,
-              decoration: BoxDecoration(
-                borderRadius: BorderRadius.circular(4),
-                color: _svcStopped.value ||
-                        stateGlobal.svcStatus.value == SvcStatus.connecting
+    return MultiProvider(
+      providers: [
+        ChangeNotifierProvider<ServerModel>.value(value: gFFI.serverModel),
+        ChangeNotifierProvider<Peers>.value(value: gFFI.lanPeersModel),
+      ],
+      child: Consumer2<ServerModel, Peers>(
+        builder: (context, serverModel, lanPeers, _) {
+          return Obx(() {
+            widget.onSvcStatusChanged?.call();
+            final stopped = _svcStopped.value;
+            final statusNum = serverModel.connectStatus;
+            final port = serverModel.lanPort;
+            final error = serverModel.lanError;
+            final primaryIp = serverModel.primaryLanIp;
+            final isReady = !stopped && statusNum == 1;
+            final isStarting = !stopped && statusNum == 0 && error.isEmpty;
+            final dotColor = isReady
+                ? const Color.fromARGB(255, 50, 190, 166)
+                : (isStarting
                     ? kColorWarn
-                    : (stateGlobal.svcStatus.value == SvcStatus.ready
-                        ? Color.fromARGB(255, 50, 190, 166)
-                        : Color.fromARGB(255, 224, 79, 95)),
-              ),
-            ).marginSymmetric(horizontal: em),
-            Flexible(
-              child: Container(
-                width: isIncomingOnly ? 226 : null,
-                child: _buildConnStatusMsg(),
-              ),
-            ),
-            if (!isIncomingOnly) startServiceWidget(),
-          ],
-        );
+                    : const Color.fromARGB(255, 224, 79, 95));
 
-    return Container(
-      height: height,
-      child: Obx(() => isIncomingOnly
-          ? Column(
+            final statusText = formatLanBottomStatus(
+              stopped: stopped,
+              statusNum: statusNum,
+              primaryIp: primaryIp,
+              port: port,
+              error: error,
+              lang: lang,
+              serviceNotRunningText: translate("Service is not running"),
+            );
+            final tooltipMsg = error.isNotEmpty
+                ? error
+                : (isReady && port != kDefaultLanDirectPort
+                    ? formatLanFallbackPortTip(port, lang)
+                    : statusText);
+            final peerCount = lanPeers.peers.length;
+
+            final row = Row(
+              crossAxisAlignment: CrossAxisAlignment.center,
               children: [
-                basicWidget(),
-                Align(
-                        child: startServiceWidget(),
-                        alignment: Alignment.centerLeft)
-                    .marginOnly(top: 2.0, left: 22.0),
+                Container(
+                  height: 8,
+                  width: 8,
+                  decoration: BoxDecoration(
+                    borderRadius: BorderRadius.circular(4),
+                    color: dotColor,
+                  ),
+                ).marginSymmetric(horizontal: 12),
+                Flexible(
+                  child: Tooltip(
+                    message: tooltipMsg,
+                    child: Container(
+                      width: isIncomingOnly ? 226 : null,
+                      child: Text(
+                        statusText,
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: TextStyle(fontSize: em),
+                      ),
+                    ),
+                  ),
+                ),
+                if (!isIncomingOnly && isReady && peerCount > 0)
+                  Container(
+                    margin: const EdgeInsets.only(left: 10),
+                    padding:
+                        const EdgeInsets.symmetric(horizontal: 8, vertical: 2),
+                    decoration: BoxDecoration(
+                      color: Theme.of(context).colorScheme.background,
+                      borderRadius: BorderRadius.circular(10),
+                    ),
+                    child: Text(
+                      formatLanDiscoveredCount(peerCount, lang),
+                      style: TextStyle(
+                        fontSize: 12,
+                        color: Theme.of(context)
+                            .textTheme
+                            .bodySmall
+                            ?.color
+                            ?.withOpacity(0.85),
+                      ),
+                    ),
+                  ),
+                if (!isIncomingOnly) startServiceWidget(),
+                if (!isIncomingOnly) const Spacer(),
+                if (!isIncomingOnly)
+                  _actionChip(
+                    icon: Icons.radar_rounded,
+                    label: translate('Scan'),
+                    onTap: () {
+                      bind.mainDiscover();
+                      bind.mainLoadLanPeers();
+                      showToast(translate('Scanning LAN...'));
+                    },
+                  ),
+                if (!isIncomingOnly && !bind.isDisableSettings())
+                  _actionChip(
+                    icon: Icons.tune_rounded,
+                    label: translate('Network Settings'),
+                    onTap: () => DesktopSettingPage.switch2page(
+                        SettingsTabKey.network),
+                  ).marginOnly(right: 8),
               ],
-            )
-          : basicWidget()),
-    ).paddingOnly(right: isIncomingOnly ? 8 : 0);
-  }
+            );
 
-  _buildConnStatusMsg() {
-    widget.onSvcStatusChanged?.call();
-    String statusText;
-    if (_svcStopped.value) {
-      statusText = translate("Service is not running");
-    } else if (stateGlobal.svcStatus.value == SvcStatus.connecting) {
-      statusText = "Starting LAN service...";
-    } else if (stateGlobal.svcStatus.value == SvcStatus.notReady) {
-      statusText = _lanError.value.isNotEmpty
-          ? "LAN listener error: ${_lanError.value}"
-          : "LAN service unavailable";
-    } else {
-      statusText = _lanAddressSummary.value.isNotEmpty
-          ? "LAN Ready · ${_lanAddressSummary.value}"
-          : "LAN Ready";
-    }
-    return Text(
-      statusText,
-      overflow: TextOverflow.ellipsis,
-      style: TextStyle(fontSize: em),
+            return Container(
+              height: height,
+              child: isIncomingOnly
+                  ? Column(
+                      children: [
+                        row,
+                        Align(
+                                child: startServiceWidget(),
+                                alignment: Alignment.centerLeft)
+                            .marginOnly(top: 2.0, left: 22.0),
+                      ],
+                    )
+                  : row,
+            ).paddingOnly(right: isIncomingOnly ? 8 : 0);
+          });
+        },
+      ),
     );
-  }
-
-  updateStatus() async {
-    final raw = await bind.mainGetConnectStatus();
-    if (raw.isEmpty) return;
-    final status = jsonDecode(raw) as Map<String, dynamic>;
-    final statusNum = status['status_num'] as int? ?? 0;
-    if (statusNum == 0) {
-      stateGlobal.svcStatus.value = SvcStatus.connecting;
-    } else if (statusNum == -1) {
-      stateGlobal.svcStatus.value = SvcStatus.notReady;
-    } else if (statusNum == 1) {
-      stateGlobal.svcStatus.value = SvcStatus.ready;
-    } else {
-      stateGlobal.svcStatus.value = SvcStatus.notReady;
-    }
-    final lanIps = status['lan_ips'];
-    final lanPort = status['lan_port'] as int? ?? kDefaultLanDirectPort;
-    if (lanIps is List && lanIps.isNotEmpty) {
-      _lanAddressSummary.value = '${lanIps.first}:$lanPort';
-    } else {
-      _lanAddressSummary.value = ':$lanPort';
-    }
-    _lanError.value = status['lan_error']?.toString() ?? '';
-    try {
-      stateGlobal.videoConnCount.value = status['video_conn_count'] as int;
-    } catch (_) {}
   }
 }
 
@@ -440,7 +494,8 @@ class _ConnectionPageState extends State<ConnectionPage>
                               counterText: '',
                               hintText: _idInputFocused.value
                                   ? null
-                                  : 'Enter LAN IP or Hostname (e.g. 192.168.1.100)',
+                                  : translate(
+                                      'Enter LAN IP or Hostname (e.g. 192.168.1.100)'),
                               hintStyle: const TextStyle(fontSize: 15),
                               contentPadding: const EdgeInsets.symmetric(
                                   horizontal: 15, vertical: 13)),

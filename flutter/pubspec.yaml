@@ -35,19 +35,13 @@ dependencies:
   #firebase_analytics: ^9.1.5
   package_info_plus: ^4.2.0
   url_launcher: ^6.3.1
-  url_launcher_ios: ^6.3.2
-  toggle_switch: ^2.1.0
   dash_chat_2:
     git:
       url: https://github.com/rustdesk-org/Dash-Chat-2
       ref: bd6b5b41254e57c5bcece202ebfb234de63e6487
   draggable_float_widget: ^0.1.0
-  settings_ui: ^2.0.2
   flutter_breadcrumb: ^1.0.1
   http: ^1.1.0
-  qr_code_scanner: ^1.0.0
-  zxing2: ^0.2.0
-  image_picker: ^1.1.2
   image: ^4.0.17
   back_button_interceptor: ^6.0.1
   flutter_rust_bridge: "1.80.1"
@@ -89,7 +83,6 @@ dependencies:
   win32: any
   password_strength: ^0.2.0
   flutter_launcher_icons: ^0.13.1
-  flutter_keyboard_visibility: ^5.4.0
   texture_rgba_renderer:
     git:
       url: https://github.com/rustdesk-org/flutter_texture_rgba_renderer
@@ -102,7 +95,6 @@ dependencies:
       ref: 08a471bb8ceccdd50483c81cdfa8b81b07b14b87
   uuid: ^3.0.7
   auto_size_text_field: ^2.2.1
-  flex_color_picker: ^3.3.0
   dynamic_layouts:
     git:
       url: https://github.com/rustdesk-org/dynamic_layouts.git
@@ -112,7 +104,6 @@ dependencies:
   qr_flutter: ^4.1.0
   extended_text: 14.0.0
   xterm: 4.0.0
-  sqflite: 2.2.0
   google_fonts: ^6.2.1
   vector_math: ^2.1.4
 
@@ -127,14 +118,12 @@ dev_dependencies:
 
 dependency_overrides:
   intl: ^0.19.0
-  flutter_plugin_android_lifecycle: 2.0.17
 
 # rerun: flutter pub run flutter_launcher_icons
 flutter_icons:
   image_path: "../res/icon.png"
-  remove_alpha_ios: true
-  android: true
-  ios: true
+  android: false
+  ios: false
   windows:
     generate: true
   macos:

@@ -6,6 +6,7 @@ import 'package:file_picker/file_picker.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_hbb/common.dart';
+import 'package:flutter_hbb/common/lan_l10n.dart';
 import 'package:flutter_hbb/common/widgets/audio_input.dart';
 import 'package:flutter_hbb/common/widgets/setting_widgets.dart';
 import 'package:flutter_hbb/consts.dart';
@@ -24,7 +25,6 @@ import 'package:provider/provider.dart';
 import 'package:url_launcher/url_launcher.dart';
 
 import '../../common/widgets/dialog.dart';
-import '../../common/widgets/login.dart';
 
 const double _kTabWidth = 200;
 const double _kTabHeight = 42;
@@ -54,7 +54,6 @@ enum SettingsTabKey {
   safety,
   network,
   display,
-  account,
   printer,
   about,
 }
@@ -73,7 +72,6 @@ class DesktopSettingPage extends StatefulWidget {
         bind.mainGetBuildinOption(key: kOptionHideNetworkSetting) != 'Y')
       SettingsTabKey.network,
     if (!bind.isIncomingOnly()) SettingsTabKey.display,
-    if (!bind.isDisableAccount()) SettingsTabKey.account,
     if (isWindows &&
         !bind.isDisableSettings() &&
         bind.mainGetBuildinOption(key: kOptionHideRemotePrinterSetting) != 'Y')
@@ -201,10 +199,6 @@ class _DesktopSettingPageState extends State<DesktopSettingPage>
           settingTabs.add(_TabInfo(tab, 'Display',
               Icons.desktop_windows_outlined, Icons.desktop_windows));
           break;
-        case SettingsTabKey.account:
-          settingTabs.add(
-              _TabInfo(tab, 'Account', Icons.person_outline, Icons.person));
-          break;
         case SettingsTabKey.printer:
           settingTabs
               .add(_TabInfo(tab, 'Printer', Icons.print_outlined, Icons.print));
@@ -233,9 +227,6 @@ class _DesktopSettingPageState extends State<DesktopSettingPage>
           break;
         case SettingsTabKey.display:
           children.add(const _Display());
-          break;
-        case SettingsTabKey.account:
-          children.add(const _Account());
           break;
         case SettingsTabKey.printer:
           children.add(const _Printer());
@@ -625,21 +616,6 @@ class _GeneralState extends State<_General> {
       ));
     }
 
-    if (!bind.isDisableAccount()) {
-      children.add(_OptionCheckBox(
-        context,
-        'note-at-conn-end-tip',
-        kOptionAllowAskForNoteAtEndOfConnection,
-        isServer: false,
-        optSetter: (key, value) async {
-          if (value && !gFFI.userModel.isLogin) {
-            final res = await loginDialog();
-            if (res != true) return;
-          }
-          await mainSetLocalBoolOption(key, value);
-        },
-      ));
-    }
     children.add(_OptionCheckBox(
       context,
       'Show monitor switch button on the main toolbar',
@@ -1816,124 +1792,142 @@ class _NetworkState extends State<_Network> with AutomaticKeepAliveClientMixin {
   }
 
   Widget network(BuildContext context) {
-    final model = gFFI.serverModel;
     final isPortFixed = isOptionFixed(kOptionDirectAccessPort);
-    final ips = model.lanIps;
-    final port = model.lanPort;
-    final statusText = model.connectStatus == 1
-        ? "LAN Ready · :$port"
-        : (model.lanError.isNotEmpty
-            ? "Bind error: ${model.lanError}"
-            : "Starting LAN listener...");
+    final lang = activeLanLang();
 
-    return _Card(
-      title: 'LAN Network',
-      children: [
-        Padding(
-          padding: const EdgeInsets.symmetric(
-              horizontal: _kContentHMargin, vertical: 8),
-          child: Column(
-            crossAxisAlignment: CrossAxisAlignment.start,
+    return ChangeNotifierProvider<ServerModel>.value(
+      value: gFFI.serverModel,
+      child: Consumer<ServerModel>(
+        builder: (context, model, _) {
+          final ips = model.lanIps;
+          final port = model.lanPort;
+          final isReady = model.connectStatus == 1;
+          final isError = model.connectStatus == -1 || model.lanError.isNotEmpty;
+          final dotColor = isReady
+              ? const Color.fromARGB(255, 50, 190, 166)
+              : (isError
+                  ? const Color.fromARGB(255, 224, 79, 95)
+                  : kColorWarn);
+          final statusText = formatLanBottomStatus(
+            stopped: false,
+            statusNum: model.connectStatus,
+            primaryIp: model.primaryLanIp,
+            port: port,
+            error: model.lanError,
+            lang: lang,
+          );
+
+          return _Card(
+            title: 'LAN Network',
             children: [
-              Row(
-                children: [
-                  Container(
-                    width: 8,
-                    height: 8,
-                    decoration: BoxDecoration(
-                      shape: BoxShape.circle,
-                      color: model.connectStatus == 1
-                          ? const Color.fromARGB(255, 50, 190, 166)
-                          : kColorWarn,
-                    ),
-                  ),
-                  const SizedBox(width: 8),
-                  Expanded(
-                    child: Text(
-                      statusText,
-                      style: const TextStyle(fontSize: _kContentFontSize),
-                    ),
-                  ),
-                  OutlinedButton.icon(
-                    onPressed: () {
-                      bind.mainDiscover();
-                      bind.mainLoadLanPeers();
-                      showToast("Scanning LAN...");
-                    },
-                    icon: const Icon(Icons.radar, size: 16),
-                    label: const Text("Scan LAN"),
-                  ),
-                ],
-              ),
-              const SizedBox(height: 12),
-              Text(
-                "Local IPv4 Addresses",
-                style: Theme.of(context).textTheme.bodySmall,
-              ),
-              const SizedBox(height: 6),
-              if (ips.isEmpty)
-                const Text("No active LAN IPv4 address detected")
-              else
-                Wrap(
-                  spacing: 8,
-                  runSpacing: 8,
-                  children: ips.map((ip) {
-                    final addr = model.formatLanAddress(ip);
-                    return ActionChip(
-                      avatar: const Icon(Icons.copy_rounded, size: 14),
-                      label: Text(addr),
-                      onPressed: () {
-                        Clipboard.setData(ClipboardData(text: addr));
-                        showToast(translate('Copied'));
-                      },
-                    );
-                  }).toList(),
-                ),
-              const SizedBox(height: 16),
-              Text(
-                "Direct Listen Port (default 21118)",
-                style: Theme.of(context).textTheme.bodySmall,
-              ),
-              const SizedBox(height: 6),
-              Row(
-                children: [
-                  SizedBox(
-                    width: 110,
-                    child: TextField(
-                      controller: _portController,
-                      enabled: !locked && !isPortFixed,
-                      onChanged: (_) => _portApplyEnabled.value = true,
-                      inputFormatters: [
-                        FilteringTextInputFormatter.allow(RegExp(
-                            r'^([0-9]|[1-9]\d|[1-9]\d{2}|[1-9]\d{3}|[1-5]\d{4}|6[0-4]\d{3}|65[0-4]\d{2}|655[0-2]\d|6553[0-5])$')),
+              Padding(
+                padding: const EdgeInsets.symmetric(
+                    horizontal: _kContentHMargin, vertical: 8),
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Row(
+                      children: [
+                        Container(
+                          width: 8,
+                          height: 8,
+                          decoration: BoxDecoration(
+                            shape: BoxShape.circle,
+                            color: dotColor,
+                          ),
+                        ),
+                        const SizedBox(width: 8),
+                        Expanded(
+                          child: Text(
+                            statusText,
+                            style: const TextStyle(fontSize: _kContentFontSize),
+                          ),
+                        ),
+                        OutlinedButton.icon(
+                          onPressed: () {
+                            bind.mainDiscover();
+                            bind.mainLoadLanPeers();
+                            showToast(translate('Scanning LAN...'));
+                          },
+                          icon: const Icon(Icons.radar, size: 16),
+                          label: Text(translate('Scan LAN')),
+                        ),
                       ],
-                      decoration: const InputDecoration(
-                        hintText: '21118',
-                        contentPadding:
-                            EdgeInsets.symmetric(vertical: 10, horizontal: 12),
+                    ),
+                    const SizedBox(height: 12),
+                    Text(
+                      translate('Local IPv4 Addresses'),
+                      style: Theme.of(context).textTheme.bodySmall,
+                    ),
+                    const SizedBox(height: 6),
+                    if (ips.isEmpty)
+                      Text(translate('No active LAN IPv4 address detected'))
+                    else
+                      Wrap(
+                        spacing: 8,
+                        runSpacing: 8,
+                        children: ips.map((ip) {
+                          final addr = model.formatLanAddress(ip);
+                          return ActionChip(
+                            avatar: const Icon(Icons.copy_rounded, size: 14),
+                            label: Text(addr),
+                            onPressed: () {
+                              Clipboard.setData(ClipboardData(text: addr));
+                              showToast(translate('Copied'));
+                            },
+                          );
+                        }).toList(),
                       ),
-                    ).workaroundFreezeLinuxMint(),
-                  ),
-                  const SizedBox(width: 12),
-                  Obx(() => ElevatedButton(
-                        onPressed:
-                            _portApplyEnabled.value && !locked && !isPortFixed
-                                ? () async {
-                                    _portApplyEnabled.value = false;
-                                    await bind.mainSetOption(
-                                        key: kOptionDirectAccessPort,
-                                        value: _portController.text.trim());
-                                    showToast(translate('Successful'));
-                                  }
-                                : null,
-                        child: Text(translate('Apply')),
-                      )),
-                ],
+                    const SizedBox(height: 16),
+                    Text(
+                      translate('Direct Listen Port (default 21118)'),
+                      style: Theme.of(context).textTheme.bodySmall,
+                    ),
+                    const SizedBox(height: 6),
+                    Row(
+                      children: [
+                        SizedBox(
+                          width: 110,
+                          child: TextField(
+                            controller: _portController,
+                            enabled: !locked && !isPortFixed,
+                            onChanged: (_) => _portApplyEnabled.value = true,
+                            inputFormatters: [
+                              FilteringTextInputFormatter.allow(RegExp(
+                                  r'^([0-9]|[1-9]\d|[1-9]\d{2}|[1-9]\d{3}|[1-5]\d{4}|6[0-4]\d{3}|65[0-4]\d{2}|655[0-2]\d|6553[0-5])$')),
+                            ],
+                            decoration: InputDecoration(
+                              hintText: port.toString(),
+                              contentPadding: const EdgeInsets.symmetric(
+                                  vertical: 10, horizontal: 12),
+                            ),
+                          ).workaroundFreezeLinuxMint(),
+                        ),
+                        const SizedBox(width: 12),
+                        Obx(() => ElevatedButton(
+                              onPressed: _portApplyEnabled.value &&
+                                      !locked &&
+                                      !isPortFixed
+                                  ? () async {
+                                      _portApplyEnabled.value = false;
+                                      await bind.mainSetOption(
+                                          key: kOptionDirectAccessPort,
+                                          value: _portController.text.trim());
+                                      await gFFI.serverModel.refreshLanStatus();
+                                      showToast(translate('Successful'));
+                                    }
+                                  : null,
+                              child: Text(translate('Apply')),
+                            )),
+                      ],
+                    ),
+                  ],
+                ),
               ),
             ],
-          ),
-        ),
-      ],
+          );
+        },
+      ),
     );
   }
 }
@@ -2285,99 +2279,6 @@ class _DisplayState extends State<_Display> {
   }
 }
 
-class _Account extends StatefulWidget {
-  const _Account({Key? key}) : super(key: key);
-
-  @override
-  State<_Account> createState() => _AccountState();
-}
-
-class _AccountState extends State<_Account> {
-  @override
-  Widget build(BuildContext context) {
-    final scrollController = ScrollController();
-    return ListView(
-      controller: scrollController,
-      children: [
-        _Card(title: 'Account', children: [accountAction(), useInfo()]),
-      ],
-    ).marginOnly(bottom: _kListViewBottomMargin);
-  }
-
-  Widget accountAction() {
-    return Obx(() => _Button(
-        gFFI.userModel.userName.value.isEmpty
-            ? 'Login'
-            : '${translate('Logout')} (${gFFI.userModel.accountLabelWithHandle})',
-        () => {
-              gFFI.userModel.userName.value.isEmpty
-                  ? loginDialog()
-                  : logOutConfirmDialog()
-            }));
-  }
-
-  Widget useInfo() {
-    return Obx(() => Offstage(
-          offstage: gFFI.userModel.userName.value.isEmpty,
-          child: Container(
-            padding: const EdgeInsets.all(12),
-            decoration: BoxDecoration(
-              color: Theme.of(context).colorScheme.surfaceContainerHighest,
-              borderRadius: BorderRadius.circular(10),
-            ),
-            child: Builder(builder: (context) {
-              final avatarWidget = _buildUserAvatar();
-              return Row(
-                children: [
-                  if (avatarWidget != null) avatarWidget,
-                  const SizedBox(width: 12),
-                  Expanded(
-                    child: Column(
-                      crossAxisAlignment: CrossAxisAlignment.start,
-                      children: [
-                        Text(
-                          gFFI.userModel.displayNameOrUserName,
-                          maxLines: 1,
-                          overflow: TextOverflow.ellipsis,
-                          style: const TextStyle(
-                            fontSize: 16,
-                            fontWeight: FontWeight.w600,
-                          ),
-                        ),
-                        const SizedBox(height: 2),
-                        SelectionArea(
-                          child: Text(
-                            '@${gFFI.userModel.userName.value}',
-                            maxLines: 1,
-                            overflow: TextOverflow.ellipsis,
-                            style: TextStyle(
-                              fontSize: 13,
-                              color:
-                                  Theme.of(context).textTheme.bodySmall?.color,
-                            ),
-                          ),
-                        ),
-                      ],
-                    ),
-                  ),
-                ],
-              );
-            }),
-          ),
-        )).marginOnly(left: 18, top: 16);
-  }
-
-  Widget? _buildUserAvatar() {
-    // Resolve relative avatar path at display time
-    final avatar =
-        bind.mainResolveAvatarUrl(avatar: gFFI.userModel.avatar.value);
-    return buildAvatarWidget(
-      avatar: avatar,
-      size: 44,
-    );
-  }
-}
-
 class _Checkbox extends StatefulWidget {
   final String label;
   final bool Function() getValue;
@@ -2602,7 +2503,7 @@ class _AboutState extends State<_About> {
       final scrollController = ScrollController();
       return SingleChildScrollView(
         controller: scrollController,
-        child: _Card(title: translate('About RustDesk'), children: [
+        child: _Card(title: 'About RustDesk', children: [
           Column(
             crossAxisAlignment: CrossAxisAlignment.start,
             children: [
@@ -2621,10 +2522,11 @@ class _AboutState extends State<_About> {
                         .marginSymmetric(vertical: 4.0)),
               SelectionArea(
                   child: Text(
-                          'LAN Address: ${gFFI.serverModel.primaryLanAddress.isNotEmpty ? gFFI.serverModel.primaryLanAddress : ":$kDefaultLanDirectPort"}')
+                          '${translate('LAN Address')}: ${gFFI.serverModel.primaryLanAddress.isNotEmpty ? gFFI.serverModel.primaryLanAddress : ":${gFFI.serverModel.lanPort}"}')
                       .marginSymmetric(vertical: 4.0)),
               SelectionArea(
-                  child: Text('Mode: LAN-Only Direct (Zero Cloud Servers)')
+                  child: Text(
+                          '${translate('Mode')}: ${translate('LAN-Only Direct (Zero Cloud Servers)')}')
                       .marginSymmetric(vertical: 4.0)),
               Container(
                 decoration: const BoxDecoration(color: Color(0xFF2c8cff)),
@@ -2638,7 +2540,7 @@ class _AboutState extends State<_About> {
                         crossAxisAlignment: CrossAxisAlignment.start,
                         children: [
                           Text(
-                            'RustDesk LAN Edition\nDirect encrypted LAN remote desktop (2K/4K 60-144 FPS)',
+                            translate('lan_about_banner'),
                             style: const TextStyle(color: Colors.white),
                           ),
                         ],

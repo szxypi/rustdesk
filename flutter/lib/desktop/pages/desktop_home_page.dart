@@ -6,6 +6,7 @@ import 'package:auto_size_text/auto_size_text.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_hbb/common.dart';
+import 'package:flutter_hbb/common/lan_l10n.dart';
 import 'package:flutter_hbb/common/widgets/animated_rotation_widget.dart';
 import 'package:flutter_hbb/common/widgets/custom_password.dart';
 import 'package:flutter_hbb/consts.dart';
@@ -122,7 +123,7 @@ class _DesktopHomePageState extends State<DesktopHomePage>
     return ChangeNotifierProvider.value(
       value: gFFI.serverModel,
       child: Container(
-        width: isIncomingOnly ? 280.0 : 224.0,
+        width: isIncomingOnly ? 280.0 : 236.0,
         color: Theme.of(context).colorScheme.background,
         child: Stack(
           children: [
@@ -186,172 +187,191 @@ class _DesktopHomePageState extends State<DesktopHomePage>
         final primaryIp = model.primaryLanIp;
         final port = model.lanPort;
         final primaryCopyValue = model.primaryLanAddress;
-        final isStopped = svcStopped.value;
-        final isReady = !isStopped && model.connectStatus == 1;
-        final isError = isStopped || model.connectStatus == -1;
-        final statusColor = isReady
-            ? const Color.fromARGB(255, 50, 190, 166)
-            : (isError
-                ? const Color.fromARGB(255, 224, 79, 95)
-                : kColorWarn);
-        final statusLabel = isStopped
-            ? translate("Service is not running")
-            : isReady
-                ? "LAN Ready"
-                : (model.lanError.isNotEmpty
-                    ? "Port Error"
-                    : "Starting LAN...");
+        final lang = activeLanLang();
 
-        return Container(
-          margin: const EdgeInsets.only(left: 20, right: 11, top: 4),
-          child: Row(
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: [
-              Container(
-                width: 2,
-                height: ips.length > 1 ? 94 : 74,
-                decoration: const BoxDecoration(color: MyTheme.accent),
-              ).marginOnly(top: 5),
-              Expanded(
-                child: Padding(
-                  padding: const EdgeInsets.only(left: 7),
-                  child: Column(
-                    crossAxisAlignment: CrossAxisAlignment.start,
-                    children: [
-                      Row(
-                        mainAxisAlignment: MainAxisAlignment.spaceBetween,
-                        crossAxisAlignment: CrossAxisAlignment.center,
+        return Obx(() {
+          final isStopped = svcStopped.value;
+          final isReady = !isStopped && model.connectStatus == 1;
+          final isError =
+              isStopped || model.connectStatus == -1 || model.lanError.isNotEmpty;
+          final statusColor = isReady
+              ? const Color.fromARGB(255, 50, 190, 166)
+              : (isError
+                  ? const Color.fromARGB(255, 224, 79, 95)
+                  : kColorWarn);
+          final statusLine = formatLanLeftStatus(
+            stopped: isStopped,
+            statusNum: model.connectStatus,
+            port: port,
+            error: model.lanError,
+            lang: lang,
+          );
+          final statusTooltip = model.lanError.isNotEmpty
+              ? model.lanError
+              : (isReady && port != kDefaultLanDirectPort
+                  ? formatLanFallbackPortTip(port, lang)
+                  : statusLine);
+          final displayAddr = primaryCopyValue.isNotEmpty
+              ? primaryCopyValue
+              : (primaryIp.isNotEmpty ? primaryIp : translate("No LAN IP"));
+
+          return Container(
+            margin: const EdgeInsets.only(left: 18, right: 10, top: 4),
+            child: IntrinsicHeight(
+              child: Row(
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: [
+                  Container(
+                    width: 2,
+                    decoration: const BoxDecoration(color: MyTheme.accent),
+                  ).marginOnly(top: 4, bottom: 4),
+                  Expanded(
+                    child: Padding(
+                      padding: const EdgeInsets.only(left: 8),
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
                         children: [
-                          Text(
-                            "LAN Address",
-                            style: TextStyle(
-                                fontSize: 13,
-                                color: textColor?.withOpacity(0.55)),
-                          ),
-                          buildPopupMenu(context),
-                        ],
-                      ),
-                      const SizedBox(height: 2),
-                      Row(
-                        children: [
-                          Expanded(
-                            child: Tooltip(
-                              message: primaryCopyValue.isNotEmpty
-                                  ? primaryCopyValue
-                                  : "No local IPv4 detected",
-                              child: GestureDetector(
-                                onTap: primaryCopyValue.isEmpty
-                                    ? null
-                                    : () {
-                                        Clipboard.setData(ClipboardData(
-                                            text: primaryCopyValue));
-                                        showToast(translate("Copied"));
-                                      },
-                                child: AutoSizeText(
-                                  primaryIp.isNotEmpty
-                                      ? primaryIp
-                                      : "No LAN IP",
+                          Row(
+                            mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                            crossAxisAlignment: CrossAxisAlignment.center,
+                            children: [
+                              Expanded(
+                                child: Text(
+                                  translate("LAN Address"),
                                   maxLines: 1,
-                                  minFontSize: 13,
-                                  style: const TextStyle(
-                                    fontSize: 18,
-                                    fontWeight: FontWeight.w600,
-                                  ),
+                                  overflow: TextOverflow.ellipsis,
+                                  style: TextStyle(
+                                      fontSize: 13,
+                                      color: textColor?.withOpacity(0.55)),
                                 ),
                               ),
-                            ),
+                              buildPopupMenu(context),
+                            ],
                           ),
-                          if (primaryCopyValue.isNotEmpty)
-                            Tooltip(
-                              message: translate("Copy"),
-                              child: InkWell(
-                                borderRadius: BorderRadius.circular(6),
-                                onTap: () {
-                                  Clipboard.setData(
-                                      ClipboardData(text: primaryCopyValue));
-                                  showToast(translate("Copied"));
-                                },
-                                child: Padding(
-                                  padding: const EdgeInsets.all(4),
-                                  child: Icon(
-                                    Icons.copy_rounded,
-                                    size: 16,
-                                    color: textColor?.withOpacity(0.65),
-                                  ),
-                                ),
-                              ),
-                            ),
-                        ],
-                      ),
-                      const SizedBox(height: 4),
-                      Row(
-                        children: [
-                          Container(
-                            width: 7,
-                            height: 7,
-                            decoration: BoxDecoration(
-                              shape: BoxShape.circle,
-                              color: statusColor,
-                            ),
-                          ),
-                          const SizedBox(width: 6),
-                          Expanded(
-                            child: Text(
-                              "$statusLabel · :$port",
-                              maxLines: 1,
-                              overflow: TextOverflow.ellipsis,
-                              style: TextStyle(
-                                fontSize: 11.5,
-                                color: textColor?.withOpacity(0.7),
-                              ),
-                            ),
-                          ),
-                        ],
-                      ),
-                      if (ips.length > 1) ...[
-                        const SizedBox(height: 6),
-                        Wrap(
-                          spacing: 4,
-                          runSpacing: 4,
-                          children: ips.skip(1).take(3).map((ip) {
-                            final copyAddr = model.formatLanAddress(ip);
-                            return Tooltip(
-                              message: "${translate('Copy')} $copyAddr",
-                              child: InkWell(
-                                borderRadius: BorderRadius.circular(4),
-                                onTap: () {
-                                  Clipboard.setData(
-                                      ClipboardData(text: copyAddr));
-                                  showToast(translate("Copied"));
-                                },
-                                child: Container(
-                                  padding: const EdgeInsets.symmetric(
-                                      horizontal: 5, vertical: 2),
-                                  decoration: BoxDecoration(
-                                    color: Theme.of(context)
-                                        .scaffoldBackgroundColor,
-                                    borderRadius: BorderRadius.circular(4),
-                                  ),
-                                  child: Text(
-                                    ip,
-                                    style: TextStyle(
-                                      fontSize: 11,
-                                      color: textColor?.withOpacity(0.75),
+                          const SizedBox(height: 2),
+                          Row(
+                            children: [
+                              Expanded(
+                                child: Tooltip(
+                                  message: primaryCopyValue.isNotEmpty
+                                      ? "${translate('Click to copy')}: $primaryCopyValue"
+                                      : translate("No local IPv4 detected"),
+                                  child: GestureDetector(
+                                    onTap: primaryCopyValue.isEmpty
+                                        ? null
+                                        : () {
+                                            Clipboard.setData(ClipboardData(
+                                                text: primaryCopyValue));
+                                            showToast(translate("Copied"));
+                                          },
+                                    child: AutoSizeText(
+                                      displayAddr,
+                                      maxLines: 1,
+                                      minFontSize: 12,
+                                      style: const TextStyle(
+                                        fontSize: 17,
+                                        fontWeight: FontWeight.w600,
+                                      ),
                                     ),
                                   ),
                                 ),
                               ),
-                            );
-                          }).toList(),
-                        ),
-                      ],
-                    ],
+                              if (primaryCopyValue.isNotEmpty)
+                                Tooltip(
+                                  message: translate("Copy"),
+                                  child: InkWell(
+                                    borderRadius: BorderRadius.circular(6),
+                                    onTap: () {
+                                      Clipboard.setData(ClipboardData(
+                                          text: primaryCopyValue));
+                                      showToast(translate("Copied"));
+                                    },
+                                    child: Padding(
+                                      padding: const EdgeInsets.all(4),
+                                      child: Icon(
+                                        Icons.copy_rounded,
+                                        size: 16,
+                                        color: textColor?.withOpacity(0.65),
+                                      ),
+                                    ),
+                                  ),
+                                ),
+                            ],
+                          ),
+                          const SizedBox(height: 5),
+                          Tooltip(
+                            message: statusTooltip,
+                            child: Row(
+                              children: [
+                                Container(
+                                  width: 7,
+                                  height: 7,
+                                  decoration: BoxDecoration(
+                                    shape: BoxShape.circle,
+                                    color: statusColor,
+                                  ),
+                                ),
+                                const SizedBox(width: 6),
+                                Expanded(
+                                  child: Text(
+                                    statusLine,
+                                    maxLines: 1,
+                                    overflow: TextOverflow.ellipsis,
+                                    style: TextStyle(
+                                      fontSize: 11.5,
+                                      color: textColor?.withOpacity(0.75),
+                                    ),
+                                  ),
+                                ),
+                              ],
+                            ),
+                          ),
+                          if (ips.length > 1) ...[
+                            const SizedBox(height: 6),
+                            Wrap(
+                              spacing: 4,
+                              runSpacing: 4,
+                              children: ips.skip(1).take(3).map((ip) {
+                                final copyAddr = model.formatLanAddress(ip);
+                                return Tooltip(
+                                  message: "${translate('Copy')} $copyAddr",
+                                  child: InkWell(
+                                    borderRadius: BorderRadius.circular(4),
+                                    onTap: () {
+                                      Clipboard.setData(
+                                          ClipboardData(text: copyAddr));
+                                      showToast(translate("Copied"));
+                                    },
+                                    child: Container(
+                                      padding: const EdgeInsets.symmetric(
+                                          horizontal: 6, vertical: 2),
+                                      decoration: BoxDecoration(
+                                        color: Theme.of(context)
+                                            .scaffoldBackgroundColor,
+                                        borderRadius: BorderRadius.circular(4),
+                                      ),
+                                      child: Text(
+                                        ip,
+                                        style: TextStyle(
+                                          fontSize: 11,
+                                          color: textColor?.withOpacity(0.75),
+                                        ),
+                                      ),
+                                    ),
+                                  ),
+                                );
+                              }).toList(),
+                            ),
+                          ],
+                        ],
+                      ),
+                    ),
                   ),
-                ),
+                ],
               ),
-            ],
-          ),
-        );
+            ),
+          );
+        });
       },
     );
   }
@@ -513,7 +533,7 @@ class _DesktopHomePageState extends State<DesktopHomePage>
           ),
           if (!isOutgoingOnly)
             Text(
-              "Other devices on your LAN can connect directly using this address and password.",
+              translate("lan_desk_tip"),
               overflow: TextOverflow.clip,
               style: Theme.of(context).textTheme.bodySmall,
             ),
@@ -529,45 +549,20 @@ class _DesktopHomePageState extends State<DesktopHomePage>
   }
 
   Widget buildHelpCards(String updateUrl) {
-    if (isWindows &&
-        !bind.isDisableInstallation() &&
-        bind.mainIsInstalled() &&
-        !bind.isOutgoingOnly() &&
-        !mainGetBoolOptionSync(kOptionStopService) &&
-        !bind.mainIsInstalledDaemon(prompt: false)) {
-      return buildInstallCard("", "install_daemon_tip", "Install", () async {
-        await rustDeskWinManager.closeAllSubWindows();
-        await start_service(true);
-      });
-    }
     if (systemError.isNotEmpty) {
       return buildInstallCard("", systemError, "", () {});
     }
 
-    if (isWindows && !bind.isDisableInstallation()) {
-      if (!bind.mainIsInstalled()) {
-        return buildInstallCard(
-            "", bind.isOutgoingOnly() ? "" : "install_tip", "Install",
-            () async {
-          await rustDeskWinManager.closeAllSubWindows();
-          bind.mainGotoInstall();
-        });
-      } else if (bind.mainIsInstalledLowerVersion()) {
-        return buildInstallCard(
-            "Status", "Your installation is lower version.", "Click to upgrade",
-            () async {
-          await rustDeskWinManager.closeAllSubWindows();
-          bind.mainUpdateMe();
-        });
-      }
+    if (shouldShowUpgradeOrInstallCard() &&
+        isWindows &&
+        !bind.isDisableInstallation()) {
+      return Container();
     } else if (isMacOS) {
       final isOutgoingOnly = bind.isOutgoingOnly();
       if (!(isOutgoingOnly || bind.mainIsCanScreenRecording(prompt: false))) {
         return buildInstallCard("Permissions", "config_screen", "Configure",
             () async {
           bind.mainIsCanScreenRecording(prompt: true);
-          // macOS shows the request prompt only once per app, so later
-          // presses would do nothing without opening the settings pane.
           launchUrl(Uri.parse(
               'x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture'));
           watchIsCanScreenRecording = true;
@@ -584,23 +579,7 @@ class _DesktopHomePageState extends State<DesktopHomePage>
           bind.mainIsCanInputMonitoring(prompt: true);
           watchIsInputMonitoring = true;
         }, help: 'Help', link: translate("doc_mac_permission"));
-      } else if (!isOutgoingOnly &&
-          !svcStopped.value &&
-          bind.mainIsInstalled() &&
-          !bind.mainIsInstalledDaemon(prompt: false)) {
-        return buildInstallCard("", "install_daemon_tip", "Install", () async {
-          bind.mainIsInstalledDaemon(prompt: true);
-        });
       }
-      //// Disable microphone configuration for macOS. We will request the permission when needed.
-      // else if ((await osxCanRecordAudio() !=
-      //     PermissionAuthorizeType.authorized)) {
-      //   return buildInstallCard("Permissions", "config_microphone", "Configure",
-      //       () async {
-      //     osxRequestAudio();
-      //     watchIsCanRecordAudio = true;
-      //   });
-      // }
     } else if (isLinux) {
       if (bind.isOutgoingOnly()) {
         return Container();
