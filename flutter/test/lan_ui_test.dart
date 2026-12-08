@@ -2,6 +2,7 @@ import 'package:flutter/services.dart';
 import 'package:flutter_hbb/common/formatter/id_formatter.dart';
 import 'package:flutter_hbb/common/lan_l10n.dart';
 import 'package:flutter_hbb/common/widgets/custom_password.dart';
+import 'package:flutter_hbb/common/widgets/toolbar.dart';
 import 'package:flutter_hbb/consts.dart';
 import 'package:flutter_hbb/models/peer_model.dart';
 import 'package:flutter_hbb/models/ui_option_cache.dart';
@@ -396,6 +397,32 @@ void main() {
       // ignore: avoid_print
       print(
           'BENCH_UI: 5000_reads uncached=${swUncached.elapsedMicroseconds}us cached=${swCached.elapsedMicroseconds}us (hits=${cache.cacheHits}/5000) | 5000_pwd_evals=${swPass.elapsedMicroseconds}us (${(swPass.elapsedMicroseconds / 5000).toStringAsFixed(2)}us/keystroke)');
+    });
+
+    test('True color (4:4:4) toggle visibility and UiOptionCache coherence',
+        () {
+      int semverCmp(String a, String b) {
+        final pa = a.split('.').map(int.parse).toList();
+        final pb = b.split('.').map(int.parse).toList();
+        for (var i = 0; i < 3; i++) {
+          if (pa[i] != pb[i]) return pa[i].compareTo(pb[i]);
+        }
+        return 0;
+      }
+
+      expect(shouldShowTrueColorToggle('1.5.4', cmp: semverCmp), isTrue);
+      expect(shouldShowTrueColorToggle('1.2.4', cmp: semverCmp), isTrue);
+      expect(shouldShowTrueColorToggle('1.2.3', cmp: semverCmp), isFalse);
+
+      final cache = UiOptionCache();
+      var diskI444 = '';
+      expect(cache.getUserDefaultOption(kOptionI444, (_) => diskI444), '');
+      diskI444 = 'Y';
+      cache.putUserDefaultOption(kOptionI444, 'Y');
+      expect(cache.getUserDefaultOption(kOptionI444, (_) => ''), 'Y');
+      diskI444 = '';
+      cache.putUserDefaultOption(kOptionI444, '');
+      expect(cache.getUserDefaultOption(kOptionI444, (_) => 'Y'), '');
     });
   });
 }

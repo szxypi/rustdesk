@@ -391,6 +391,18 @@ impl<T: InvokeUiSession> Session<T> {
     }
 
     pub fn toggle_option(&self, name: String) {
+        if name == hbb_common::config::keys::OPTION_I444 {
+            let next = if self.get_toggle_option(name.clone()) {
+                "N"
+            } else {
+                "Y"
+            };
+            self.lc
+                .write()
+                .unwrap()
+                .set_option(name, next.to_owned());
+            return;
+        }
         let msg = self.lc.write().unwrap().toggle_option(name.clone());
         #[cfg(all(target_os = "windows", not(feature = "flutter")))]
         if name == keys::OPTION_ENABLE_FILE_COPY_PASTE {
@@ -414,6 +426,21 @@ impl<T: InvokeUiSession> Session<T> {
     }
 
     pub fn get_toggle_option(&self, name: String) -> bool {
+        if name == hbb_common::config::keys::OPTION_I444 {
+            let peer_val = self
+                .lc
+                .read()
+                .unwrap()
+                .get_option(hbb_common::config::keys::OPTION_I444);
+            #[cfg(feature = "flutter")]
+            let default_val = crate::ui_interface::get_user_default_option(
+                hbb_common::config::keys::OPTION_I444.to_owned(),
+            );
+            #[cfg(not(feature = "flutter"))]
+            let default_val = hbb_common::config::UserDefaultConfig::load()
+                .get(hbb_common::config::keys::OPTION_I444);
+            return resolve_i444_enabled(Some(&peer_val), Some(&default_val));
+        }
         self.lc.read().unwrap().get_toggle_option(&name)
     }
 
@@ -2101,8 +2128,34 @@ async fn start_one_port_forward<T: InvokeUiSession>(
     log::info!("port forward (:{}) exit", port);
 }
 
+#[inline]
+fn resolve_i444_enabled(peer_val: Option<&str>, default_val: Option<&str>) -> bool {
+    let effective = peer_val
+        .filter(|v| !v.is_empty())
+        .or_else(|| default_val.filter(|v| !v.is_empty()))
+        .unwrap_or("");
+    effective == "Y"
+}
+
 #[tokio::main(flavor = "current_thread")]
 async fn send_note(url: String, id: String, sid: u64, note: String) {
     let body = serde_json::json!({ "id": id, "session_id": sid, "note": note });
     allow_err!(crate::post_request(url, body.to_string(), "").await);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::resolve_i444_enabled;
+
+    #[test]
+    fn i444_toggle_resolution_matches_codec_preference() {
+        assert!(!resolve_i444_enabled(None, None));
+        assert!(!resolve_i444_enabled(Some(""), Some("")));
+        assert!(resolve_i444_enabled(Some(""), Some("Y")));
+        assert!(!resolve_i444_enabled(Some(""), Some("N")));
+        // Explicit per-peer override wins over global UserDefaultConfig.
+        assert!(!resolve_i444_enabled(Some("N"), Some("Y")));
+        assert!(resolve_i444_enabled(Some("Y"), Some("")));
+        assert!(resolve_i444_enabled(Some("Y"), Some("N")));
+    }
 }

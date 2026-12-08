@@ -32,7 +32,7 @@ use hbb_common::config::option2bool;
 use hbb_common::{
     anyhow::anyhow,
     bail,
-    config::{Config, PeerConfig},
+    config::{Config, PeerConfig, UserDefaultConfig},
     lazy_static, log,
     sysinfo::System,
     ResultType,
@@ -246,11 +246,24 @@ impl Encoder {
             })
             .map(|(_, s)| s.prefer)
             .collect();
+        let all_prefer_i444 = !decodings.is_empty()
+            && decodings
+                .iter()
+                .all(|(_, s)| s.prefer_chroma == Chroma::I444.into());
+        let i444_vp9_useable = !decodings.is_empty() && decodings.iter().all(|(_, s)| s.i444.vp9);
+        let i444_av1_useable =
+            av1_useable && !decodings.is_empty() && decodings.iter().all(|(_, s)| s.i444.av1);
         *USABLE_ENCODING.lock().unwrap() = Some(SupportedEncoding {
             vp8: vp8_useable,
             av1: av1_useable,
             h264: h264_useable,
             h265: h265_useable,
+            i444: Some(CodecAbility {
+                vp9: i444_vp9_useable,
+                av1: i444_av1_useable,
+                ..Default::default()
+            })
+            .into(),
             ..Default::default()
         });
         // find the most frequent preference
@@ -268,56 +281,38 @@ impl Encoder {
             .unwrap_or((PreferCodec::Auto.into(), 0));
         let preference = most_frequent.enum_value_or(PreferCodec::Auto);
 
-        // auto: h265 > h264 > av1/vp9/vp8
         let av1_test = Config::get_option(base::config::keys::OPTION_AV1_TEST) != "N";
-        let mut auto_codec = if av1_useable && av1_test {
-            CodecFormat::AV1
-        } else {
-            CodecFormat::VP9
-        };
-        if h264_useable {
-            auto_codec = CodecFormat::H264;
-        }
-        if h265_useable {
-            auto_codec = CodecFormat::H265;
-        }
-        if auto_codec == CodecFormat::VP9 || auto_codec == CodecFormat::AV1 {
+        let low_memory_vp8 = if vp8_useable && !h264_useable && !h265_useable && !all_prefer_i444 {
             let mut system = System::new();
             system.refresh_memory();
-            if vp8_useable && system.total_memory() <= 4 * 1024 * 1024 * 1024 {
-                // 4 Gb
-                auto_codec = CodecFormat::VP8
-            }
-        }
-
-        *format = match preference {
-            PreferCodec::VP8 => CodecFormat::VP8,
-            PreferCodec::VP9 => CodecFormat::VP9,
-            PreferCodec::AV1 => CodecFormat::AV1,
-            PreferCodec::H264 => {
-                if h264vram_encoding || h264hw_encoding.is_some() {
-                    CodecFormat::H264
-                } else {
-                    auto_codec
-                }
-            }
-            PreferCodec::H265 => {
-                if h265vram_encoding || h265hw_encoding.is_some() {
-                    CodecFormat::H265
-                } else {
-                    auto_codec
-                }
-            }
-            PreferCodec::Auto => auto_codec,
+            system.total_memory() <= 4 * 1024 * 1024 * 1024
+        } else {
+            false
         };
+
+        *format = select_negotiated_codec(
+            preference,
+            all_prefer_i444,
+            vp8_useable,
+            av1_useable,
+            av1_test,
+            h264_useable,
+            h265_useable,
+            h264vram_encoding || h264hw_encoding.is_some(),
+            h265vram_encoding || h265hw_encoding.is_some(),
+            i444_vp9_useable,
+            i444_av1_useable,
+            low_memory_vp8,
+        );
         if decodings.len() > 0 {
             log::info!(
-                "usable: vp8={vp8_useable}, av1={av1_useable}, h264={h264_useable}, h265={h265_useable}",
+                "usable: vp8={vp8_useable}, av1={av1_useable}, h264={h264_useable}, h265={h265_useable}, i444_vp9={i444_vp9_useable}, i444_av1={i444_av1_useable}",
             );
             log::info!(
-                "connection count: {}, used preference: {:?}, encoder: {:?}",
+                "connection count: {}, used preference: {:?}, prefer_i444: {}, encoder: {:?}",
                 decodings.len(),
                 preference,
+                all_prefer_i444,
                 *format
             )
         }
@@ -818,33 +813,122 @@ impl Decoder {
 
     fn preference(id: Option<&str>) -> (PreferCodec, Chroma) {
         let id = id.unwrap_or_default();
-        if id.is_empty() {
-            return (PreferCodec::Auto, Chroma::I420);
+        let default_cfg = UserDefaultConfig::load();
+        let mut default_options = HashMap::new();
+        for key in ["codec-preference", "i444"] {
+            let v = default_cfg.get(key);
+            if !v.is_empty() {
+                default_options.insert(key.to_owned(), v);
+            }
         }
-        let options = PeerConfig::load(id).options;
-        let codec = options
-            .get("codec-preference")
-            .map_or("".to_owned(), |c| c.to_owned());
-        let codec = if codec == "vp8" {
-            PreferCodec::VP8
-        } else if codec == "vp9" {
-            PreferCodec::VP9
-        } else if codec == "av1" {
-            PreferCodec::AV1
-        } else if codec == "h264" {
-            PreferCodec::H264
-        } else if codec == "h265" {
-            PreferCodec::H265
+        let peer_options = if id.is_empty() {
+            HashMap::new()
         } else {
-            PreferCodec::Auto
+            PeerConfig::load(id).options
         };
-        let chroma = if options.get("i444") == Some(&"Y".to_string()) {
-            Chroma::I444
-        } else {
-            Chroma::I420
-        };
-        (codec, chroma)
+        resolve_preference(&peer_options, &default_options)
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn select_negotiated_codec(
+    preference: PreferCodec,
+    all_prefer_i444: bool,
+    vp8_useable: bool,
+    av1_useable: bool,
+    av1_test: bool,
+    h264_useable: bool,
+    h265_useable: bool,
+    h264_hw_available: bool,
+    h265_hw_available: bool,
+    i444_vp9_useable: bool,
+    i444_av1_useable: bool,
+    low_memory_vp8: bool,
+) -> CodecFormat {
+    // Hardware H264/H265 and VP8 encoders only output 4:2:0 (`Encoder::use_i444` returns false).
+    // When all connected viewers request 4:4:4 true color, route to an I444-capable codec
+    // (preferring VP9 for 2K/4K speed, or honoring explicit AV1 when usable) instead of letting
+    // hardware H265/H264 silently downgrade chroma to 4:2:0.
+    if all_prefer_i444 && (i444_vp9_useable || i444_av1_useable) {
+        let best_i444 = if i444_vp9_useable {
+            CodecFormat::VP9
+        } else {
+            CodecFormat::AV1
+        };
+        return match preference {
+            PreferCodec::AV1 if i444_av1_useable => CodecFormat::AV1,
+            PreferCodec::VP9 if i444_vp9_useable => CodecFormat::VP9,
+            _ => best_i444,
+        };
+    }
+
+    // auto: h265 > h264 > av1/vp9/vp8
+    let mut auto_codec = if av1_useable && av1_test {
+        CodecFormat::AV1
+    } else {
+        CodecFormat::VP9
+    };
+    if h264_useable {
+        auto_codec = CodecFormat::H264;
+    }
+    if h265_useable {
+        auto_codec = CodecFormat::H265;
+    }
+    if (auto_codec == CodecFormat::VP9 || auto_codec == CodecFormat::AV1)
+        && vp8_useable
+        && low_memory_vp8
+    {
+        auto_codec = CodecFormat::VP8;
+    }
+
+    match preference {
+        PreferCodec::VP8 => CodecFormat::VP8,
+        PreferCodec::VP9 => CodecFormat::VP9,
+        PreferCodec::AV1 => CodecFormat::AV1,
+        PreferCodec::H264 => {
+            if h264_hw_available {
+                CodecFormat::H264
+            } else {
+                auto_codec
+            }
+        }
+        PreferCodec::H265 => {
+            if h265_hw_available {
+                CodecFormat::H265
+            } else {
+                auto_codec
+            }
+        }
+        PreferCodec::Auto => auto_codec,
+    }
+}
+
+fn resolve_preference(
+    peer_options: &HashMap<String, String>,
+    default_options: &HashMap<String, String>,
+) -> (PreferCodec, Chroma) {
+    let get_opt = |key: &str| -> &str {
+        peer_options
+            .get(key)
+            .filter(|v| !v.is_empty())
+            .or_else(|| default_options.get(key).filter(|v| !v.is_empty()))
+            .map(|s| s.as_str())
+            .unwrap_or("")
+    };
+    let codec = match get_opt("codec-preference") {
+        "vp8" => PreferCodec::VP8,
+        "vp9" => PreferCodec::VP9,
+        "av1" => PreferCodec::AV1,
+        "h264" => PreferCodec::H264,
+        "h265" => PreferCodec::H265,
+        _ => PreferCodec::Auto,
+    };
+    let chroma = if get_opt("i444") == "Y" {
+        Chroma::I444
+    } else {
+        Chroma::I420
+    };
+    (codec, chroma)
 }
 
 #[cfg(any(feature = "hwcodec", feature = "mediacodec"))]
@@ -1192,5 +1276,197 @@ mod tests {
         let br_2k = base_bitrate(2560, 1440) as f32;
         assert!((br_2k * Quality::Balanced.ratio()) as u32 >= 7_500);
         assert!((br_2k * Quality::Best.ratio()) as u32 >= 22_000);
+    }
+
+    #[test]
+    fn i444_negotiates_vp9_over_h265_and_h264_and_populates_usable_encoding() {
+        // Under Auto (or H265/H264/VP8), requesting I444 selects VP9 over hardware H265/H264.
+        for pref in [
+            PreferCodec::Auto,
+            PreferCodec::H265,
+            PreferCodec::H264,
+            PreferCodec::VP8,
+            PreferCodec::VP9,
+        ] {
+            assert_eq!(
+                select_negotiated_codec(pref, true, true, true, true, true, true, true, true, true, true, false),
+                CodecFormat::VP9,
+                "pref={pref:?} with I444 should select VP9"
+            );
+        }
+        // Explicit AV1 + I444 keeps AV1 when AV1 I444 is usable.
+        assert_eq!(
+            select_negotiated_codec(
+                PreferCodec::AV1,
+                true,
+                true,
+                true,
+                true,
+                true,
+                true,
+                true,
+                true,
+                true,
+                true,
+                false,
+            ),
+            CodecFormat::AV1
+        );
+        // Without I444, Auto still prefers H265 > H264.
+        assert_eq!(
+            select_negotiated_codec(
+                PreferCodec::Auto,
+                false,
+                true,
+                true,
+                true,
+                true,
+                true,
+                true,
+                true,
+                true,
+                true,
+                false,
+            ),
+            CodecFormat::H265
+        );
+
+        // Exercise live Encoder::update / use_i444 / usable_encoding state machine.
+        let sd = SupportedDecoding {
+            ability_vp8: 1,
+            ability_vp9: 1,
+            ability_av1: 1,
+            ability_h264: 1,
+            ability_h265: 1,
+            prefer: PreferCodec::Auto.into(),
+            prefer_chroma: Chroma::I444.into(),
+            i444: Some(CodecAbility {
+                vp9: true,
+                av1: true,
+                ..Default::default()
+            })
+            .into(),
+            ..Default::default()
+        };
+        Encoder::update(EncodingUpdate::Update(99001, sd));
+        assert_eq!(Encoder::negotiated_codec(), CodecFormat::VP9);
+        assert!(Encoder::use_i444(&EncoderCfg::VPX(VpxEncoderConfig {
+            width: 1920,
+            height: 1080,
+            quality: 1.0,
+            codec: VpxVideoCodecId::VP9,
+            keyframe_interval: None,
+        })));
+        let usable = Encoder::usable_encoding().unwrap();
+        assert!(usable.i444.vp9);
+        Encoder::update(EncodingUpdate::Remove(99001));
+    }
+
+    #[test]
+    fn preference_falls_back_to_user_default_i444_when_peer_option_absent() {
+        let mut defaults = HashMap::new();
+        defaults.insert("i444".to_owned(), "Y".to_owned());
+        defaults.insert("codec-preference".to_owned(), "vp9".to_owned());
+
+        // Existing peer without explicit i444 inherits global UserDefaultConfig.
+        let empty_peer = HashMap::new();
+        assert_eq!(
+            resolve_preference(&empty_peer, &defaults),
+            (PreferCodec::VP9, Chroma::I444)
+        );
+
+        // Explicit per-peer override ("N") wins over global default ("Y").
+        let mut peer_override = HashMap::new();
+        peer_override.insert("i444".to_owned(), "N".to_owned());
+        peer_override.insert("codec-preference".to_owned(), "auto".to_owned());
+        assert_eq!(
+            resolve_preference(&peer_override, &defaults),
+            (PreferCodec::Auto, Chroma::I420)
+        );
+    }
+
+    #[cfg(not(target_os = "ios"))]
+    #[test]
+    fn vp9_and_av1_i444_encode_decode_and_rgb_roundtrip() {
+        use crate::{convert_to_yuv, ImageFormat, PixelBuffer};
+        let (w, h) = (320usize, 180usize);
+        let mut bgra = vec![0u8; w * h * 4];
+        for y in 0..h {
+            for x in 0..w {
+                let idx = (y * w + x) * 4;
+                bgra[idx] = ((x * 5 + y) & 0xFF) as u8;
+                bgra[idx + 1] = ((x + y * 3) & 0xFF) as u8;
+                bgra[idx + 2] = ((x * 7 ^ y) & 0xFF) as u8;
+                bgra[idx + 3] = 255;
+            }
+        }
+        let pb = PixelBuffer::new(&bgra, crate::Pixfmt::BGRA, w, h);
+
+        // 1) VP9 Profile 1 (I444) full roundtrip.
+        let mut vp9_enc = Encoder::new(
+            EncoderCfg::VPX(VpxEncoderConfig {
+                width: w as _,
+                height: h as _,
+                quality: 1.0,
+                codec: VpxVideoCodecId::VP9,
+                keyframe_interval: None,
+            }),
+            true,
+        )
+        .unwrap();
+        let mut yuv = Vec::new();
+        let mut mid = Vec::new();
+        convert_to_yuv(&pb, vp9_enc.yuvfmt(), &mut yuv, &mut mid).unwrap();
+        let vf = vp9_enc
+            .encode_to_message(EncodeInput::YUV(&yuv), 0)
+            .unwrap();
+        let mut vp9_dec = Decoder::new(CodecFormat::VP9, None);
+        let mut rgb = ImageRgb::new(ImageFormat::ARGB, 1);
+        let mut tex = ImageTexture::default();
+        let mut pixbuf = true;
+        let mut chroma = None;
+        assert!(vp9_dec
+            .handle_video_frame(
+                vf.union.as_ref().unwrap(),
+                &mut rgb,
+                &mut tex,
+                &mut pixbuf,
+                &mut chroma,
+            )
+            .unwrap());
+        assert_eq!(chroma, Some(Chroma::I444));
+        assert_eq!(rgb.raw.len(), w * h * 4);
+        assert!(rgb.raw.iter().any(|&b| b != 0));
+
+        // 2) AV1 Profile 1 (I444) full roundtrip.
+        let mut av1_enc = Encoder::new(
+            EncoderCfg::AOM(AomEncoderConfig {
+                width: w as _,
+                height: h as _,
+                quality: 1.0,
+                keyframe_interval: None,
+            }),
+            true,
+        )
+        .unwrap();
+        convert_to_yuv(&pb, av1_enc.yuvfmt(), &mut yuv, &mut mid).unwrap();
+        let vf = av1_enc
+            .encode_to_message(EncodeInput::YUV(&yuv), 0)
+            .unwrap();
+        let mut av1_dec = Decoder::new(CodecFormat::AV1, None);
+        let mut rgb2 = ImageRgb::new(ImageFormat::ARGB, 1);
+        let mut chroma2 = None;
+        assert!(av1_dec
+            .handle_video_frame(
+                vf.union.as_ref().unwrap(),
+                &mut rgb2,
+                &mut tex,
+                &mut pixbuf,
+                &mut chroma2,
+            )
+            .unwrap());
+        assert_eq!(chroma2, Some(Chroma::I444));
+        assert_eq!(rgb2.raw.len(), w * h * 4);
+        assert!(rgb2.raw.iter().any(|&b| b != 0));
     }
 }

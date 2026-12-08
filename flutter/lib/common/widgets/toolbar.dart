@@ -1084,6 +1084,12 @@ Future<List<TToggleMenu>> toolbarCursor(
       ownedActionIds: _kToolbarCursorActionIds);
 }
 
+bool shouldShowTrueColorToggle(
+  String peerVersion, {
+  int Function(String, String) cmp = versionCmp,
+}) =>
+    cmp(peerVersion, "1.2.4") >= 0;
+
 Future<List<TToggleMenu>> toolbarDisplayToggle(
     BuildContext context, String id, FFI ffi) async {
   List<TToggleMenu> v = [];
@@ -1216,11 +1222,10 @@ Future<List<TToggleMenu>> toolbarDisplayToggle(
         child: Text(translate('Use all my displays for the remote session'))));
   }
 
-  // 444
-  final codec_format = ffi.qualityMonitorModel.data.codecFormat;
-  if (versionCmp(pi.version, "1.2.4") >= 0 &&
-      (codec_format == "AV1" || codec_format == "VP9")) {
-    final option = 'i444';
+  // 4:4:4 true color (always shown on >= 1.2.4 peers; encoder auto-routes
+  // Auto/H265/H264 to VP9/AV1 4:4:4 when enabled)
+  if (shouldShowTrueColorToggle(pi.version)) {
+    final option = kOptionI444;
     final value =
         bind.sessionGetToggleOptionSync(sessionId: sessionId, arg: option);
     v.add(TToggleMenu(
@@ -1229,7 +1234,7 @@ Future<List<TToggleMenu>> toolbarDisplayToggle(
         onChanged: (value) async {
           if (value == null) return;
           await bind.sessionToggleOption(sessionId: sessionId, value: option);
-          bind.sessionChangePreferCodec(sessionId: sessionId);
+          await bind.sessionChangePreferCodec(sessionId: sessionId);
         },
         child: Text(translate('True color (4:4:4)'))));
   }
