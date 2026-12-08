@@ -262,8 +262,12 @@ extern "C"
                 si.lpDesktop = (LPWSTR)L"winsta0\\default";
                 si.wShowWindow = SW_SHOW;
             }
-            wchar_t buf[MAX_PATH];
-            wcscpy_s(buf, MAX_PATH, cmd);
+            wchar_t buf[4096];
+            if (wcscpy_s(buf, 4096, cmd) != 0)
+            {
+                CloseHandle(hToken);
+                return NULL;
+            }
             PROCESS_INFORMATION pi;
             LPVOID lpEnvironment = NULL;
             DWORD dwCreationFlags = DETACHED_PROCESS;

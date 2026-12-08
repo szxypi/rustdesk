@@ -847,7 +847,11 @@ pub mod client {
     }
 
     fn has_running_portable_service_process() -> bool {
-        let app_exe = format!("{}.exe", crate::get_app_name().to_lowercase());
+        let app_exe = std::env::current_exe()
+            .ok()
+            .and_then(|p| p.file_name().map(|n| n.to_string_lossy().to_lowercase()))
+            .filter(|n| !n.is_empty())
+            .unwrap_or_else(|| format!("{}.exe", crate::get_app_name().to_lowercase()));
         !crate::platform::get_pids_of_process_with_first_arg(&app_exe, "--portable-service")
             .is_empty()
     }

@@ -57,6 +57,187 @@ fn validate_install_app_name(app_name: &str) -> ResultType<()> {
 
 #[cfg(not(target_os = "macos"))]
 pub const SERVICE_INTERVAL: u64 = 300;
+pub const WINDOWS_LAN_EXE_NAME: &str = "rustdesk-lan.exe";
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct WindowsServiceStatus {
+    pub supported: bool,
+    pub installed: bool,
+    pub running: bool,
+    pub is_system_session: bool,
+    pub sas_enabled: bool,
+    pub is_app_installed: bool,
+    pub matches_current_exe: bool,
+    pub service_name: String,
+    pub service_exe: String,
+    pub error: String,
+}
+
+impl WindowsServiceStatus {
+    pub fn unsupported() -> Self {
+        Self {
+            supported: false,
+            installed: false,
+            running: false,
+            is_system_session: false,
+            sas_enabled: false,
+            is_app_installed: false,
+            matches_current_exe: false,
+            service_name: crate::get_app_name(),
+            service_exe: String::new(),
+            error: String::new(),
+        }
+    }
+}
+
+pub fn get_windows_service_status() -> WindowsServiceStatus {
+    #[cfg(windows)]
+    {
+        windows::query_windows_service_status()
+    }
+    #[cfg(not(windows))]
+    {
+        WindowsServiceStatus::unsupported()
+    }
+}
+
+pub fn get_windows_service_status_json() -> String {
+    serde_json::to_string(&get_windows_service_status()).unwrap_or_else(|_| "{}".to_owned())
+}
+
+pub fn install_current_exe_service() -> ResultType<()> {
+    #[cfg(windows)]
+    {
+        windows::install_current_exe_service_impl()
+    }
+    #[cfg(not(windows))]
+    {
+        hbb_common::bail!("Windows system service management is only supported on Windows")
+    }
+}
+
+pub fn uninstall_current_exe_service() -> ResultType<()> {
+    #[cfg(windows)]
+    {
+        windows::uninstall_current_exe_service_impl()
+    }
+    #[cfg(not(windows))]
+    {
+        hbb_common::bail!("Windows system service management is only supported on Windows")
+    }
+}
+
+#[allow(dead_code)]
+pub(crate) fn extract_windows_service_exe_path(bin_path: &str) -> String {
+    let trimmed = bin_path.trim();
+    if let Some(rest) = trimmed.strip_prefix('"') {
+        if let Some(end) = rest.find('"') {
+            return rest[..end].trim().to_owned();
+        }
+        return rest.trim().to_owned();
+    }
+    trimmed
+        .split_whitespace()
+        .next()
+        .unwrap_or("")
+        .to_owned()
+}
+
+#[allow(dead_code)]
+pub(crate) fn normalize_windows_path_for_compare(path: &str) -> String {
+    let mut normalized = path.trim().replace('/', "\\");
+    if let Some(stripped) = normalized.strip_prefix(r"\\?\") {
+        normalized = stripped.to_owned();
+    }
+    while normalized.len() > 3 && normalized.ends_with('\\') {
+        normalized.pop();
+    }
+    normalized.to_ascii_lowercase()
+}
+
+#[allow(dead_code)]
+pub(crate) fn windows_exe_file_name_from_path(exe_path: &str, fallback_app_name: &str) -> String {
+    let trimmed = exe_path.trim().trim_matches('"');
+    if let Some(name) = trimmed
+        .rsplit(|c| c == '\\' || c == '/')
+        .next()
+        .filter(|s| !s.is_empty())
+    {
+        return name.to_owned();
+    }
+    if fallback_app_name.eq_ignore_ascii_case(crate::common::LAN_APP_NAME) {
+        WINDOWS_LAN_EXE_NAME.to_owned()
+    } else {
+        format!("{fallback_app_name}.exe")
+    }
+}
+
+#[allow(dead_code)]
+pub(crate) fn resolve_windows_installed_exe_in_dir<F>(
+    dir: &str,
+    app_name: &str,
+    mut exists: F,
+) -> String
+where
+    F: FnMut(&str) -> bool,
+{
+    let dir = dir.trim_end_matches(['\\', '/']);
+    let app_exe = format!("{dir}\\{app_name}.exe");
+    if app_name.eq_ignore_ascii_case(crate::common::LAN_APP_NAME) {
+        let lan_exe = format!("{dir}\\{WINDOWS_LAN_EXE_NAME}");
+        if exists(&lan_exe) {
+            return lan_exe;
+        }
+        if exists(&app_exe) {
+            return app_exe;
+        }
+        return lan_exe;
+    }
+    app_exe
+}
+
+#[allow(dead_code)]
+pub(crate) fn normalize_windows_portable_dir_for_cli(dir: &str) -> Option<String> {
+    let trimmed = dir.trim().trim_matches('"');
+    if trimmed.is_empty() {
+        return None;
+    }
+    let stripped = trimmed.trim_end_matches(['\\', '/']);
+    if stripped.is_empty() {
+        return None;
+    }
+    // Preserve drive roots such as `E:\` as `E:/` so a trailing backslash never
+    // escapes the closing quote in Windows CommandLineToArgvW / sc.exe parsing.
+    if stripped.len() == 2 && stripped.as_bytes()[1] == b':' {
+        Some(format!("{stripped}/"))
+    } else {
+        Some(stripped.to_owned())
+    }
+}
+
+#[allow(dead_code)]
+pub(crate) fn build_windows_server_command(exe: &str, portable_dir: Option<&str>) -> String {
+    if let Some(dir) = portable_dir.and_then(normalize_windows_portable_dir_for_cli) {
+        format!(
+            "\"{exe}\" --server \"{}{dir}\"",
+            crate::common::PORTABLE_DIR_ARG_PREFIX
+        )
+    } else {
+        format!("\"{exe}\" --server")
+    }
+}
+
+#[allow(dead_code)]
+pub(crate) fn build_windows_service_sc_binpath(exe: &str, portable_dir: Option<&str>) -> String {
+    if let Some(dir) = portable_dir.and_then(normalize_windows_portable_dir_for_cli) {
+        format!(
+            "\\\"{exe}\\\" --service \\\"{}{dir}\\\"",
+            crate::common::PORTABLE_DIR_ARG_PREFIX
+        )
+    } else {
+        format!("\\\"{exe}\\\" --service")
+    }
+}
 
 lazy_static::lazy_static! {
     static ref INSTALLING_SERVICE: Arc<Mutex<bool>>= Default::default();
@@ -197,6 +378,108 @@ pub fn get_pids_of_process_with_first_arg<S1: AsRef<str>, S2: AsRef<str>>(
             })
             .map(|(&pid, _)| pid)
             .collect()
+    }
+}
+
+#[cfg(test)]
+mod windows_service_helper_tests {
+    use super::*;
+
+    #[test]
+    fn extract_windows_service_exe_handles_quoted_and_unquoted_binpaths() {
+        assert_eq!(
+            extract_windows_service_exe_path(
+                r#""C:\Program Files\RustDeskLAN\rustdesk-lan.exe" --service"#
+            ),
+            r"C:\Program Files\RustDeskLAN\rustdesk-lan.exe"
+        );
+        assert_eq!(
+            extract_windows_service_exe_path(
+                r#""E:\My Tools\rustdesk-lan.exe" --service "--portable-dir=E:\My Tools""#
+            ),
+            r"E:\My Tools\rustdesk-lan.exe"
+        );
+        assert_eq!(
+            extract_windows_service_exe_path(r"C:\Tools\rustdesk-lan.exe --service"),
+            r"C:\Tools\rustdesk-lan.exe"
+        );
+    }
+
+    #[test]
+    fn resolve_windows_installed_exe_prefers_rustdesk_lan_exe_with_fallback() {
+        // Default for RustDeskLAN is rustdesk-lan.exe even before files exist.
+        assert_eq!(
+            resolve_windows_installed_exe_in_dir(
+                r"C:\Program Files\RustDeskLAN",
+                "RustDeskLAN",
+                |_| false
+            ),
+            r"C:\Program Files\RustDeskLAN\rustdesk-lan.exe"
+        );
+        // Falls back to RustDeskLAN.exe if only legacy name exists.
+        assert_eq!(
+            resolve_windows_installed_exe_in_dir(
+                r"C:\Program Files\RustDeskLAN",
+                "RustDeskLAN",
+                |p| p.ends_with("RustDeskLAN.exe")
+            ),
+            r"C:\Program Files\RustDeskLAN\RustDeskLAN.exe"
+        );
+        // Official RustDesk stays RustDesk.exe.
+        assert_eq!(
+            resolve_windows_installed_exe_in_dir(
+                r"C:\Program Files\RustDesk",
+                "RustDesk",
+                |_| false
+            ),
+            r"C:\Program Files\RustDesk\RustDesk.exe"
+        );
+    }
+
+    #[test]
+    fn windows_command_builders_quote_portable_dir_safely() {
+        assert_eq!(
+            build_windows_server_command(r"C:\Program Files\RustDeskLAN\rustdesk-lan.exe", None),
+            r#""C:\Program Files\RustDeskLAN\rustdesk-lan.exe" --server"#
+        );
+        assert_eq!(
+            build_windows_server_command(
+                r"C:\Users\me\AppData\Local\rustdesk-lan\rustdesk-lan.exe",
+                Some(r"E:\USB Tools\rustdesk-lan\")
+            ),
+            r#""C:\Users\me\AppData\Local\rustdesk-lan\rustdesk-lan.exe" --server "--portable-dir=E:\USB Tools\rustdesk-lan""#
+        );
+        // Drive root avoids trailing backslash before closing quote.
+        assert_eq!(
+            build_windows_service_sc_binpath(
+                r"C:\Users\me\AppData\Local\rustdesk-lan\rustdesk-lan.exe",
+                Some(r"E:\")
+            ),
+            r#"\"C:\Users\me\AppData\Local\rustdesk-lan\rustdesk-lan.exe\" --service \"--portable-dir=E:/\""#
+        );
+        assert_eq!(
+            windows_exe_file_name_from_path(
+                r"C:\Program Files\RustDeskLAN\rustdesk-lan.exe",
+                "RustDeskLAN"
+            ),
+            "rustdesk-lan.exe"
+        );
+        assert_eq!(
+            normalize_windows_path_for_compare(r"\\?\C:\Program Files\RustDeskLAN\rustdesk-lan.exe"),
+            normalize_windows_path_for_compare(r"c:/program files/rustdesklan/rustdesk-lan.exe")
+        );
+    }
+
+    #[test]
+    fn windows_service_status_json_has_expected_fields() {
+        let json = get_windows_service_status_json();
+        let parsed: serde_json::Value = serde_json::from_str(&json).expect("valid json");
+        assert!(parsed.get("installed").is_some());
+        assert!(parsed.get("running").is_some());
+        assert!(parsed.get("is_system_session").is_some());
+        assert!(parsed.get("sas_enabled").is_some());
+        assert!(parsed.get("service_name").is_some());
+        assert!(parsed.get("error").is_some());
     }
 }
 

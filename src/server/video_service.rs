@@ -72,6 +72,56 @@ const DXGI_RECOVERY_LIMIT: usize = 3;
 const DXGI_RECOVERY_WINDOW: Duration = Duration::from_secs(10);
 #[cfg(windows)]
 const DXGI_RECOVERY_FRAME_GRACE: Duration = Duration::from_secs(2);
+#[cfg(any(windows, test))]
+const DXGI_INITIAL_FALLBACK_DELAY: Duration = Duration::from_millis(250);
+#[cfg(any(windows, test))]
+const DXGI_INITIAL_FALLBACK_MIN_TICKS: u32 = 4;
+
+/// Gates the initial DXGI -> GDI fallback when `AcquireNextFrame` only returns
+/// `WouldBlock` (e.g., static desktop right after Windows lock/unlock).
+/// Requiring both `DXGI_INITIAL_FALLBACK_MIN_TICKS` polls and
+/// `DXGI_INITIAL_FALLBACK_DELAY` elapsed prevents 60/120/144 FPS loops from
+/// flipping prematurely from DXGI/VRAM to slower CPU GDI in ~28-67ms.
+#[cfg(any(windows, test))]
+struct DxgiInitialFallback {
+    pending: bool,
+    first_would_block_at: Option<Instant>,
+    would_block_ticks: u32,
+}
+
+#[cfg(any(windows, test))]
+impl DxgiInitialFallback {
+    fn new() -> Self {
+        Self {
+            pending: true,
+            first_would_block_at: None,
+            would_block_ticks: 0,
+        }
+    }
+
+    fn on_frame(&mut self) -> bool {
+        let was_pending = self.pending;
+        self.pending = false;
+        self.first_would_block_at = None;
+        was_pending
+    }
+
+    fn on_would_block(&mut self, now: Instant) -> bool {
+        if !self.pending {
+            return false;
+        }
+        let started = *self.first_would_block_at.get_or_insert(now);
+        self.would_block_ticks = self.would_block_ticks.saturating_add(1);
+        if self.would_block_ticks >= DXGI_INITIAL_FALLBACK_MIN_TICKS
+            && now.duration_since(started) >= DXGI_INITIAL_FALLBACK_DELAY
+        {
+            self.pending = false;
+            true
+        } else {
+            false
+        }
+    }
+}
 
 #[cfg(windows)]
 struct DxgiRecoveryState {
@@ -804,7 +854,7 @@ fn run(vs: VideoService) -> ResultType<()> {
     let mut pacer = FramePacer::new(start);
     let mut last_check_displays = time::Instant::now();
     #[cfg(windows)]
-    let mut try_gdi = 1;
+    let mut initial_gdi_fallback = DxgiInitialFallback::new();
     #[cfg(windows)]
     log::info!("gdi: {}", c.is_gdi());
     #[cfg(windows)]
@@ -976,11 +1026,12 @@ fn run(vs: VideoService) -> ResultType<()> {
                 }
                 #[cfg(windows)]
                 {
+                    let first_ok = initial_gdi_fallback.on_frame();
                     #[cfg(feature = "vram")]
-                    if try_gdi == 1 && !c.is_gdi() {
+                    if first_ok && !c.is_gdi() {
                         VRamEncoder::set_fallback_gdi(sp.name(), false);
                     }
-                    try_gdi = 0;
+                    let _ = first_ok;
                 }
                 Ok(())
             }
@@ -994,13 +1045,12 @@ fn run(vs: VideoService) -> ResultType<()> {
                     .map(|started| started.elapsed() >= DXGI_RECOVERY_FRAME_GRACE)
                     .unwrap_or(true)
                 {
-                    if try_gdi > 0 && !c.is_gdi() {
-                        if try_gdi > 3 {
-                            c.set_gdi();
-                            try_gdi = 0;
-                            log::info!("No image, fall back to gdi");
-                        }
-                        try_gdi += 1;
+                    if !c.is_gdi() && initial_gdi_fallback.on_would_block(Instant::now()) {
+                        c.set_gdi();
+                        log::info!(
+                            "No image after {:?}, fall back to gdi",
+                            DXGI_INITIAL_FALLBACK_DELAY
+                        );
                     }
                 }
                 #[cfg(target_os = "linux")]
@@ -1607,7 +1657,10 @@ fn handle_screenshot(screenshot: Screenshot, msg: String, w: usize, h: usize, da
 
 #[cfg(test)]
 mod tests {
-    use super::{refresh_allowed, FramePacer};
+    use super::{
+        refresh_allowed, DxgiInitialFallback, FramePacer, DXGI_INITIAL_FALLBACK_DELAY,
+        DXGI_INITIAL_FALLBACK_MIN_TICKS,
+    };
     use std::time::{Duration, Instant};
 
     #[test]
@@ -1642,5 +1695,44 @@ mod tests {
         assert_eq!(pacer.advance(stalled_at, spf_144), Duration::ZERO);
         let after_stall = pacer.advance(stalled_at + Duration::from_millis(1), spf_144);
         assert_eq!(after_stall, spf_144 - Duration::from_millis(1));
+    }
+
+    #[test]
+    fn dxgi_initial_fallback_waits_for_elapsed_delay_at_high_fps() {
+        let base = Instant::now();
+        let mut fallback = DxgiInitialFallback::new();
+
+        // At 144 FPS (~7ms/tick), 30 consecutive WouldBlock ticks (< 250ms) must NOT
+        // prematurely flip from DXGI/VRAM to slower CPU GDI.
+        for i in 0..30 {
+            let t = base + Duration::from_millis(i * 7);
+            assert!(
+                !fallback.on_would_block(t),
+                "unexpected GDI fallback at tick {i} ({}ms)",
+                i * 7
+            );
+        }
+
+        // Once >= 250ms and >= 4 ticks have elapsed with no frame, fallback triggers once.
+        assert!(fallback.on_would_block(base + DXGI_INITIAL_FALLBACK_DELAY));
+        // Subsequent WouldBlock ticks do not re-trigger fallback.
+        assert!(!fallback.on_would_block(base + Duration::from_secs(1)));
+        assert!(!fallback.on_frame());
+    }
+
+    #[test]
+    fn dxgi_initial_fallback_requires_min_ticks_and_disarms_on_first_frame() {
+        let base = Instant::now();
+        let mut fallback = DxgiInitialFallback::new();
+
+        // Even if >= 250ms elapses in fewer than DXGI_INITIAL_FALLBACK_MIN_TICKS polls,
+        // wait until the minimum poll count is also reached.
+        for i in 0..(DXGI_INITIAL_FALLBACK_MIN_TICKS - 1) {
+            assert!(!fallback.on_would_block(base + Duration::from_millis(200 * i as u64)));
+        }
+        // First DXGI frame arriving before fallback disarms GDI fallback permanently.
+        assert!(fallback.on_frame());
+        assert!(!fallback.on_frame());
+        assert!(!fallback.on_would_block(base + Duration::from_secs(5)));
     }
 }

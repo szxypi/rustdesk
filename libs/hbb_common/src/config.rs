@@ -2533,6 +2533,7 @@ impl UserDefaultConfig {
     #[inline]
     fn store(&self) {
         Config::store_(self, "_default");
+        *USER_DEFAULT_CONFIG.write().unwrap() = (self.clone(), Instant::now());
     }
 
     pub fn get(&self, key: &str) -> String {
@@ -3897,5 +3898,51 @@ mod tests {
             UserDefaultConfig::default().get(keys::OPTION_KEYBOARD_MODE),
             "map"
         );
+    }
+
+    #[test]
+    fn custom_fps_144_roundtrips_in_user_default_global_and_peer_config() {
+        let _guard = CONFIG_STATE_TEST_LOCK.lock().unwrap();
+        let prev_app_dir = APP_DIR.read().unwrap().clone();
+        let test_dir = std::env::temp_dir().join(format!(
+            "rustdesk_lan_fps144_test_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&test_dir);
+        fs::create_dir_all(&test_dir).unwrap();
+        *APP_DIR.write().unwrap() = test_dir.to_string_lossy().into_owned();
+        *USER_DEFAULT_CONFIG.write().unwrap() = (UserDefaultConfig::default(), Instant::now());
+
+        // Default FPS is 60, and out-of-range values fall back to 60 (never 30).
+        let mut defaults = UserDefaultConfig::default();
+        assert_eq!(defaults.get(keys::OPTION_CUSTOM_FPS), "60");
+        defaults.set(keys::OPTION_CUSTOM_FPS.into(), "145".into());
+        assert_eq!(defaults.get(keys::OPTION_CUSTOM_FPS), "60");
+
+        // Setting 144 in UserDefaultConfig round-trips through load(), read(), and PeerConfig::default().
+        defaults.set(keys::OPTION_CUSTOM_FPS.into(), "144".into());
+        assert_eq!(defaults.get(keys::OPTION_CUSTOM_FPS), "144");
+        assert_eq!(
+            UserDefaultConfig::load().get(keys::OPTION_CUSTOM_FPS),
+            "144"
+        );
+        assert_eq!(UserDefaultConfig::read(keys::OPTION_CUSTOM_FPS), "144");
+        let peer_defaults = PeerConfig::default();
+        assert_eq!(
+            peer_defaults
+                .options
+                .get(keys::OPTION_CUSTOM_FPS)
+                .map(String::as_str),
+            Some("144")
+        );
+
+        // Global Config option also round-trips 144 cleanly.
+        Config::set_option(keys::OPTION_CUSTOM_FPS.into(), "144".into());
+        assert_eq!(Config::get_option(keys::OPTION_CUSTOM_FPS), "144");
+
+        // Restore global test state.
+        *APP_DIR.write().unwrap() = prev_app_dir;
+        *USER_DEFAULT_CONFIG.write().unwrap() = (UserDefaultConfig::default(), Instant::now());
+        let _ = fs::remove_dir_all(&test_dir);
     }
 }

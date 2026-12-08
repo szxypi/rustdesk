@@ -4146,7 +4146,7 @@ impl Connection<'_> {
             return Some("No active console user logged on, please connect and logon first.");
         }
 
-        if crate::platform::is_installed() {
+        if crate::platform::is_installed() || crate::platform::is_root() {
             return self.handle_installed_user();
         }
 
@@ -4689,7 +4689,10 @@ impl Connection<'_> {
             err = "No permission".to_string();
         } else {
             err = "No need to elevate".to_string();
-            if !crate::platform::is_installed() && !portable_client::running() {
+            if !crate::platform::is_installed()
+                && !crate::platform::is_root()
+                && !portable_client::running()
+            {
                 err = portable_client::start_portable_service(para)
                     .err()
                     .map_or("".to_string(), |e| e.to_string());
@@ -5747,7 +5750,11 @@ impl Connection<'_> {
 
     #[cfg(windows)]
     fn portable_check(&mut self) {
-        if self.portable.is_installed || !self.is_remote() || !self.keyboard {
+        if self.portable.is_installed
+            || crate::platform::is_root()
+            || !self.is_remote()
+            || !self.keyboard
+        {
             return;
         }
         let running = portable_client::running();
@@ -5765,30 +5772,30 @@ impl Connection<'_> {
                 msg.set_misc(misc);
                 self.inner.send(msg.into());
             }
-            let uac = crate::video_service::IS_UAC_RUNNING.lock().unwrap().clone();
-            if p.last_uac != uac {
-                p.last_uac = uac;
-                if !uac || !running {
-                    let mut misc = Misc::new();
-                    misc.set_uac(uac);
-                    let mut msg = Message::new();
-                    msg.set_misc(misc);
-                    self.inner.send(msg.into());
-                }
+            let uac = crate::video_service::IS_UAC_RUNNING.lock().unwrap().clone()
+                || crate::platform::is_locked()
+                || crate::platform::is_prelogin();
+            let blocked = uac && !running;
+            if p.last_uac != blocked {
+                p.last_uac = blocked;
+                let mut misc = Misc::new();
+                misc.set_uac(blocked);
+                let mut msg = Message::new();
+                msg.set_misc(misc);
+                self.inner.send(msg.into());
             }
             let foreground_window_elevated = crate::video_service::IS_FOREGROUND_WINDOW_ELEVATED
                 .lock()
                 .unwrap()
                 .clone();
-            if p.last_foreground_window_elevated != foreground_window_elevated {
-                p.last_foreground_window_elevated = foreground_window_elevated;
-                if !foreground_window_elevated || !running {
-                    let mut misc = Misc::new();
-                    misc.set_foreground_window_elevated(foreground_window_elevated);
-                    let mut msg = Message::new();
-                    msg.set_misc(misc);
-                    self.inner.send(msg.into());
-                }
+            let elevated_blocked = foreground_window_elevated && !running;
+            if p.last_foreground_window_elevated != elevated_blocked {
+                p.last_foreground_window_elevated = elevated_blocked;
+                let mut misc = Misc::new();
+                misc.set_foreground_window_elevated(elevated_blocked);
+                let mut msg = Message::new();
+                msg.set_misc(misc);
+                self.inner.send(msg.into());
             }
         }
     }
@@ -6827,7 +6834,7 @@ pub struct PortableState {
 impl Default for PortableState {
     fn default() -> Self {
         Self {
-            is_installed: crate::platform::is_installed(),
+            is_installed: crate::platform::is_installed() || crate::platform::is_root(),
             last_uac: Default::default(),
             last_foreground_window_elevated: Default::default(),
             last_running: Default::default(),

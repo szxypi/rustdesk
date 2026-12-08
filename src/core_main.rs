@@ -92,6 +92,8 @@ pub fn core_main() -> Option<CoreMainAction> {
                 _is_quick_support = true;
             } else if arg == "--no-server" {
                 no_server = true;
+            } else if arg.starts_with(crate::common::PORTABLE_DIR_ARG_PREFIX) {
+                // Already consumed by common::init_portable_config_dir().
             } else {
                 args.push(arg);
             }
@@ -107,7 +109,8 @@ pub fn core_main() -> Option<CoreMainAction> {
         // We can assume that self service running means the server is also running on Windows.
         #[cfg(target_os = "windows")]
         let should_check_start_tray = crate::platform::is_self_service_running()
-            && crate::platform::is_cur_exe_the_installed();
+            && (crate::platform::is_cur_exe_the_installed()
+                || crate::platform::is_cur_exe_the_service());
         if should_check_start_tray && !crate::check_process("--tray", true) {
             #[cfg(target_os = "linux")]
             hbb_common::allow_err!(crate::platform::check_autostart_config());
@@ -165,6 +168,8 @@ pub fn core_main() -> Option<CoreMainAction> {
     #[cfg(windows)]
     {
         _is_quick_support |= !crate::platform::is_installed()
+            && !crate::platform::is_root()
+            && !crate::platform::is_self_service_running()
             && args.is_empty()
             && (is_quick_support_exe(&arg_exe)
                 || config::LocalConfig::get_option("pre-elevate-service") == "Y"
@@ -194,6 +199,8 @@ pub fn core_main() -> Option<CoreMainAction> {
 
     #[cfg(windows)]
     if !crate::platform::is_installed()
+        && !crate::platform::is_root()
+        && !crate::platform::is_self_service_running()
         && args.is_empty()
         && _is_quick_support
         && !_is_elevate

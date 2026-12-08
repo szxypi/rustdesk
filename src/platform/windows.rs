@@ -818,10 +818,11 @@ async fn launch_server(session_id: DWORD, close_first: bool) -> ResultType<HANDL
         // in case started some elsewhere
         send_close_async("").await.ok();
     }
-    let cmd = format!(
-        "\"{}\" --server",
-        std::env::current_exe()?.to_str().unwrap_or("")
-    );
+    let exe = std::env::current_exe()?;
+    let exe_str = exe.to_str().unwrap_or("");
+    let portable_dir = crate::common::current_portable_root_dir()
+        .map(|dir| dir.to_string_lossy().into_owned());
+    let cmd = super::build_windows_server_command(exe_str, portable_dir.as_deref());
     launch_privileged_process(session_id, &cmd)
 }
 
@@ -1334,7 +1335,7 @@ pub fn lock_screen() {
     }
 }
 
-const IS1: &str = "{54E86BC2-6C85-41F3-A9EB-1A94AC9B1F93}_is1";
+const IS1: &str = "{9C7B4A2E-8F1D-4E63-A5B2-7D3E8F1C4A90}_is1";
 
 fn get_subkey(name: &str, wow: bool) -> String {
     let tmp = format!(
@@ -1504,7 +1505,9 @@ fn get_install_info_with_subkey(subkey: String) -> (String, String, String, Stri
         "%ProgramData%\\Microsoft\\Windows\\Start Menu\\Programs\\{}",
         crate::get_app_name()
     );
-    let exe = format!("{}\\{}.exe", path, crate::get_app_name());
+    let exe = super::resolve_windows_installed_exe_in_dir(&path, &crate::get_app_name(), |p| {
+        std::path::Path::new(p).exists()
+    });
     (subkey, path, start_menu, exe)
 }
 
@@ -3373,6 +3376,12 @@ pub fn try_lock_tray_single_instance() -> bool {
 /// Successful removal exits this process instead of returning.
 pub fn uninstall_service(show_new_window: bool, _: bool) -> bool {
     log::info!("Uninstalling service...");
+    if !is_installed() {
+        if let Err(err) = uninstall_current_exe_service_impl() {
+            log::error!("Failed to uninstall current-exe service: {err}");
+        }
+        return true;
+    }
     if is_self_service_running() {
         // UI/tray/CLI callers are synchronous. Refresh the file before killing its source.
         let result = tokio::runtime::Builder::new_current_thread()
@@ -3400,6 +3409,7 @@ pub fn uninstall_service(show_new_window: bool, _: bool) -> bool {
             return true;
         }
     };
+    let exe_name = super::windows_exe_file_name_from_path(&exe, &crate::get_app_name());
     Config::set_option("stop-service".into(), "Y".into());
     let cmds = format!(
         "
@@ -3407,7 +3417,7 @@ pub fn uninstall_service(show_new_window: bool, _: bool) -> bool {
     {remove_service}
     if exist \"%PROGRAMDATA%\\Microsoft\\Windows\\Start Menu\\Programs\\Startup\\{app_name} Tray.lnk\" del /f /q \"%PROGRAMDATA%\\Microsoft\\Windows\\Start Menu\\Programs\\Startup\\{app_name} Tray.lnk\"
     taskkill /F /IM {broker_exe}
-    taskkill /F /IM {app_name}.exe{filter}
+    taskkill /F /IM {exe_name}{filter}
     ",
         app_name = crate::get_app_name(),
         broker_exe = WIN_TOPMOST_INJECTED_PROCESS_EXE,
@@ -3438,11 +3448,12 @@ fn get_install_service_commands(path: &str, exe: &str) -> ResultType<InstallComm
     }
     let (tray_shortcut_commands, tray_shortcut_file) =
         staged_tray_shortcut_commands(&app_name, exe, shortcut_icon_location.as_deref())?;
+    let exe_name = super::windows_exe_file_name_from_path(exe, &app_name);
     let filter = format!(" /FI \"PID ne {}\"", get_current_pid());
     let script = format!(
         "
 chcp 65001
-taskkill /F /IM {app_name}.exe{filter}
+taskkill /F /IM {exe_name}{filter}
 {tray_shortcut_commands}
 copy /Y \"%RUSTDESK_OUTPUT_DIR%\\{app_name} Tray.lnk\" \"%PROGRAMDATA%\\Microsoft\\Windows\\Start Menu\\Programs\\Startup\\\"
 {import_config}
@@ -3458,6 +3469,12 @@ copy /Y \"%RUSTDESK_OUTPUT_DIR%\\{app_name} Tray.lnk\" \"%PROGRAMDATA%\\Microsof
 }
 
 pub fn install_service() -> bool {
+    if !is_installed() {
+        if let Err(err) = install_current_exe_service_impl() {
+            log::error!("Failed to install current-exe service: {err}");
+        }
+        return true;
+    }
     let Some(_installing) = crate::platform::InstallingService::try_new() else {
         log::trace!("Service installation is already in progress");
         return true;
@@ -4359,10 +4376,210 @@ pub fn is_x64() -> bool {
     unsafe { sys_info.u.s().wProcessorArchitecture == PROCESSOR_ARCHITECTURE_AMD64 }
 }
 
+fn relaunch_exe_after_service_change(exe: &str, start_tray: bool) {
+    log::debug!("Spawn new window for {}", exe);
+    let relaunch_cmd = format!("ping -n 3 127.0.0.1 > nul & \"{}\"", exe);
+    allow_err!(std::process::Command::new("cmd")
+        .args(&["/c", &relaunch_cmd])
+        .creation_flags(winapi::um::winbase::CREATE_NO_WINDOW)
+        .spawn());
+    if start_tray {
+        allow_err!(std::process::Command::new(exe).arg("--tray").spawn());
+    }
+    std::thread::sleep(std::time::Duration::from_millis(300));
+}
+
+pub(super) fn query_windows_service_status() -> super::WindowsServiceStatus {
+    let service_name = crate::get_app_name();
+    let current_exe = std::env::current_exe()
+        .ok()
+        .map(|p| p.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let mut status = super::WindowsServiceStatus {
+        supported: true,
+        installed: false,
+        running: false,
+        is_system_session: is_root(),
+        sas_enabled: is_root(),
+        is_app_installed: is_installed(),
+        matches_current_exe: false,
+        service_name: service_name.clone(),
+        service_exe: String::new(),
+        error: String::new(),
+    };
+    let manager = match ServiceManager::local_computer(None::<&str>, ServiceManagerAccess::CONNECT) {
+        Ok(m) => m,
+        Err(err) => {
+            status.error = format!("{err}");
+            return status;
+        }
+    };
+    let service = match manager.open_service(
+        &service_name,
+        ServiceAccess::QUERY_STATUS | ServiceAccess::QUERY_CONFIG,
+    ) {
+        Ok(s) => s,
+        Err(windows_service::Error::Winapi(err))
+            if err.raw_os_error() == Some(ERROR_SERVICE_DOES_NOT_EXIST.0 as i32) =>
+        {
+            return status;
+        }
+        Err(err) => {
+            status.error = format!("{err}");
+            return status;
+        }
+    };
+    status.installed = true;
+    if let Ok(svc_status) = service.query_status() {
+        status.running = svc_status.current_state == ServiceState::Running;
+    } else {
+        status.running = is_self_service_running();
+    }
+    if let Ok(cfg) = service.query_config() {
+        let bin_path = cfg.executable_path.to_string_lossy();
+        let exe_path = super::extract_windows_service_exe_path(&bin_path);
+        status.matches_current_exe = !current_exe.is_empty()
+            && !exe_path.is_empty()
+            && super::normalize_windows_path_for_compare(&exe_path)
+                == super::normalize_windows_path_for_compare(&current_exe);
+        status.service_exe = exe_path;
+    }
+    status.is_system_session = is_root() || status.running;
+    status.sas_enabled = status.is_system_session;
+    status
+}
+
+pub fn is_cur_exe_the_service() -> bool {
+    let status = query_windows_service_status();
+    status.installed && status.matches_current_exe
+}
+
+pub(super) fn install_current_exe_service_impl() -> ResultType<()> {
+    let Some(_installing) = crate::platform::InstallingService::try_new() else {
+        bail!("Service installation is already in progress");
+    };
+    let app_name = crate::get_app_name();
+    let exe_path = std::env::current_exe()?;
+    let exe = exe_path
+        .to_str()
+        .ok_or_else(|| anyhow!("Current executable path is not valid Unicode"))?
+        .to_owned();
+    validate_install_value(&exe)?;
+
+    let portable_dir = crate::common::current_portable_root_dir()
+        .map(|dir| {
+            dir.to_str()
+                .map(str::to_owned)
+                .ok_or_else(|| anyhow!("Portable directory path is not valid Unicode"))
+        })
+        .transpose()?;
+    if let Some(ref dir) = portable_dir {
+        validate_install_value(dir)?;
+    }
+
+    let exe_escaped = escape_nested_cmd_ampersands(&exe);
+    let portable_dir_escaped = portable_dir.as_deref().map(escape_nested_cmd_ampersands);
+    let sc_binpath =
+        super::build_windows_service_sc_binpath(&exe_escaped, portable_dir_escaped.as_deref());
+    let exe_name = super::windows_exe_file_name_from_path(&exe, &app_name);
+    let filter = format!(" /FI \"PID ne {}\"", get_current_pid());
+    let display_name = if app_name.eq_ignore_ascii_case(crate::common::LAN_APP_NAME) {
+        "RustDesk LAN Service".to_owned()
+    } else {
+        format!("{app_name} Service")
+    };
+
+    let previous_stop_service = Config::get_option("stop-service");
+    Config::set_option("stop-service".into(), "".into());
+    crate::ipc::EXIT_RECV_CLOSE.store(false, Ordering::Relaxed);
+
+    let cmds = format!(
+        "
+chcp 65001
+sc stop {app_name} > nul 2>&1
+ping -n 2 127.0.0.1 > nul
+taskkill /F /IM {exe_name}{filter} > nul 2>&1
+reg add \"HKLM\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Policies\\System\" /v SoftwareSASGeneration /t REG_DWORD /d 3 /f > nul 2>&1
+sc query {app_name} > nul 2>&1
+if errorlevel 1 goto :lan_svc_create
+sc config {app_name} binpath= \"{sc_binpath}\" start= auto DisplayName= \"{display_name}\" || exit /b 1
+goto :lan_svc_start
+:lan_svc_create
+sc create {app_name} binpath= \"{sc_binpath}\" start= auto DisplayName= \"{display_name}\" || exit /b 1
+:lan_svc_start
+sc start {app_name} || exit /b 1
+"
+    );
+
+    if let Err(err) = run_cmds(cmds, false, "install_service") {
+        Config::set_option("stop-service".into(), previous_stop_service);
+        crate::ipc::EXIT_RECV_CLOSE.store(true, Ordering::Relaxed);
+        return Err(err);
+    }
+
+    relaunch_exe_after_service_change(&exe, true);
+    std::process::exit(0);
+}
+
+pub(super) fn uninstall_current_exe_service_impl() -> ResultType<()> {
+    let app_name = crate::get_app_name();
+    let exe_path = std::env::current_exe()?;
+    let exe = exe_path
+        .to_str()
+        .ok_or_else(|| anyhow!("Current executable path is not valid Unicode"))?
+        .to_owned();
+    let exe_name = super::windows_exe_file_name_from_path(&exe, &app_name);
+
+    if is_self_service_running() {
+        let result = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .map_err(hbb_common::anyhow::Error::from)
+            .and_then(|runtime| {
+                runtime.block_on(crate::trusted_devices::config::refresh_from_server())
+            });
+        if let Err(error) = result {
+            log::warn!("Failed to synchronize configuration before service removal: {error:#}");
+        }
+    }
+
+    let previous_stop_service = Config::get_option("stop-service");
+    Config::set_option("stop-service".into(), "Y".into());
+    let filter = format!(" /FI \"PID ne {}\"", get_current_pid());
+    let cmds = format!(
+        "
+chcp 65001
+sc stop {app_name} > nul 2>&1
+ping -n 2 127.0.0.1 > nul
+sc delete {app_name} > nul 2>&1
+if exist \"%PROGRAMDATA%\\Microsoft\\Windows\\Start Menu\\Programs\\Startup\\{app_name} Tray.lnk\" del /f /q \"%PROGRAMDATA%\\Microsoft\\Windows\\Start Menu\\Programs\\Startup\\{app_name} Tray.lnk\"
+taskkill /F /IM {broker_exe} > nul 2>&1
+taskkill /F /IM {exe_name}{filter} > nul 2>&1
+",
+        broker_exe = WIN_TOPMOST_INJECTED_PROCESS_EXE,
+    );
+
+    if let Err(err) = run_cmds(cmds, false, "uninstall_service") {
+        Config::set_option("stop-service".into(), previous_stop_service);
+        return Err(err);
+    }
+
+    relaunch_exe_after_service_change(&exe, false);
+    std::process::exit(0);
+}
+
 pub fn try_kill_rustdesk_main_window_process() -> ResultType<()> {
     // Kill rustdesk.exe without extra arg, should only be called by --server
     // We can find the exact process which occupies the ipc, see more from https://github.com/winsiderss/systeminformer
     let app_name = crate::get_app_name().to_lowercase();
+    let cur_exe_name = std::env::current_exe()
+        .ok()
+        .and_then(|p| p.file_name().map(|n| n.to_string_lossy().to_lowercase()))
+        .unwrap_or_default();
+    let cur_exe_stem = cur_exe_name
+        .strip_suffix(".exe")
+        .unwrap_or(&cur_exe_name)
+        .to_owned();
     log::info!("try kill main window process");
     use hbb_common::sysinfo::System;
     let mut sys = System::new();
@@ -4372,13 +4589,17 @@ pub fn try_kill_rustdesk_main_window_process() -> ResultType<()> {
         .map(|x| x.user_id())
         .unwrap_or_default();
     let my_pid = std::process::id();
-    if app_name.is_empty() {
+    if app_name.is_empty() && cur_exe_name.is_empty() {
         bail!("app name is empty");
     }
     for (_, p) in sys.processes().iter() {
         let p_name = p.name().to_lowercase();
-        // name equal
-        if !(p_name == app_name || p_name == app_name.clone() + ".exe") {
+        // name equal (match both current binary name e.g. rustdesk-lan.exe and app_name.exe)
+        let matches_app = !app_name.is_empty()
+            && (p_name == app_name || p_name == format!("{app_name}.exe"));
+        let matches_cur_exe = !cur_exe_name.is_empty()
+            && (p_name == cur_exe_name || (!cur_exe_stem.is_empty() && p_name == cur_exe_stem));
+        if !(matches_app || matches_cur_exe) {
             continue;
         }
         // arg more than 1

@@ -48,6 +48,7 @@ pub type NotifyMessageBox = fn(String, String, String, String) -> dyn Future<Out
 pub const PORTABLE_APPNAME_RUNTIME_ENV_KEY: &str = "RUSTDESK_APPNAME";
 // directory containing the portable executable (config stored under `<dir>/config`)
 pub const PORTABLE_DIR_ENV_KEY: &str = "RUSTDESK_LAN_PORTABLE_DIR";
+pub const PORTABLE_DIR_ARG_PREFIX: &str = "--portable-dir=";
 
 pub const PLATFORM_WINDOWS: &str = "Windows";
 pub const PLATFORM_LINUX: &str = "Linux";
@@ -181,6 +182,22 @@ fn ensure_dir_writable(dir: &std::path::Path) -> bool {
     }
 }
 
+pub fn portable_dir_from_args<I, S>(args: I) -> Option<String>
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<str>,
+{
+    for arg in args {
+        if let Some(value) = arg.as_ref().strip_prefix(PORTABLE_DIR_ARG_PREFIX) {
+            let trimmed = value.trim().trim_matches('"');
+            if !trimmed.is_empty() {
+                return Some(trimmed.to_owned());
+            }
+        }
+    }
+    None
+}
+
 fn resolve_portable_root_dir(
     env_portable_dir: Option<&str>,
     exe_path: Option<&std::path::Path>,
@@ -195,10 +212,15 @@ fn resolve_portable_root_dir(
     Some(exe_dir.to_path_buf())
 }
 
-pub fn init_portable_config_dir() {
-    let env_dir = std::env::var(PORTABLE_DIR_ENV_KEY).ok();
+pub fn current_portable_root_dir() -> Option<std::path::PathBuf> {
+    let explicit_dir = portable_dir_from_args(std::env::args())
+        .or_else(|| std::env::var(PORTABLE_DIR_ENV_KEY).ok());
     let exe_path = std::env::current_exe().ok();
-    let Some(root_dir) = resolve_portable_root_dir(env_dir.as_deref(), exe_path.as_deref()) else {
+    resolve_portable_root_dir(explicit_dir.as_deref(), exe_path.as_deref())
+}
+
+pub fn init_portable_config_dir() {
+    let Some(root_dir) = current_portable_root_dir() else {
         return;
     };
     let config_dir = root_dir.join("config");
@@ -3263,6 +3285,24 @@ mod tests {
     #[test]
     fn test_portable_config_dir_resolution_and_writability() {
         use std::path::{Path, PathBuf};
+
+        // CLI --portable-dir= argument parsing handles spaces, quotes, and empty values.
+        assert_eq!(
+            portable_dir_from_args([
+                "rustdesk-lan.exe",
+                "--service",
+                "--portable-dir=E:\\My Tools\\rustdesk-lan"
+            ]),
+            Some(r"E:\My Tools\rustdesk-lan".to_owned())
+        );
+        assert_eq!(
+            portable_dir_from_args(["rustdesk-lan.exe", "--portable-dir=\"D:\\USB\""]),
+            Some(r"D:\USB".to_owned())
+        );
+        assert_eq!(
+            portable_dir_from_args(["rustdesk-lan.exe", "--portable-dir=   "]),
+            None
+        );
 
         // Explicit env var wins over executable path (e.g. Windows self-extracting USB exe).
         assert_eq!(

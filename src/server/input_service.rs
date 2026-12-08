@@ -2548,8 +2548,18 @@ async fn lock_screen_2() {
 #[tokio::main(flavor = "current_thread")]
 async fn send_sas() -> ResultType<()> {
     if crate::platform::is_physical_console_session().unwrap_or(true) {
-        let mut stream = crate::ipc::connect(1000, crate::POSTFIX_SERVICE).await?;
-        timeout(1000, stream.send(&crate::ipc::Data::SAS)).await??;
+        match crate::ipc::connect(1000, crate::POSTFIX_SERVICE).await {
+            Ok(mut stream) => {
+                timeout(1000, stream.send(&crate::ipc::Data::SAS)).await??;
+            }
+            Err(err) => {
+                if crate::platform::is_root() {
+                    crate::platform::send_sas();
+                } else {
+                    return Err(err);
+                }
+            }
+        }
     } else {
         crate::platform::send_sas();
     };
