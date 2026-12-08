@@ -20,7 +20,7 @@ permissions:
   contents: read
 
 env:
-  BRIDGE_RUST_VERSION: "1.75"
+  BRIDGE_RUST_VERSION: "stable"
   BUILD_RUST_VERSION: "stable"
   CARGO_EXPAND_VERSION: "1.0.95"
   FLUTTER_RUST_BRIDGE_VERSION: "1.80.1"
