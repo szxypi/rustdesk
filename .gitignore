@@ -61,3 +61,5 @@ flutter/web/
 # Local git worktrees
 .worktrees/
 flutter/*.sh
+# Local build / portable packaging outputs
+/dist/
