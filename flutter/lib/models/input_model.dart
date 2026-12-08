@@ -1,6 +1,5 @@
 import 'dart:async';
 import 'dart:convert';
-import 'dart:io';
 import 'dart:math';
 import 'package:flutter/foundation.dart';
 import 'dart:ui' as ui;
@@ -30,6 +29,32 @@ enum MouseButtons { left, right, wheel, back, forward }
 const _kMouseEventDown = 'mousedown';
 const _kMouseEventUp = 'mouseup';
 const _kMouseEventMove = 'mousemove';
+
+/// Serializes async FFI keyboard dispatch in strict FIFO order so rapid
+/// key-down/key-up bursts (e.g., fast Microsoft Pinyin typing) cannot be
+/// reordered across flutter_rust_bridge worker threads.
+class KeyEventFifoQueue {
+  Future<void> _tail = Future<void>.value();
+
+  Future<void> enqueue(Future<void> Function() task) {
+    final next = _tail.then((_) => task());
+    // Keep the chain alive even if an individual FFI call throws.
+    _tail = next.catchError((_) {});
+    return next;
+  }
+}
+
+/// Returns true if a zero-HID KeyEvent should still be forwarded (e.g.
+/// IME-committed printable character on key-down) and false for stray empty
+/// VK_PROCESSKEY key-up events.
+bool shouldForwardZeroHidKeyEvent({
+  required int usbHid,
+  required bool isDownOrRepeat,
+  required String character,
+}) {
+  if (usbHid != 0) return true;
+  return isDownOrRepeat && character.isNotEmpty;
+}
 
 class CanvasCoords {
   double x = 0;
@@ -433,6 +458,7 @@ class InputModel {
   var _stopFling = true;
   var _fling = false;
   Timer? _flingTimer;
+  final KeyEventFifoQueue _keyDispatchQueue = KeyEventFifoQueue();
   final _flingBaseDelay = 30;
   final _trackpadAdjustPeerLinux = 0.06;
   // This is an experience value.
@@ -952,13 +978,17 @@ class InputModel {
             up: e is KeyUpEvent,
             mapMode: true);
       }
-      // FIXME: e.character is wrong for dead keys, eg: ^ in de
-      newKeyboardMode(
-          e.character ?? '',
-          e.physicalKey.usbHidUsage & 0xFFFF,
-          // Show repeat event be converted to "release+press" events?
-          e is KeyDownEvent || e is KeyRepeatEvent,
-          iosCapsLock);
+      final usbHid = e.physicalKey.usbHidUsage & 0xFFFF;
+      final isDownOrRepeat = e is KeyDownEvent || e is KeyRepeatEvent;
+      final character = e.character ?? '';
+      if (shouldForwardZeroHidKeyEvent(
+        usbHid: usbHid,
+        isDownOrRepeat: isDownOrRepeat,
+        character: character,
+      )) {
+        // FIXME: e.character is wrong for dead keys, eg: ^ in de
+        newKeyboardMode(character, usbHid, isDownOrRepeat, iosCapsLock);
+      }
     } else {
       if (!isWeb && _tryDispatchFlutterShortcut(e)) return KeyEventResult.handled;
       _restoreFlutterShortcutModifiers(e, mapMode: false);
@@ -1239,16 +1269,16 @@ class InputModel {
     return null;
   }
 
-  /// Send Key Event
+  /// Send Key Event in strict FIFO order.
   void newKeyboardMode(
       String character, int usbHid, bool down, bool iosCapsLock) {
     final lockModes = _buildLockModes(iosCapsLock);
-    bind.sessionHandleFlutterKeyEvent(
+    unawaited(_keyDispatchQueue.enqueue(() => bind.sessionHandleFlutterKeyEvent(
         sessionId: sessionId,
         character: character,
         usbHid: usbHid,
         lockModes: lockModes,
-        downOrUp: down);
+        downOrUp: down)));
   }
 
   void mapKeyboardModeRaw(RawKeyEvent e, bool iosCapsLock) {
@@ -1286,17 +1316,18 @@ class InputModel {
         e.character ?? '', platformCode, positionCode, down, iosCapsLock);
   }
 
-  /// Send raw Key Event
+  /// Send raw Key Event in strict FIFO order.
   void inputRawKey(String name, int platformCode, int positionCode, bool down,
       bool iosCapsLock) {
     final lockModes = _buildLockModes(iosCapsLock);
-    bind.sessionHandleFlutterRawKeyEvent(
-        sessionId: sessionId,
-        name: name,
-        platformCode: platformCode,
-        positionCode: positionCode,
-        lockModes: lockModes,
-        downOrUp: down);
+    unawaited(_keyDispatchQueue.enqueue(() =>
+        bind.sessionHandleFlutterRawKeyEvent(
+            sessionId: sessionId,
+            name: name,
+            platformCode: platformCode,
+            positionCode: positionCode,
+            lockModes: lockModes,
+            downOrUp: down)));
   }
 
   void legacyKeyboardModeRaw(RawKeyEvent e) {
@@ -1344,15 +1375,19 @@ class InputModel {
   void inputKey(String name, {bool? down, bool? press}) {
     if (!keyboardPerm) return;
     if (isViewCamera) return;
-    bind.sessionInputKey(
+    final altSnapshot = alt;
+    final ctrlSnapshot = ctrl;
+    final shiftSnapshot = shift;
+    final commandSnapshot = command;
+    unawaited(_keyDispatchQueue.enqueue(() => bind.sessionInputKey(
         sessionId: sessionId,
         name: name,
         down: down ?? false,
         press: press ?? true,
-        alt: alt,
-        ctrl: ctrl,
-        shift: shift,
-        command: command);
+        alt: altSnapshot,
+        ctrl: ctrlSnapshot,
+        shift: shiftSnapshot,
+        command: commandSnapshot)));
   }
 
   static Map<String, dynamic> getMouseEventMove() => {
@@ -1759,14 +1794,11 @@ class InputModel {
   void waitLastFlingDone() {
     if (_fling) {
       _stopFling = true;
-    }
-    for (var i = 0; i < 5; i++) {
-      if (!_fling) {
-        break;
-      }
-      sleep(Duration(milliseconds: 10));
+      _fling = false;
     }
     _flingTimer?.cancel();
+    _flingTimer = null;
+    _stopFling = false;
   }
 
   void onPointerPanZoomEnd(PointerPanZoomEndEvent e) {

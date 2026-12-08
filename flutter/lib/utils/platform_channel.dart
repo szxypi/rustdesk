@@ -26,6 +26,17 @@ class RdPlatformChannel {
     return result ?? false;
   }
 
+  /// Enable or disable local Windows IME composition on the Flutter view HWND.
+  /// Disabling while the remote canvas has focus prevents local Microsoft Pinyin
+  /// IME from intercepting raw keystrokes as VK_PROCESSKEY (0xE5).
+  Future<void> setWindowsImeEnabled(bool enabled) async {
+    if (!isWindows || isTest || isWeb) return;
+    try {
+      await _hostMethodChannel
+          .invokeMethod("setImeEnabled", {"enabled": enabled});
+    } catch (_) {}
+  }
+
   /// Change the theme of the system window
   Future<void> changeSystemWindowTheme(SystemWindowTheme theme) {
     assert(isMacOS);

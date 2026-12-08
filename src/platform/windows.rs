@@ -1032,6 +1032,17 @@ lazy_static::lazy_static! {
     static ref SUPPRESS: Arc<Mutex<Instant>> = Arc::new(Mutex::new(Instant::now()));
 }
 
+const DESKTOP_CHECK_THROTTLE_INTERVAL: Duration = Duration::from_millis(200);
+
+thread_local! {
+    static LAST_DESKTOP_VERIFIED: std::cell::Cell<Option<Instant>> = std::cell::Cell::new(None);
+}
+
+#[inline]
+pub fn invalidate_desktop_check_cache() {
+    LAST_DESKTOP_VERIFIED.with(|cell| cell.set(None));
+}
+
 pub fn desktop_changed() -> bool {
     unsafe { inputDesktopSelected() == FALSE }
 }
@@ -1041,18 +1052,38 @@ pub fn try_change_desktop() -> bool {
         if inputDesktopSelected() == FALSE {
             let res = selectInputDesktop() == TRUE;
             if !res {
+                invalidate_desktop_check_cache();
                 let mut s = SUPPRESS.lock().unwrap();
                 if s.elapsed() > std::time::Duration::from_secs(3) {
                     log::error!("Failed to switch desktop: {}", io::Error::last_os_error());
                     *s = Instant::now();
                 }
             } else {
+                LAST_DESKTOP_VERIFIED.with(|cell| cell.set(Some(Instant::now())));
                 log::info!("Desktop switched");
             }
             return res;
         }
+        LAST_DESKTOP_VERIFIED.with(|cell| cell.set(Some(Instant::now())));
     }
     return false;
+}
+
+/// High-frequency input path variant of `try_change_desktop()`.
+/// Skips redundant per-keystroke/per-mouse-move `OpenInputDesktop`/`CloseDesktop`
+/// kernel transitions when this thread already verified the active input desktop
+/// within `DESKTOP_CHECK_THROTTLE_INTERVAL`.
+#[inline]
+pub fn try_change_desktop_throttled() -> bool {
+    let recently_verified = LAST_DESKTOP_VERIFIED.with(|cell| {
+        cell.get()
+            .map(|ts| ts.elapsed() < DESKTOP_CHECK_THROTTLE_INTERVAL)
+            .unwrap_or(false)
+    });
+    if recently_verified {
+        return false;
+    }
+    try_change_desktop()
 }
 
 fn share_rdp() -> BOOL {

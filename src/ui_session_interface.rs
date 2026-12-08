@@ -996,9 +996,10 @@ impl<T: InvokeUiSession> Session<T> {
 
         #[cfg(not(target_os = "windows"))]
         let key = rdev::key_from_code(position_code) as rdev::Key;
-        // Windows requires special handling
+        // Windows requires special handling; recover physical key from scan code
+        // when local Microsoft Pinyin IME reports VK_PROCESSKEY (0xE5 = 229).
         #[cfg(target_os = "windows")]
-        let key = rdev::get_win_key(platform_code, position_code);
+        let (key, platform_code) = resolve_win_raw_key(platform_code, position_code);
 
         let event_type = if down_or_up {
             KeyPress(key)
@@ -1080,6 +1081,13 @@ impl<T: InvokeUiSession> Session<T> {
         lock_modes: i32,
         down_or_up: bool,
     ) {
+        // IME-committed Unicode characters may arrive with usb_hid == 0 (no physical
+        // HID key). Forward printable text directly as a Unicode sequence instead of
+        // dropping Key::Unknown(0).
+        if should_forward_zero_hid_unicode(usb_hid, down_or_up, character) {
+            self.input_string(character);
+            return;
+        }
         let key = rdev::usb_hid_key_from_code(usb_hid as _);
 
         #[cfg(any(target_os = "android", target_os = "ios"))]
@@ -2128,6 +2136,36 @@ async fn start_one_port_forward<T: InvokeUiSession>(
     log::info!("port forward (:{}) exit", port);
 }
 
+const WIN_VK_PROCESSKEY: u32 = 0xE5;
+
+#[cfg(any(target_os = "windows", test))]
+#[inline]
+fn resolve_win_raw_key(platform_code: u32, position_code: KeyCode) -> (rdev::Key, u32) {
+    if platform_code == WIN_VK_PROCESSKEY && position_code > 0 {
+        let key = rdev::key_from_code(position_code);
+        if !matches!(key, rdev::Key::Unknown(_)) {
+            #[cfg(target_os = "windows")]
+            let resolved_vk = rdev::win_code_from_key(key).unwrap_or(platform_code);
+            #[cfg(not(target_os = "windows"))]
+            let resolved_vk = position_code as u32;
+            return (key, resolved_vk);
+        }
+    }
+    #[cfg(target_os = "windows")]
+    let key = rdev::get_win_key(platform_code, position_code);
+    #[cfg(not(target_os = "windows"))]
+    let key = rdev::key_from_code(position_code);
+    (key, platform_code)
+}
+
+#[inline]
+fn should_forward_zero_hid_unicode(usb_hid: i32, down_or_up: bool, character: &str) -> bool {
+    usb_hid == 0
+        && down_or_up
+        && !character.is_empty()
+        && character.chars().all(|c| !c.is_control())
+}
+
 #[inline]
 fn resolve_i444_enabled(peer_val: Option<&str>, default_val: Option<&str>) -> bool {
     let effective = peer_val
@@ -2145,7 +2183,10 @@ async fn send_note(url: String, id: String, sid: u64, note: String) {
 
 #[cfg(test)]
 mod tests {
-    use super::resolve_i444_enabled;
+    use super::{
+        resolve_i444_enabled, resolve_win_raw_key, should_forward_zero_hid_unicode,
+        WIN_VK_PROCESSKEY,
+    };
 
     #[test]
     fn i444_toggle_resolution_matches_codec_preference() {
@@ -2157,5 +2198,22 @@ mod tests {
         assert!(!resolve_i444_enabled(Some("N"), Some("Y")));
         assert!(resolve_i444_enabled(Some("Y"), Some("")));
         assert!(resolve_i444_enabled(Some("Y"), Some("N")));
+    }
+
+    #[test]
+    fn vk_processkey_and_zero_hid_unicode_are_not_dropped() {
+        // Zero-HID IME-committed Chinese text on key-down routes to Unicode seq.
+        assert!(should_forward_zero_hid_unicode(0, true, "你好"));
+        assert!(should_forward_zero_hid_unicode(0, true, "，"));
+        assert!(!should_forward_zero_hid_unicode(0, false, "你好"));
+        assert!(!should_forward_zero_hid_unicode(0, true, ""));
+        assert!(!should_forward_zero_hid_unicode(0, true, "\n"));
+        assert!(!should_forward_zero_hid_unicode(0x0004, true, "a"));
+
+        // VK_PROCESSKEY (0xE5) with a valid non-zero scan code recovers a real key
+        // instead of dropping as Unknown(0xE5).
+        let (key, resolved_vk) = resolve_win_raw_key(WIN_VK_PROCESSKEY, 0x1E);
+        assert!(!matches!(key, rdev::Key::Unknown(_)));
+        assert_ne!(resolved_vk, WIN_VK_PROCESSKEY);
     }
 }

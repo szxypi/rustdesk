@@ -50,27 +50,26 @@ fn to_absolute(v: i32, origin: i32, extent: i32) -> Option<i32> {
     Some(abs.clamp(0, 65535) as i32)
 }
 
-fn keybd_event(mut flags: u32, vk: u16, scan: u16) -> DWORD {
-    let mut scan = scan;
-    unsafe {
-        // https://github.com/rustdesk/rustdesk/issues/366
-        if scan == 0 {
-            if LAYOUT.is_null() {
-                let current_window_thread_id =
-                    GetWindowThreadProcessId(GetForegroundWindow(), std::ptr::null_mut());
-                LAYOUT = GetKeyboardLayout(current_window_thread_id);
-            }
-            scan = MapVirtualKeyExW(vk as _, 0, LAYOUT) as _;
-            // Without the extended flag, VM consoles and DirectX games read the navigation
-            // keys as the numpad keys that share their scan codes, and VM consoles ignore the
-            // Windows and Menu keys.
-            if matches!(vk, EVK_PRIOR..=EVK_DOWN | EVK_INSERT | EVK_DELETE | EVK_LWIN..=EVK_APPS) {
-                flags |= KEYEVENTF_EXTENDEDKEY;
+fn make_keybd_input(mut flags: u32, vk: u16, mut scan: u16) -> INPUT {
+    if flags & KEYEVENTF_UNICODE == 0 {
+        unsafe {
+            // https://github.com/rustdesk/rustdesk/issues/366
+            if scan == 0 {
+                if LAYOUT.is_null() {
+                    let current_window_thread_id =
+                        GetWindowThreadProcessId(GetForegroundWindow(), std::ptr::null_mut());
+                    LAYOUT = GetKeyboardLayout(current_window_thread_id);
+                }
+                scan = MapVirtualKeyExW(vk as _, 0, LAYOUT) as _;
+                // Without the extended flag, VM consoles and DirectX games read the navigation
+                // keys as the numpad keys that share their scan codes, and VM consoles ignore the
+                // Windows and Menu keys.
+                if matches!(vk, EVK_PRIOR..=EVK_DOWN | EVK_INSERT | EVK_DELETE | EVK_LWIN..=EVK_APPS)
+                {
+                    flags |= KEYEVENTF_EXTENDEDKEY;
+                }
             }
         }
-    }
-
-    if flags & KEYEVENTF_UNICODE == 0 {
         if scan >> 8 == 0xE0 || scan >> 8 == 0xE1 {
             flags |= winapi::um::winuser::KEYEVENTF_EXTENDEDKEY;
         }
@@ -85,10 +84,16 @@ fn keybd_event(mut flags: u32, vk: u16, scan: u16) -> DWORD {
             dwExtraInfo: ENIGO_INPUT_EXTRA_VALUE,
         };
     }
-    let mut inputs = [INPUT {
+    INPUT {
         type_: INPUT_KEYBOARD,
         u: union,
-    }; 1];
+    }
+}
+
+fn send_keybd_inputs(inputs: &mut [INPUT]) -> DWORD {
+    if inputs.is_empty() {
+        return 0;
+    }
     unsafe {
         SendInput(
             inputs.len() as UINT,
@@ -96,6 +101,29 @@ fn keybd_event(mut flags: u32, vk: u16, scan: u16) -> DWORD {
             size_of::<INPUT>() as c_int,
         )
     }
+}
+
+fn send_unicode_batch(events: &[crate::unicode::UnicodeKeyEvent]) -> DWORD {
+    if events.is_empty() {
+        return 0;
+    }
+    let mut inputs: Vec<INPUT> = events
+        .iter()
+        .map(|ev| {
+            let flags = if ev.key_up {
+                KEYEVENTF_UNICODE | KEYEVENTF_KEYUP
+            } else {
+                KEYEVENTF_UNICODE
+            };
+            make_keybd_input(flags, 0, ev.code_unit)
+        })
+        .collect();
+    send_keybd_inputs(&mut inputs)
+}
+
+fn keybd_event(flags: u32, vk: u16, scan: u16) -> DWORD {
+    let mut inputs = [make_keybd_input(flags, vk, scan)];
+    send_keybd_inputs(&mut inputs)
 }
 
 fn get_error() -> String {
@@ -112,15 +140,15 @@ fn get_error() -> String {
             errno,
             0,
             buff.as_mut_ptr(),
-            (buff_size + 1) as u32,
+            buff_size as u32,
             std::ptr::null_mut(),
         );
         if chars_copied == 0 {
             return "".to_owned();
         }
-        let mut curr_char: usize = chars_copied as usize;
+        let mut curr_char: usize = (chars_copied as usize).min(buff_size);
         while curr_char > 0 {
-            let ch = buff[curr_char];
+            let ch = buff[curr_char - 1];
 
             if ch >= ' ' as u16 {
                 break;
@@ -249,33 +277,24 @@ impl KeyboardControllable for Enigo {
     }
 
     fn key_sequence(&mut self, sequence: &str) {
-        let mut buffer = [0; 2];
-
-        for c in sequence.chars() {
-            // Windows uses uft-16 encoding. We need to check
-            // for variable length characters. As such some
-            // characters can be 32 bit long and those are
-            // encoded in so-called high and low surrogates
-            // each 16 bit wide that needs to be send after
-            // another to the SendInput function without
-            // being interrupted by "keyup"
-            let result = c.encode_utf16(&mut buffer);
-            if result.len() == 1 {
-                self.unicode_key_click(result[0]);
-            } else {
-                for utf16_surrogate in result {
-                    self.unicode_key_down(utf16_surrogate.clone());
-                }
-                // do i need to produce a keyup?
-                // self.unicode_key_up(0);
-            }
+        // Submit the entire UTF-16 phrase (including properly paired surrogate
+        // down/up transitions) in atomic SendInput batches so fast IME commits
+        // cannot interleave with mouse/modifier events or drop characters.
+        for batch in crate::unicode::batch_utf16_key_events(
+            sequence,
+            crate::unicode::MAX_UNICODE_SEND_INPUT_BATCH,
+        ) {
+            send_unicode_batch(&batch);
         }
     }
 
     fn key_click(&mut self, key: Key) {
         let vk = self.key_to_keycode(key);
-        keybd_event(0, vk, 0);
-        keybd_event(KEYEVENTF_KEYUP, vk, 0);
+        let mut inputs = [
+            make_keybd_input(0, vk, 0),
+            make_keybd_input(KEYEVENTF_KEYUP, vk, 0),
+        ];
+        send_keybd_inputs(&mut inputs);
     }
 
     fn key_down(&mut self, key: Key) -> crate::ResultType {
@@ -386,19 +405,6 @@ impl Enigo {
         } else {
             (0, 0)
         }
-    }
-
-    fn unicode_key_click(&self, unicode_char: u16) {
-        self.unicode_key_down(unicode_char);
-        self.unicode_key_up(unicode_char);
-    }
-
-    fn unicode_key_down(&self, unicode_char: u16) {
-        keybd_event(KEYEVENTF_UNICODE, 0, unicode_char);
-    }
-
-    fn unicode_key_up(&self, unicode_char: u16) {
-        keybd_event(KEYEVENTF_UNICODE | KEYEVENTF_KEYUP, 0, unicode_char);
     }
 
     fn key_to_keycode(&self, key: Key) -> u16 {

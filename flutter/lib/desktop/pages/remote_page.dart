@@ -20,6 +20,7 @@ import '../../models/platform_model.dart';
 import '../../models/shortcut_model.dart';
 import '../../common/shared_state.dart';
 import '../../utils/image.dart';
+import '../../utils/platform_channel.dart';
 import '../widgets/remote_toolbar.dart';
 import '../widgets/kb_layout_type_chooser.dart';
 import '../widgets/tabbar_widget.dart';
@@ -677,6 +678,9 @@ class _RemotePageState extends State<RemotePage>
     _ffi.inputModel.onRelativeMouseModeDisabled = null;
     // Relative mouse mode cleanup is centralized in FFI.close(closeSession: ...).
     _ffi.textureModel.onRemotePageDispose(closeSession);
+    if (isWindows) {
+      unawaited(RdPlatformChannel.instance.setWindowsImeEnabled(true));
+    }
     if (closeSession && !isMacOS) {
       // ensure we leave this session, this is a double check
       // enterOrLeave() is already called previously in _releaseMacOSRemoteInput() for macOS.
@@ -753,8 +757,12 @@ class _RemotePageState extends State<RemotePage>
                       }
                       if (imageFocused) {
                         _ffi.inputModel.enterOrLeave(true);
+                        unawaited(RdPlatformChannel.instance
+                            .setWindowsImeEnabled(false));
                       } else {
                         _ffi.inputModel.enterOrLeave(false);
+                        unawaited(RdPlatformChannel.instance
+                            .setWindowsImeEnabled(true));
                       }
                     } else if (isMacOS) {
                       _onMacOSFocusChange();

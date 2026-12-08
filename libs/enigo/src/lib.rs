@@ -81,6 +81,9 @@ pub use crate::linux::Enigo;
 /// DSL parser module
 pub mod dsl;
 
+/// UTF-16 Unicode key-event encoding and atomic batching helpers
+pub mod unicode;
+
 #[cfg(feature = "with_serde")]
 #[macro_use]
 extern crate serde_derive;

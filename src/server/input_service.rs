@@ -265,6 +265,9 @@ impl LockModesHandler {
 #[cfg(any(target_os = "windows", target_os = "linux"))]
 impl Drop for LockModesHandler {
     fn drop(&mut self) {
+        if !self.caps_lock_changed && !self.num_lock_changed {
+            return;
+        }
         // Do not change led state if is Wayland uinput.
         // Because there must be a delay to ensure the lock state is applied on Wayland uinput,
         // which may affect the user experience.
@@ -841,15 +844,17 @@ pub fn is_left_up(evt: &MouseEvent) -> bool {
 
 #[cfg(windows)]
 pub fn mouse_move_relative(x: i32, y: i32) {
-    crate::platform::windows::try_change_desktop();
+    crate::platform::windows::try_change_desktop_throttled();
     let mut en = ENIGO.lock().unwrap();
     en.mouse_move_relative(x, y);
 }
 
 #[cfg(windows)]
 fn modifier_sleep() {
-    // sleep for a while, this is only for keying in rdp in peer so far
-    std::thread::sleep(std::time::Duration::from_nanos(1));
+    // Yield the current timeslice instead of `thread::sleep(1ns)`, which on Windows
+    // rounds up to a 1-15.6ms timer tick while holding the ENIGO mutex and stalls
+    // fast keystroke/IME bursts.
+    std::thread::yield_now();
 }
 
 #[inline]
@@ -1288,7 +1293,7 @@ pub fn handle_mouse_simulation_(evt: &MouseEvent, conn: i32) {
     }
 
     #[cfg(windows)]
-    crate::platform::windows::try_change_desktop();
+    crate::platform::windows::try_change_desktop_throttled();
     let buttons = evt.mask >> 3;
     let evt_type = evt.mask & MOUSE_TYPE_MASK;
     let mut en = ENIGO.lock().unwrap();
@@ -1694,11 +1699,16 @@ fn release_capslock() {
 #[cfg(not(target_os = "macos"))]
 #[inline]
 fn simulate_(event_type: &EventType) {
-    match rdev::simulate(&event_type) {
-        Ok(()) => (),
-        Err(_simulate_error) => {
-            log::error!("Could not send {:?}", &event_type);
+    if let Err(_simulate_error) = rdev::simulate(event_type) {
+        #[cfg(target_os = "windows")]
+        {
+            crate::platform::windows::invalidate_desktop_check_cache();
+            if crate::platform::windows::try_change_desktop() && rdev::simulate(event_type).is_ok()
+            {
+                return;
+            }
         }
+        log::error!("Could not send {:?}", &event_type);
     }
 }
 
@@ -1714,7 +1724,7 @@ fn char_value_to_key(value: u32) -> Key {
 
 fn map_keyboard_mode(evt: &KeyEvent) {
     #[cfg(windows)]
-    crate::platform::windows::try_change_desktop();
+    crate::platform::windows::try_change_desktop_throttled();
 
     // Wayland
     #[cfg(target_os = "linux")]
@@ -2124,6 +2134,8 @@ fn record_pressed_key(record_key: KeysDown, down: bool) {
 fn is_function_key(ck: &EnumOrUnknown<ControlKey>) -> bool {
     let mut res = false;
     if ck.value() == ControlKey::CtrlAltDel.value() {
+        #[cfg(windows)]
+        crate::platform::windows::invalidate_desktop_check_cache();
         // have to spawn new thread because send_sas is tokio_main, the caller can not be tokio_main.
         #[cfg(windows)]
         std::thread::spawn(|| {
@@ -2131,6 +2143,8 @@ fn is_function_key(ck: &EnumOrUnknown<ControlKey>) -> bool {
         });
         res = true;
     } else if ck.value() == ControlKey::LockScreen.value() {
+        #[cfg(windows)]
+        crate::platform::windows::invalidate_desktop_check_cache();
         std::thread::spawn(|| {
             lock_screen_2();
         });
@@ -2197,12 +2211,43 @@ fn release_shift_for_char_input(en: &mut Enigo) {
     }
 }
 
+#[inline]
+fn is_windows_unicode_legacy_event(evt: &KeyEvent) -> bool {
+    matches!(
+        evt.union,
+        Some(key_event::Union::Unicode(..)) | Some(key_event::Union::Seq(..))
+    ) || (matches!(evt.union, Some(key_event::Union::Chr(..))) && !has_hotkey_modifiers(evt))
+}
+
+#[cfg(windows)]
+fn release_stuck_hotkey_modifiers(en: &mut Enigo, modifiers: &[EnumOrUnknown<ControlKey>]) {
+    // Only release stuck Ctrl/Alt/Meta when injecting KEYEVENTF_UNICODE.
+    // Deliberately never press/release Shift around Unicode injection because
+    // KEYEVENTF_UNICODE ignores Shift and bare Shift transitions toggle
+    // Microsoft Pinyin IME between Chinese and English mode.
+    fix_modifier(modifiers, ControlKey::Alt, Key::Alt, en);
+    fix_modifier(modifiers, ControlKey::Alt, Key::RightAlt, en);
+    fix_modifier(modifiers, ControlKey::Control, Key::Control, en);
+    fix_modifier(modifiers, ControlKey::Control, Key::RightControl, en);
+    fix_modifier(modifiers, ControlKey::Meta, Key::Meta, en);
+    fix_modifier(modifiers, ControlKey::Meta, Key::RWin, en);
+}
+
 fn legacy_keyboard_mode(evt: &KeyEvent) {
     #[cfg(windows)]
-    crate::platform::windows::try_change_desktop();
+    crate::platform::windows::try_change_desktop_throttled();
     let mut to_release: Vec<Key> = Vec::new();
 
     let mut en = ENIGO.lock().unwrap();
+    #[cfg(windows)]
+    if is_windows_unicode_legacy_event(evt) {
+        if evt.down {
+            release_stuck_hotkey_modifiers(&mut en, &evt.modifiers[..]);
+        }
+    } else {
+        sync_modifiers(&mut en, &evt, &mut to_release);
+    }
+    #[cfg(not(windows))]
     sync_modifiers(&mut en, &evt, &mut to_release);
 
     let down = evt.down;
@@ -2244,7 +2289,7 @@ fn legacy_keyboard_mode(evt: &KeyEvent) {
 
 #[cfg(target_os = "windows")]
 fn translate_process_code(code: u32, down: bool) {
-    crate::platform::windows::try_change_desktop();
+    crate::platform::windows::try_change_desktop_throttled();
     match code >> 16 {
         0 => sim_rdev_rawkey_position(code as _, down),
         vk_code => sim_rdev_rawkey_virtual(vk_code, down),
@@ -2307,41 +2352,32 @@ fn translate_keyboard_mode(evt: &KeyEvent) {
             // client: Shift + & => 1(send to remote)
             // remote: Shift + 1 => !
             //
-            // Try to release shift first.
-            // remote: Shift + 1 => 1
+            // Try to release shift first on X11/Wayland (where layout keycodes depend on Shift).
+            #[cfg(target_os = "windows")]
+            crate::platform::windows::try_change_desktop_throttled();
+
             let mut en = ENIGO.lock().unwrap();
 
             #[cfg(target_os = "macos")]
             en.key_sequence(seq);
-            #[cfg(any(target_os = "linux", target_os = "windows"))]
+            #[cfg(target_os = "windows")]
             {
-                #[cfg(target_os = "windows")]
-                let simulate_win_hot_key = is_hot_key_modifiers_down(&mut en);
-                #[cfg(target_os = "linux")]
-                let simulate_win_hot_key = false;
-                if !simulate_win_hot_key {
-                    #[cfg(target_os = "linux")]
-                    release_shift_for_char_input(&mut en);
-                    #[cfg(target_os = "windows")]
-                    {
-                        if get_modifier_state(Key::Shift, &mut en) {
-                            simulate_(&EventType::KeyRelease(RdevKey::ShiftLeft));
-                        }
-                        if get_modifier_state(Key::RightShift, &mut en) {
-                            simulate_(&EventType::KeyRelease(RdevKey::ShiftRight));
-                        }
-                    }
-                }
-                for chr in seq.chars() {
-                    // char in rust is 4 bytes.
-                    // But for this case, char comes from keyboard. We only need 2 bytes.
-                    #[cfg(target_os = "windows")]
-                    if simulate_win_hot_key {
+                if is_hot_key_modifiers_down(&mut en) {
+                    for chr in seq.chars() {
                         rdev::simulate_char(chr, true).ok();
-                    } else {
-                        rdev::simulate_unicode(chr as _).ok();
                     }
-                    #[cfg(target_os = "linux")]
+                } else {
+                    // Inject the entire UTF-16 sequence atomically via KEYEVENTF_UNICODE.
+                    // Avoid synthesizing Shift key-ups here: KEYEVENTF_UNICODE ignores Shift
+                    // state, and bare Shift releases trigger Microsoft Pinyin's Chinese/English
+                    // mode toggle during fast typing.
+                    en.key_sequence(seq);
+                }
+            }
+            #[cfg(target_os = "linux")]
+            {
+                release_shift_for_char_input(&mut en);
+                for chr in seq.chars() {
                     en.key_click(Key::Layout(chr));
                 }
             }
@@ -2366,6 +2402,7 @@ fn translate_keyboard_mode(evt: &KeyEvent) {
         }
         #[cfg(target_os = "windows")]
         Some(key_event::Union::Win2winHotkey(code)) => {
+            crate::platform::windows::try_change_desktop_throttled();
             simulate_win2win_hotkey(*code, evt.down);
         }
         _ => {
@@ -2476,6 +2513,66 @@ fn is_legacy_mode(evt: &KeyEvent) -> bool {
     evt.mode.enum_value_or(KeyboardMode::Legacy) == KeyboardMode::Legacy
 }
 
+/// Decide whether `LockModesHandler` should synchronize CapsLock/NumLock LED state
+/// for `evt`, returning `Some(is_numpad_key)` when synchronization is needed or `None`
+/// to skip it.
+///
+/// Skipping unnecessary LED sync eliminates:
+/// - Synthetic CapsLock toggling on pure key-up (`!evt.down`) transitions (which never
+///   generate characters and otherwise cause 2x extra CapsLock clicks + ENIGO lock contention).
+/// - Synthetic CapsLock toggling around Windows `KEYEVENTF_UNICODE` injection (`Seq`,
+///   `Unicode`, and non-hotkey Legacy `Chr`), which ignores CapsLock and would otherwise
+///   flash `VK_CAPITAL` into Microsoft Pinyin IME on every committed phrase.
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+fn lock_mode_sync_target(evt: &KeyEvent, is_windows: bool) -> Option<bool> {
+    match &evt.union {
+        Some(key_event::Union::Unicode(..)) | Some(key_event::Union::Seq(..)) => {
+            if is_windows {
+                None
+            } else {
+                Some(false)
+            }
+        }
+        Some(key_event::Union::ControlKey(ck)) => {
+            if !evt.down {
+                return None;
+            }
+            let key = ck.enum_value_or(ControlKey::Unknown);
+            if skip_led_sync_control_key(&key) {
+                return None;
+            }
+            #[cfg(target_os = "macos")]
+            let is_numpad_key = false;
+            #[cfg(any(target_os = "windows", target_os = "linux"))]
+            let is_numpad_key = is_numpad_control_key(&key);
+            Some(is_numpad_key)
+        }
+        Some(key_event::Union::Chr(code)) => {
+            if !evt.down {
+                return None;
+            }
+            if is_legacy_mode(evt) {
+                if is_windows && !has_hotkey_modifiers(evt) {
+                    None
+                } else {
+                    Some(false)
+                }
+            } else {
+                let key = crate::keyboard::keycode_to_rdev_key(*code);
+                if skip_led_sync_rdev_key(&key) {
+                    return None;
+                }
+                #[cfg(target_os = "macos")]
+                let is_numpad_key = false;
+                #[cfg(any(target_os = "windows", target_os = "linux"))]
+                let is_numpad_key = crate::keyboard::is_numpad_rdev_key(&key);
+                Some(is_numpad_key)
+            }
+        }
+        _ => None,
+    }
+}
+
 pub fn handle_key_(evt: &KeyEvent) {
     if EXITING.load(Ordering::SeqCst) {
         return;
@@ -2485,38 +2582,8 @@ pub fn handle_key_(evt: &KeyEvent) {
     super::uinput::prepare_layout(evt);
 
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
-    let mut _lock_mode_handler = None;
-    #[cfg(not(any(target_os = "android", target_os = "ios")))]
-    match &evt.union {
-        Some(key_event::Union::Unicode(..)) | Some(key_event::Union::Seq(..)) => {
-            _lock_mode_handler = Some(LockModesHandler::new_handler(&evt, false));
-        }
-        Some(key_event::Union::ControlKey(ck)) => {
-            let key = ck.enum_value_or(ControlKey::Unknown);
-            if !skip_led_sync_control_key(&key) {
-                #[cfg(target_os = "macos")]
-                let is_numpad_key = false;
-                #[cfg(any(target_os = "windows", target_os = "linux"))]
-                let is_numpad_key = is_numpad_control_key(&key);
-                _lock_mode_handler = Some(LockModesHandler::new_handler(&evt, is_numpad_key));
-            }
-        }
-        Some(key_event::Union::Chr(code)) => {
-            if is_legacy_mode(&evt) {
-                _lock_mode_handler = Some(LockModesHandler::new_handler(evt, false));
-            } else {
-                let key = crate::keyboard::keycode_to_rdev_key(*code);
-                if !skip_led_sync_rdev_key(&key) {
-                    #[cfg(target_os = "macos")]
-                    let is_numpad_key = false;
-                    #[cfg(any(target_os = "windows", target_os = "linux"))]
-                    let is_numpad_key = crate::keyboard::is_numpad_rdev_key(&key);
-                    _lock_mode_handler = Some(LockModesHandler::new_handler(evt, is_numpad_key));
-                }
-            }
-        }
-        _ => {}
-    }
+    let _lock_mode_handler = lock_mode_sync_target(evt, cfg!(target_os = "windows"))
+        .map(|is_numpad_key| LockModesHandler::new_handler(evt, is_numpad_key));
 
     match evt.mode.enum_value() {
         Ok(KeyboardMode::Map) => {
@@ -2838,5 +2905,143 @@ mod peer_abs_sample_tests {
         assert!(s.age_ms < 1_000);
         note_pointer_moved_without_absolute_sample();
         assert_eq!(last_peer_abs_sample(), None);
+    }
+}
+
+#[cfg(test)]
+mod ime_input_tests {
+    use super::*;
+
+    fn key_event_seq(seq: &str, mode: KeyboardMode, down: bool) -> KeyEvent {
+        let mut evt = KeyEvent::new();
+        evt.mode = mode.into();
+        evt.down = down;
+        evt.set_seq(seq.to_string());
+        evt
+    }
+
+    fn key_event_unicode(ch: char, mode: KeyboardMode) -> KeyEvent {
+        let mut evt = KeyEvent::new();
+        evt.mode = mode.into();
+        evt.down = true;
+        evt.set_unicode(ch as u32);
+        evt
+    }
+
+    fn key_event_chr(code: u32, mode: KeyboardMode, down: bool, mods: &[ControlKey]) -> KeyEvent {
+        let mut evt = KeyEvent::new();
+        evt.mode = mode.into();
+        evt.down = down;
+        evt.set_chr(code);
+        for &m in mods {
+            evt.modifiers.push(m.into());
+        }
+        evt
+    }
+
+    fn key_event_control(ck: ControlKey, down: bool, mods: &[ControlKey]) -> KeyEvent {
+        let mut evt = KeyEvent::new();
+        evt.mode = KeyboardMode::Legacy.into();
+        evt.down = down;
+        evt.set_control_key(ck);
+        for &m in mods {
+            evt.modifiers.push(m.into());
+        }
+        evt
+    }
+
+    #[test]
+    fn windows_unicode_and_seq_skip_lock_mode_sync() {
+        let seq_evt = key_event_seq("微软拼音输入法测试", KeyboardMode::Translate, false);
+        assert_eq!(lock_mode_sync_target(&seq_evt, true), None);
+        assert_eq!(lock_mode_sync_target(&seq_evt, false), Some(false));
+
+        let uni_evt = key_event_unicode('你', KeyboardMode::Legacy);
+        assert_eq!(lock_mode_sync_target(&uni_evt, true), None);
+        assert_eq!(lock_mode_sync_target(&uni_evt, false), Some(false));
+
+        // Legacy non-hotkey character on Windows uses KEYEVENTF_UNICODE -> skip CapsLock sync.
+        let legacy_chr = key_event_chr('A' as u32, KeyboardMode::Legacy, true, &[ControlKey::Shift]);
+        assert_eq!(lock_mode_sync_target(&legacy_chr, true), None);
+        assert!(is_windows_unicode_legacy_event(&legacy_chr));
+
+        // Legacy hotkey character (Ctrl+C) still needs hotkey modifier & lock handling.
+        let hotkey_chr =
+            key_event_chr('c' as u32, KeyboardMode::Legacy, true, &[ControlKey::Control]);
+        assert_eq!(lock_mode_sync_target(&hotkey_chr, true), Some(false));
+        assert!(!is_windows_unicode_legacy_event(&hotkey_chr));
+    }
+
+    #[test]
+    fn key_up_events_never_trigger_lock_mode_sync() {
+        let chr_up = key_event_chr('a' as u32, KeyboardMode::Map, false, &[]);
+        assert_eq!(lock_mode_sync_target(&chr_up, true), None);
+        assert_eq!(lock_mode_sync_target(&chr_up, false), None);
+
+        let ctrl_up = key_event_control(ControlKey::Backspace, false, &[]);
+        assert_eq!(lock_mode_sync_target(&ctrl_up, true), None);
+        assert_eq!(lock_mode_sync_target(&ctrl_up, false), None);
+
+        let numpad_down = key_event_control(ControlKey::Numpad5, true, &[ControlKey::NumLock]);
+        assert_eq!(lock_mode_sync_target(&numpad_down, true), Some(true));
+
+        let numpad_up = key_event_control(ControlKey::Numpad5, false, &[ControlKey::NumLock]);
+        assert_eq!(lock_mode_sync_target(&numpad_up, true), None);
+    }
+
+    #[test]
+    fn fast_pinyin_keystroke_burst_classification_preserves_order() {
+        // Simulate typing "nihao" + Space + IME commit "你好😀" in rapid sequence.
+        let burst = [
+            key_event_chr('n' as u32, KeyboardMode::Legacy, true, &[]),
+            key_event_chr('n' as u32, KeyboardMode::Legacy, false, &[]),
+            key_event_chr('i' as u32, KeyboardMode::Legacy, true, &[]),
+            key_event_chr('i' as u32, KeyboardMode::Legacy, false, &[]),
+            key_event_control(ControlKey::Space, true, &[]),
+            key_event_control(ControlKey::Space, false, &[]),
+            key_event_seq("你好😀", KeyboardMode::Translate, false),
+        ];
+
+        // None of the Unicode/Seq/key-up events should synthesize CapsLock toggles on Windows.
+        assert_eq!(lock_mode_sync_target(&burst[0], true), None);
+        assert_eq!(lock_mode_sync_target(&burst[1], true), None);
+        assert_eq!(lock_mode_sync_target(&burst[2], true), None);
+        assert_eq!(lock_mode_sync_target(&burst[3], true), None);
+        assert_eq!(lock_mode_sync_target(&burst[4], true), Some(false));
+        assert_eq!(lock_mode_sync_target(&burst[5], true), None);
+        assert_eq!(lock_mode_sync_target(&burst[6], true), None);
+
+        // Verify enigo's UTF-16 batch encoder preserves exact order + surrogate key-up for the commit.
+        let Some(key_event::Union::Seq(ref text)) = burst[6].union else {
+            panic!("expected Seq");
+        };
+        let batches = enigo::unicode::batch_utf16_key_events(
+            text,
+            enigo::unicode::MAX_UNICODE_SEND_INPUT_BATCH,
+        );
+        assert_eq!(batches.len(), 1);
+        // '你' (2) + '好' (2) + '😀' surrogate pair (4) = 8 atomic SendInput events.
+        assert_eq!(batches[0].len(), 8);
+    }
+
+    #[test]
+    fn windows_unicode_legacy_modifier_policy_preserves_hotkeys_and_control_keys() {
+        let shifted_seq = key_event_seq("你好！", KeyboardMode::Legacy, true);
+        assert!(is_windows_unicode_legacy_event(&shifted_seq));
+
+        let shifted_chr =
+            key_event_chr('?' as u32, KeyboardMode::Legacy, true, &[ControlKey::Shift]);
+        assert!(is_windows_unicode_legacy_event(&shifted_chr));
+
+        let ctrl_shift_z = key_event_chr(
+            'z' as u32,
+            KeyboardMode::Legacy,
+            true,
+            &[ControlKey::Control, ControlKey::Shift],
+        );
+        assert!(!is_windows_unicode_legacy_event(&ctrl_shift_z));
+
+        let shift_left = key_event_control(ControlKey::LeftArrow, true, &[ControlKey::Shift]);
+        assert!(!is_windows_unicode_legacy_event(&shift_left));
     }
 }
