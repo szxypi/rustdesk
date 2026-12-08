@@ -108,6 +108,9 @@ jobs:
             --rust-input ./src/flutter_ffi.rs \
             --dart-output ./flutter/lib/generated_bridge.dart \
             --c-output "$C_OUT"
+          if [ -d ./flutter/ios/Runner ] && [ -f "$C_OUT" ]; then
+            cp "$C_OUT" ./flutter/ios/Runner/bridge_generated.h
+          fi
 
       - name: Upload bridge artifact
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
@@ -119,6 +122,7 @@ jobs:
             ./flutter/lib/generated_bridge.dart
             ./flutter/lib/generated_bridge.freezed.dart
             ./flutter/macos/Runner/bridge_generated.h
+            ./flutter/ios/Runner/bridge_generated.h
           if-no-files-found: warn
 
   build-windows-portable:

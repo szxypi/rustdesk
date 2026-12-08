@@ -109,6 +109,33 @@ const Map<String, Map<String, String>> kLanTranslations = {
     'zh-cn': '输入局域网 IP 或主机名（如 192.168.1.100）',
     'zh-tw': '輸入區域網路 IP 或主機名稱（如 192.168.1.100）',
   },
+  'Enter Remote ID or LAN IP (e.g. 192.168.1.100)': {
+    'en': 'Enter Remote ID or LAN IP (e.g. 192.168.1.100)',
+    'zh-cn': '输入远端 ID 或局域网 IP（如 192.168.1.100）',
+    'zh-tw': '輸入遠端 ID 或區域網路 IP（如 192.168.1.100）',
+  },
+  'Cloud Ready': {
+    'en': 'Cloud Ready',
+    'zh-cn': '云端就绪',
+    'zh-tw': '雲端就緒',
+  },
+  'Hybrid (LAN Direct + Cloud)': {
+    'en': 'Hybrid (LAN Direct + Cloud)',
+    'zh-cn': '混合模式（局域网直连 + 云端中继）',
+    'zh-tw': '混合模式（區域網路直連 + 雲端中繼）',
+  },
+  'hybrid_desk_tip': {
+    'en':
+        'Connect directly via LAN IP/port or remotely via your ID and password.',
+    'zh-cn': '可通过局域网地址直连，或通过 ID 与密码进行远程云控访问。',
+    'zh-tw': '可透過區域網路位址直連，或透過 ID 與密碼進行遠端雲控存取。',
+  },
+  'hybrid_about_banner': {
+    'en':
+        'RustDesk LAN + Cloud Edition\nDirect encrypted LAN & cloud remote desktop (2K/4K 60-144 FPS)',
+    'zh-cn': 'RustDesk 局域网直连 + 云控版\n局域网加密直连与云端远程桌面（支持 2K/4K 60-144 FPS）',
+    'zh-tw': 'RustDesk 區域網路直連 + 雲控版\n區域網路加密直連與雲端遠端桌面（支援 2K/4K 60-144 FPS）',
+  },
   'Click to copy': {
     'en': 'Click to copy',
     'zh-cn': '点击复制',

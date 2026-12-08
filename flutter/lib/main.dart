@@ -139,9 +139,15 @@ void runMainApp(bool startService) async {
   if (startService) {
     gFFI.serverModel.startService();
   }
-  await Future.wait([gFFI.abModel.loadCache(), gFFI.groupModel.loadCache()]);
-  gFFI.userModel.refreshCurrentUser();
   runApp(App());
+  // Defer cloud account/address-book/group cache loads off the first frame
+  // so main window startup and LAN discovery never stall.
+  WidgetsBinding.instance.addPostFrameCallback((_) {
+    Future<void>(() async {
+      await Future.wait([gFFI.abModel.loadCache(), gFFI.groupModel.loadCache()]);
+      gFFI.userModel.refreshCurrentUser();
+    });
+  });
 
   bool? alwaysOnTop;
   if (isDesktop) {
@@ -179,9 +185,13 @@ void runMobileApp() async {
   if (isAndroid) androidChannelInit();
   if (isAndroid) platformFFI.syncAndroidServiceAppDirConfigPath();
   draggablePositions.load();
-  await Future.wait([gFFI.abModel.loadCache(), gFFI.groupModel.loadCache()]);
-  gFFI.userModel.refreshCurrentUser();
   runApp(App());
+  WidgetsBinding.instance.addPostFrameCallback((_) {
+    Future<void>(() async {
+      await Future.wait([gFFI.abModel.loadCache(), gFFI.groupModel.loadCache()]);
+      gFFI.userModel.refreshCurrentUser();
+    });
+  });
   await initUniLinks();
 }
 

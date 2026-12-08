@@ -605,7 +605,8 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
 
   Widget getBottomAppBar() {
     final ffiModel = Provider.of<FfiModel>(context);
-    return BottomAppBar(
+    return RepaintBoundary(
+      child: BottomAppBar(
       elevation: 10,
       color: MyTheme.accent,
       child: Row(
@@ -705,6 +706,7 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
               )),
         ],
       ),
+    ),
     );
   }
 
@@ -727,10 +729,12 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
                   (_showEdit || chatKeyboardRequested),
               showGestureHelp: _showGestureHelp);
         }),
-        if (showCursorPaint) CursorPaint(widget.id),
+        if (showCursorPaint) RepaintBoundary(child: CursorPaint(widget.id)),
         if (gFFI.ffiModel.touchMode)
-          FloatingMouse(
-            ffi: gFFI,
+          RepaintBoundary(
+            child: FloatingMouse(
+              ffi: gFFI,
+            ),
           ),
       ]);
 
@@ -739,11 +743,13 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
         color: MyTheme.canvasColor,
         child: Stack(children: () {
           final paints = [
-            ImagePaint(ffiModel: gFFI.ffiModel),
+            RepaintBoundary(child: ImagePaint(ffiModel: gFFI.ffiModel)),
             Positioned(
               top: 10,
               right: 10,
-              child: QualityMonitor(gFFI.qualityMonitorModel),
+              child: RepaintBoundary(
+                child: QualityMonitor(gFFI.qualityMonitorModel),
+              ),
             ),
             SizedBox(
               width: 0,
@@ -779,8 +785,10 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
           // Holding a virtual button while another finger drags needs both pointers in the canvas
           // recognizers (isSpecialHoldDragActive), so these stay inside the gesture region.
           if (!gFFI.ffiModel.touchMode) {
-            paints.add(FloatingMouseWidgets(
-              ffi: gFFI,
+            paints.add(RepaintBoundary(
+              child: FloatingMouseWidgets(
+                ffi: gFFI,
+              ),
             ));
           }
           return paints;
@@ -789,12 +797,14 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
 
   Widget getBodyForDesktopWithListener() {
     final ffiModel = Provider.of<FfiModel>(context);
-    var paints = <Widget>[ImagePaint(ffiModel: ffiModel)];
+    var paints = <Widget>[
+      RepaintBoundary(child: ImagePaint(ffiModel: ffiModel)),
+    ];
     if (showCursorPaint) {
       final cursor = bind.sessionGetToggleOptionSync(
           sessionId: sessionId, arg: 'show-remote-cursor');
       if (ffiModel.keyboard || cursor) {
-        paints.add(CursorPaint(widget.id));
+        paints.add(RepaintBoundary(child: CursorPaint(widget.id)));
       }
     }
     return Container(
@@ -1358,6 +1368,7 @@ void showOptions(
       await toolbarViewStyle(context, id, gFFI);
   List<TRadioMenu<String>> imageQualityRadios =
       await toolbarImageQuality(context, id, gFFI);
+  List<TRadioMenu<int>> fpsRadios = await toolbarFps(context, id, gFFI);
   List<TRadioMenu<String>> codecRadios = await toolbarCodec(context, id, gFFI);
   List<TToggleMenu> cursorToggles = await toolbarCursor(context, id, gFFI);
   List<TToggleMenu> displayToggles =
@@ -1386,6 +1397,8 @@ void showOptions(
     var imageQuality =
         (imageQualityRadios.isNotEmpty ? imageQualityRadios[0].groupValue : '')
             .obs;
+    final RxInt fps = RxInt(
+        (fpsRadios.isNotEmpty ? fpsRadios[0].groupValue : kDefaultFps).toInt());
     var codec = (codecRadios.isNotEmpty ? codecRadios[0].groupValue : '').obs;
     final radios = [
       for (var e in viewStyleRadios)
@@ -1416,6 +1429,18 @@ void showOptions(
                   }
                 : null)),
       const Divider(color: MyTheme.border),
+      for (var e in fpsRadios)
+        Obx(() => getRadio<int>(
+            e.child,
+            e.value,
+            fps.value,
+            e.onChanged != null
+                ? (v) {
+                    e.onChanged?.call(v);
+                    if (v != null) fps.value = v;
+                  }
+                : null)),
+      if (fpsRadios.isNotEmpty) const Divider(color: MyTheme.border),
       for (var e in codecRadios)
         Obx(() => getRadio<String>(
             e.child,

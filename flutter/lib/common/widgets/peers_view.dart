@@ -5,6 +5,7 @@ import 'package:dynamic_layouts/dynamic_layouts.dart';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_hbb/consts.dart';
+import 'package:flutter_hbb/models/ab_model.dart';
 import 'package:flutter_hbb/models/peer_tab_model.dart';
 import 'package:flutter_hbb/models/state_model.dart';
 import 'package:get/get.dart';
@@ -87,6 +88,7 @@ class _PeersView extends StatefulWidget {
 /// State for the peer widget.
 class _PeersViewState extends State<_PeersView>
     with WindowListener, WidgetsBindingObserver {
+  static const int _maxQueryCount = 3;
   final HashMap<String, String> _emptyMessages = HashMap.from({
     LoadEvent.recent: 'empty_recent_tip',
     LoadEvent.favorite: 'empty_favorite_tip',
@@ -95,11 +97,16 @@ class _PeersViewState extends State<_PeersView>
   });
   final space = (isDesktop || isWebDesktop) ? 12.0 : 8.0;
   final _curPeers = <String>{};
+  var _lastQueryPeers = <String>{};
   var _lastWindowRestoreTime = DateTime.now();
+  var _queryCount = 0;
   var _exit = false;
   bool _isActive = true;
+  bool _isUsingPublicServer = true;
 
   Timer? _lanRefreshTimer;
+  Timer? _onlineDebounceTimer;
+  Timer? _onlinePollTimer;
 
   final _scrollController = ScrollController();
 
@@ -116,6 +123,8 @@ class _PeersViewState extends State<_PeersView>
           bind.mainLoadLanPeers();
         }
       });
+    } else {
+      _startCheckOnlines();
     }
     super.initState();
   }
@@ -123,6 +132,8 @@ class _PeersViewState extends State<_PeersView>
   @override
   void dispose() {
     _lanRefreshTimer?.cancel();
+    _onlineDebounceTimer?.cancel();
+    _onlinePollTimer?.cancel();
     windowManager.removeListener(this);
     WidgetsBinding.instance.removeObserver(this);
     _exit = true;
@@ -131,6 +142,7 @@ class _PeersViewState extends State<_PeersView>
 
   @override
   void onWindowFocus() {
+    _queryCount = 0;
     _isActive = true;
   }
 
@@ -146,6 +158,7 @@ class _PeersViewState extends State<_PeersView>
             const Duration(milliseconds: 300)) {
       return;
     }
+    _queryCount = _maxQueryCount;
     _isActive = false;
   }
 
@@ -154,6 +167,7 @@ class _PeersViewState extends State<_PeersView>
     // Window restore (on MacOS and Linux) also triggers `onWindowFocus()`.
     // But on Windows, it triggers `onWindowBlur()`, maybe it's a bug of the window manager.
     if (!isWindows) return;
+    _queryCount = 0;
     _isActive = true;
     _lastWindowRestoreTime = DateTime.now();
   }
@@ -171,6 +185,7 @@ class _PeersViewState extends State<_PeersView>
     if (isDesktop || isWebDesktop) return;
     if (state == AppLifecycleState.resumed) {
       _isActive = true;
+      _queryCount = 0;
     } else if (state == AppLifecycleState.inactive) {
       _isActive = false;
     }
@@ -220,6 +235,9 @@ class _PeersViewState extends State<_PeersView>
       _curPeers.add(peerId);
     } else {
       _curPeers.remove(peerId);
+    }
+    if (widget.peerTabIndex != PeerTabIndex.lan) {
+      _scheduleDebouncedOnlineQuery();
     }
   }
 
@@ -306,10 +324,44 @@ class _PeersViewState extends State<_PeersView>
     return body;
   }
 
+  void _scheduleDebouncedOnlineQuery() {
+    _onlineDebounceTimer?.cancel();
+    _onlineDebounceTimer = Timer(const Duration(seconds: 1), () {
+      if (_exit || !_isActive) return;
+      if (!setEquals(_curPeers, _lastQueryPeers)) {
+        _queryOnlines(false);
+      }
+    });
+  }
+
+  void _startCheckOnlines() {
+    () async {
+      final isPublic = await bind.mainIsUsingPublicServer();
+      if (_exit) return;
+      _isUsingPublicServer = isPublic;
+      final interval =
+          isPublic ? const Duration(seconds: 20) : const Duration(seconds: 6);
+      _onlinePollTimer?.cancel();
+      _onlinePollTimer = Timer.periodic(interval, (_) {
+        if (_exit || _curPeers.isEmpty) return;
+        final skipIfIsWeb =
+            isWeb && !(stateGlobal.isWebVisible && stateGlobal.isInMainPage);
+        final skipIfMobile = (isAndroid || isIOS) && !stateGlobal.isInMainPage;
+        if (skipIfIsWeb || skipIfMobile || !_isActive) return;
+        if (_queryCount < _maxQueryCount || !_isUsingPublicServer) {
+          bind.queryOnlines(ids: _curPeers.toList(growable: false));
+          _queryCount += 1;
+        }
+      });
+    }();
+  }
+
   _queryOnlines(bool isLoadEvent) {
     if (_curPeers.isNotEmpty) {
       bind.queryOnlines(ids: _curPeers.toList(growable: false));
+      _queryCount = 0;
     }
+    _lastQueryPeers = {..._curPeers};
   }
 
   Future<List<Peer>>? matchPeers(
@@ -389,8 +441,11 @@ abstract class BasePeersView extends StatelessWidget {
       case PeerTabIndex.lan:
         peers = gFFI.lanPeersModel;
         break;
-      default:
-        peers = gFFI.lanPeersModel;
+      case PeerTabIndex.ab:
+        peers = gFFI.abModel.peersModel;
+        break;
+      case PeerTabIndex.group:
+        peers = gFFI.groupModel.peersModel;
         break;
     }
     return _PeersView(
@@ -452,4 +507,89 @@ class DiscoveredPeersView extends BasePeersView {
             menuPadding: menuPadding,
           ),
         );
+}
+
+class AddressBookPeersView extends BasePeersView {
+  AddressBookPeersView(
+      {Key? key, EdgeInsets? menuPadding, ScrollController? scrollController})
+      : super(
+          key: key,
+          peerTabIndex: PeerTabIndex.ab,
+          peerFilter: (Peer peer) =>
+              _hitTag(gFFI.abModel.selectedTags, peer.tags),
+          peerCardBuilder: (Peer peer) => AddressBookPeerCard(
+            peer: peer,
+            menuPadding: menuPadding,
+          ),
+        );
+
+  static bool _hitTag(List<dynamic> selectedTags, List<dynamic> idents) {
+    if (selectedTags.isEmpty) {
+      return true;
+    }
+    final selectedNormalTags =
+        selectedTags.where((tag) => tag != kUntagged).toList();
+    if (selectedTags.contains(kUntagged)) {
+      if (idents.isEmpty) return true;
+      if (selectedNormalTags.isEmpty) return false;
+    }
+    if (gFFI.abModel.filterByIntersection.value) {
+      for (final tag in selectedNormalTags) {
+        if (!idents.contains(tag)) {
+          return false;
+        }
+      }
+      return true;
+    } else {
+      for (final tag in selectedNormalTags) {
+        if (idents.contains(tag)) {
+          return true;
+        }
+      }
+      return false;
+    }
+  }
+}
+
+class MyGroupPeerView extends BasePeersView {
+  MyGroupPeerView(
+      {Key? key, EdgeInsets? menuPadding, ScrollController? scrollController})
+      : super(
+          key: key,
+          peerTabIndex: PeerTabIndex.group,
+          peerFilter: filter,
+          peerCardBuilder: (Peer peer) => MyGroupPeerCard(
+            peer: peer,
+            menuPadding: menuPadding,
+          ),
+        );
+
+  static bool filter(Peer peer) {
+    final model = gFFI.groupModel;
+    if (model.searchAccessibleItemNameText.isNotEmpty) {
+      final text = model.searchAccessibleItemNameText.value.toLowerCase();
+      final searchPeersOfUser = model.users.any((user) =>
+          user.name == peer.loginName &&
+          (user.name.toLowerCase().contains(text) ||
+              user.displayNameOrName.toLowerCase().contains(text)));
+      final searchPeersOfDeviceGroup =
+          peer.device_group_name.toLowerCase().contains(text) &&
+              model.deviceGroups.any((g) => g.name == peer.device_group_name);
+      if (!searchPeersOfUser && !searchPeersOfDeviceGroup) {
+        return false;
+      }
+    }
+    if (model.selectedAccessibleItemName.isNotEmpty) {
+      if (model.isSelectedDeviceGroup.value) {
+        if (model.selectedAccessibleItemName.value != peer.device_group_name) {
+          return false;
+        }
+      } else {
+        if (model.selectedAccessibleItemName.value != peer.loginName) {
+          return false;
+        }
+      }
+    }
+    return true;
+  }
 }

@@ -4,6 +4,7 @@ import 'dart:convert';
 import 'package:flutter/material.dart';
 import 'package:flutter_hbb/consts.dart';
 import 'package:flutter_hbb/main.dart';
+import 'package:flutter_hbb/mobile/pages/settings_page.dart';
 import 'package:flutter_hbb/models/chat_model.dart';
 import 'package:flutter_hbb/models/platform_model.dart';
 import 'package:flutter_hbb/models/state_model.dart';
@@ -14,6 +15,9 @@ import '../common.dart';
 import '../common/formatter/id_formatter.dart';
 import '../desktop/pages/server_page.dart' as desktop;
 import '../desktop/widgets/tabbar_widget.dart';
+import '../mobile/pages/server_page.dart';
+import '../mobile/widgets/android_file_transfer_setup.dart';
+import '../utils/android_documents.dart';
 import 'model.dart';
 
 const kLoginDialogTag = "LOGIN";
@@ -31,7 +35,9 @@ class ServerModel with ChangeNotifier {
   bool _clipboardOk = false;
   bool _showElevation = false;
   bool hideCm = false;
-  int _connectStatus = 0; // LAN direct server status
+  int _connectStatus = 0; // Hybrid / LAN direct server status
+  int _cloudConnectStatus = 0; // Rendezvous / cloud server status
+  int _lanConnectStatus = 0; // LAN direct listener status
   List<String> _lanIps = [];
   int _lanPort = kDefaultLanDirectPort;
   String _lanError = "";
@@ -70,6 +76,10 @@ class ServerModel with ChangeNotifier {
   bool get showElevation => _showElevation;
 
   int get connectStatus => _connectStatus;
+
+  int get cloudConnectStatus => _cloudConnectStatus;
+
+  int get lanConnectStatus => _lanConnectStatus;
 
   List<String> get lanIps => _lanIps;
 
@@ -423,6 +433,14 @@ class ServerModel with ChangeNotifier {
         stopService();
       }
     } else {
+      if (isAndroid) {
+        try {
+          await AndroidDocuments.requireLogFolder();
+          await showAndroidFileTransferSetup(gFFI);
+        } catch (_) {
+          debugPrint('Folder setup failed; continuing service startup');
+        }
+      }
       await checkRequestNotificationPermission();
       if (bind.mainGetLocalOption(key: kOptionDisableFloatingWindow) != 'Y') {
         await checkFloatingWindowPermission();
@@ -489,6 +507,18 @@ class ServerModel with ChangeNotifier {
         _connectStatus = statusNum;
         changed = true;
       }
+      final cloudStatus =
+          connectionStatus['cloud_status_num'] as int? ?? statusNum;
+      if (cloudStatus != _cloudConnectStatus) {
+        _cloudConnectStatus = cloudStatus;
+        changed = true;
+      }
+      final lanStatus =
+          connectionStatus['lan_status_num'] as int? ?? statusNum;
+      if (lanStatus != _lanConnectStatus) {
+        _lanConnectStatus = lanStatus;
+        changed = true;
+      }
       if (statusNum == 0) {
         stateGlobal.svcStatus.value = SvcStatus.connecting;
       } else if (statusNum == 1) {
@@ -548,8 +578,10 @@ class ServerModel with ChangeNotifier {
       _hostname = data['hostname']?.toString() ?? '';
       if (data['running'] == true) {
         _connectStatus = 1;
+        _lanConnectStatus = 1;
       } else if (_lanError.isNotEmpty) {
         _connectStatus = -1;
+        _lanConnectStatus = -1;
       }
     } catch (_) {}
   }
@@ -748,6 +780,7 @@ class ServerModel with ChangeNotifier {
           crossAxisAlignment: CrossAxisAlignment.start,
           children: [
             Text(translate(contentTitle)),
+            ClientInfo(client),
             Text(
               translate(content),
               style: Theme.of(globalKey.currentContext!).textTheme.bodyMedium,
@@ -868,7 +901,24 @@ class ServerModel with ChangeNotifier {
     }
   }
 
-  void androidUpdatekeepScreenOn() async {}
+  void androidUpdatekeepScreenOn() async {
+    if (!isAndroid) return;
+    var floatingWindowDisabled =
+        bind.mainGetLocalOption(key: kOptionDisableFloatingWindow) == "Y" ||
+            !await AndroidPermissionManager.check(kSystemAlertWindow);
+    final keepScreenOn = floatingWindowDisabled
+        ? KeepScreenOn.never
+        : optionToKeepScreenOn(
+            bind.mainGetLocalOption(key: kOptionKeepScreenOn));
+    final on = ((keepScreenOn == KeepScreenOn.serviceOn) && _isStart) ||
+        (keepScreenOn == KeepScreenOn.duringControlled &&
+            _clients.map((e) => !e.disconnected).isNotEmpty);
+    if (on) {
+      WakelockManager.enable(_wakelockKey, isServer: true);
+    } else {
+      WakelockManager.disable(_wakelockKey);
+    }
+  }
 }
 
 enum ClientType {

@@ -7,11 +7,13 @@ import 'package:flutter_hbb/common.dart';
 import 'package:flutter_hbb/common/lan_l10n.dart';
 import 'package:flutter_hbb/common/shared_state.dart';
 import 'package:flutter_hbb/common/widgets/dialog.dart';
+import 'package:flutter_hbb/common/widgets/login.dart';
 import 'package:flutter_hbb/consts.dart';
 import 'package:flutter_hbb/desktop/widgets/remote_toolbar.dart';
 import 'package:flutter_hbb/models/model.dart';
 import 'package:flutter_hbb/models/platform_model.dart';
 import 'package:flutter_hbb/models/shortcut_model.dart';
+import 'package:flutter_hbb/utils/multi_window_manager.dart';
 import 'package:get/get.dart';
 import 'package:url_launcher/url_launcher.dart';
 
@@ -619,6 +621,26 @@ List<TTextMenu> toolbarControls(BuildContext context, String id, FFI ffi) {
             onPressed: () => connectWithToken(isTcpTunneling: true)),
       );
     }
+  }
+  // note
+  if (isDefaultConn && !bind.isDisableAccount()) {
+    v.add(
+      TTextMenu(
+          child: Text(translate('Note')),
+          onPressed: () async {
+            bool isLogin =
+                bind.mainGetLocalOption(key: 'access_token').isNotEmpty;
+            if (!isLogin) {
+              final res = await loginDialog();
+              if (res != true) return;
+              if (isDesktop) {
+                rustDeskWinManager.call(
+                    WindowType.Main, kWindowRefreshCurrentUser, "");
+              }
+            }
+            showAuditDialog(ffi);
+          }),
+    );
   }
   // divider
   if (isDefaultConn && (isDesktop || isWebDesktop)) {

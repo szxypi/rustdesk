@@ -15,6 +15,7 @@ import 'package:flutter_hbb/common/widgets/keyboard_shortcuts/page_body.dart';
 import 'package:flutter_hbb/desktop/pages/desktop_keyboard_shortcuts_page.dart';
 import 'package:flutter_hbb/desktop/pages/desktop_tab_page.dart';
 import 'package:flutter_hbb/desktop/widgets/remote_toolbar.dart';
+import 'package:flutter_hbb/mobile/widgets/dialog.dart';
 import 'package:flutter_hbb/models/platform_model.dart';
 import 'package:flutter_hbb/models/printer_model.dart';
 import 'package:flutter_hbb/models/server_model.dart';
@@ -25,6 +26,7 @@ import 'package:provider/provider.dart';
 import 'package:url_launcher/url_launcher.dart';
 
 import '../../common/widgets/dialog.dart';
+import '../../common/widgets/login.dart';
 
 const double _kTabWidth = 200;
 const double _kTabHeight = 42;
@@ -54,6 +56,7 @@ enum SettingsTabKey {
   safety,
   network,
   display,
+  account,
   printer,
   about,
 }
@@ -72,6 +75,7 @@ class DesktopSettingPage extends StatefulWidget {
         bind.mainGetBuildinOption(key: kOptionHideNetworkSetting) != 'Y')
       SettingsTabKey.network,
     if (!bind.isIncomingOnly()) SettingsTabKey.display,
+    if (!bind.isDisableAccount()) SettingsTabKey.account,
     if (isWindows &&
         !bind.isDisableSettings() &&
         bind.mainGetBuildinOption(key: kOptionHideRemotePrinterSetting) != 'Y')
@@ -207,6 +211,10 @@ class _DesktopSettingPageState extends State<DesktopSettingPage>
           settingTabs.add(_TabInfo(tab, 'Display',
               Icons.desktop_windows_outlined, Icons.desktop_windows));
           break;
+        case SettingsTabKey.account:
+          settingTabs.add(
+              _TabInfo(tab, 'Account', Icons.person_outline, Icons.person));
+          break;
         case SettingsTabKey.printer:
           settingTabs
               .add(_TabInfo(tab, 'Printer', Icons.print_outlined, Icons.print));
@@ -235,6 +243,9 @@ class _DesktopSettingPageState extends State<DesktopSettingPage>
           break;
         case SettingsTabKey.display:
           children.add(const _Display());
+          break;
+        case SettingsTabKey.account:
+          children.add(const _Account());
           break;
         case SettingsTabKey.printer:
           children.add(const _Printer());
@@ -615,6 +626,27 @@ class _GeneralState extends State<_General>
           'Capture screen using DirectX',
           kOptionDirectxCapture,
         ),
+      if (!isWeb && !incomingOnly) ...[
+        _OptionCheckBox(
+          context,
+          'Enable TCP hole punching',
+          kOptionEnableTcpPunch,
+          isServer: false,
+        ),
+        _OptionCheckBox(
+          context,
+          'Enable UDP hole punching',
+          kOptionEnableUdpPunch,
+          isServer: false,
+        ),
+        _OptionCheckBox(
+          context,
+          'Enable IPv6 P2P connection',
+          kOptionEnableIpv6Punch,
+          isServer: false,
+        ),
+      ],
+      if (!incomingOnly) ...webrtcOptions(context),
       if (!isWeb && !incomingOnly)
         Tooltip(
           message: translate('sync-clipboard-between-sessions-tip'),
@@ -637,6 +669,21 @@ class _GeneralState extends State<_General>
       ));
     }
 
+    if (!bind.isDisableAccount()) {
+      children.add(_OptionCheckBox(
+        context,
+        'note-at-conn-end-tip',
+        kOptionAllowAskForNoteAtEndOfConnection,
+        isServer: false,
+        optSetter: (key, value) async {
+          if (value && !gFFI.userModel.isLogin) {
+            final res = await loginDialog();
+            if (res != true) return;
+          }
+          await mainSetLocalBoolOption(key, value);
+        },
+      ));
+    }
     children.add(_OptionCheckBox(
       context,
       'Show monitor switch button on the main toolbar',
@@ -2018,6 +2065,7 @@ class _NetworkState extends State<_Network> with AutomaticKeepAliveClientMixin {
         block: locked,
         child: Column(children: [
           network(context),
+          cloudNetwork(context),
         ]),
       ),
     ]).marginOnly(bottom: _kListViewBottomMargin);
@@ -2050,8 +2098,9 @@ class _NetworkState extends State<_Network> with AutomaticKeepAliveClientMixin {
         builder: (context, model, _) {
           final ips = model.lanIps;
           final port = model.lanPort;
-          final isReady = model.connectStatus == 1;
-          final isError = model.connectStatus == -1 || model.lanError.isNotEmpty;
+          final isReady = model.lanConnectStatus == 1;
+          final isError =
+              model.lanConnectStatus == -1 || model.lanError.isNotEmpty;
           final dotColor = isReady
               ? const Color.fromARGB(255, 50, 190, 166)
               : (isError
@@ -2059,7 +2108,7 @@ class _NetworkState extends State<_Network> with AutomaticKeepAliveClientMixin {
                   : kColorWarn);
           final statusText = formatLanBottomStatus(
             stopped: false,
-            statusNum: model.connectStatus,
+            statusNum: model.lanConnectStatus,
             primaryIp: model.primaryLanIp,
             port: port,
             error: model.lanError,
@@ -2177,6 +2226,169 @@ class _NetworkState extends State<_Network> with AutomaticKeepAliveClientMixin {
           );
         },
       ),
+    );
+  }
+
+  Widget cloudNetwork(BuildContext context) {
+    final hideServer =
+        bind.mainGetBuildinOption(key: kOptionHideServerSetting) == 'Y';
+    final hideProxy =
+        isWeb || bind.mainGetBuildinOption(key: kOptionHideProxySetting) == 'Y';
+    final hideWebSocket = isWeb ||
+        bind.mainGetBuildinOption(key: kOptionHideWebSocketSetting) == 'Y';
+
+    if (hideServer && hideProxy && hideWebSocket) {
+      return const Offstage();
+    }
+
+    Widget listTile({
+      required IconData icon,
+      required String title,
+      VoidCallback? onTap,
+      Widget? trailing,
+      bool showTooltip = false,
+      String tooltipMessage = '',
+    }) {
+      final titleWidget = showTooltip
+          ? Row(
+              children: [
+                Tooltip(
+                  waitDuration: const Duration(milliseconds: 1000),
+                  message: translate(tooltipMessage),
+                  child: Row(
+                    children: [
+                      Text(
+                        translate(title),
+                        style: const TextStyle(fontSize: _kContentFontSize),
+                      ),
+                      const SizedBox(width: 5),
+                      Icon(
+                        Icons.help_outline,
+                        size: 14,
+                        color: Theme.of(context)
+                            .textTheme
+                            .titleLarge
+                            ?.color
+                            ?.withOpacity(0.7),
+                      ),
+                    ],
+                  ),
+                ),
+              ],
+            )
+          : Text(
+              translate(title),
+              style: const TextStyle(fontSize: _kContentFontSize),
+            );
+
+      return ListTile(
+        leading: Icon(icon, color: _accentColor),
+        title: titleWidget,
+        enabled: !locked,
+        onTap: onTap,
+        trailing: trailing,
+        shape: RoundedRectangleBorder(
+          borderRadius: BorderRadius.circular(10),
+        ),
+        contentPadding: const EdgeInsets.symmetric(horizontal: 16),
+        minLeadingWidth: 0,
+        horizontalTitleGap: 10,
+      );
+    }
+
+    Widget switchWidget(IconData icon, String title, String tooltipMessage,
+            String optionKey) =>
+        listTile(
+          icon: icon,
+          title: title,
+          showTooltip: true,
+          tooltipMessage: tooltipMessage,
+          trailing: Switch(
+            value: mainGetBoolOptionSync(optionKey),
+            onChanged: locked || isOptionFixed(optionKey)
+                ? null
+                : (value) {
+                    mainSetBoolOption(optionKey, value);
+                    setState(() {});
+                  },
+          ),
+        );
+
+    final outgoingOnly = bind.isOutgoingOnly();
+    const divider = Divider(height: 1, indent: 16, endIndent: 16);
+    return _Card(
+      title: 'Network',
+      children: [
+        Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            if (!hideServer)
+              listTile(
+                icon: Icons.dns_outlined,
+                title: 'ID/Relay Server',
+                onTap: () => showServerSettings(gFFI.dialogManager, setState),
+              ),
+            if (!hideProxy && !hideServer) divider,
+            if (!hideProxy)
+              listTile(
+                icon: Icons.network_ping_outlined,
+                title: 'Socks5/Http(s) Proxy',
+                onTap: changeSocks5Proxy,
+              ),
+            if (!hideWebSocket && (!hideServer || !hideProxy)) divider,
+            if (!hideWebSocket)
+              switchWidget(
+                  Icons.web_asset_outlined,
+                  'Use WebSocket',
+                  '${translate('websocket_tip')}\n\n${translate('server-oss-not-support-tip')}',
+                  kOptionAllowWebSocket),
+            if (!isWeb)
+              futureBuilder(
+                future: bind.mainIsUsingPublicServer(),
+                hasData: (isUsingPublicServer) {
+                  if (isUsingPublicServer) {
+                    return const Offstage();
+                  } else {
+                    return Column(
+                      children: [
+                        if (!hideServer || !hideProxy || !hideWebSocket)
+                          divider,
+                        switchWidget(
+                            Icons.no_encryption_outlined,
+                            'Allow insecure TLS fallback',
+                            'allow-insecure-tls-fallback-tip',
+                            kOptionAllowInsecureTLSFallback),
+                        if (!outgoingOnly) divider,
+                        if (!outgoingOnly)
+                          listTile(
+                            icon: Icons.lan_outlined,
+                            title: 'Disable UDP',
+                            showTooltip: true,
+                            tooltipMessage:
+                                '${translate('disable-udp-tip')}\n\n${translate('server-oss-not-support-tip')}',
+                            trailing: Switch(
+                              value: bind.mainGetOptionSync(
+                                      key: kOptionDisableUdp) ==
+                                  'Y',
+                              onChanged:
+                                  locked || isOptionFixed(kOptionDisableUdp)
+                                      ? null
+                                      : (value) async {
+                                          await bind.mainSetOption(
+                                              key: kOptionDisableUdp,
+                                              value: value ? 'Y' : 'N');
+                                          setState(() {});
+                                        },
+                            ),
+                          ),
+                      ],
+                    );
+                  }
+                },
+              ),
+          ],
+        ),
+      ],
     );
   }
 }
@@ -2553,6 +2765,108 @@ class _DisplayState extends State<_Display>
   }
 }
 
+class _Account extends StatefulWidget {
+  const _Account({Key? key}) : super(key: key);
+
+  @override
+  State<_Account> createState() => _AccountState();
+}
+
+class _AccountState extends State<_Account> with AutomaticKeepAliveClientMixin {
+  @override
+  bool get wantKeepAlive => true;
+  final _scrollController = ScrollController();
+
+  @override
+  void dispose() {
+    _scrollController.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    super.build(context);
+    return ListView(
+      controller: _scrollController,
+      children: [
+        _Card(title: 'Account', children: [accountAction(), useInfo()]),
+      ],
+    ).marginOnly(bottom: _kListViewBottomMargin);
+  }
+
+  Widget accountAction() {
+    return Obx(() => _Button(
+        gFFI.userModel.userName.value.isEmpty
+            ? 'Login'
+            : '${translate('Logout')} (${gFFI.userModel.accountLabelWithHandle})',
+        () => {
+              gFFI.userModel.userName.value.isEmpty
+                  ? loginDialog()
+                  : logOutConfirmDialog()
+            }));
+  }
+
+  Widget useInfo() {
+    return Obx(() => Offstage(
+          offstage: gFFI.userModel.userName.value.isEmpty,
+          child: Container(
+            padding: const EdgeInsets.all(12),
+            decoration: BoxDecoration(
+              color: Theme.of(context).colorScheme.surfaceContainerHighest,
+              borderRadius: BorderRadius.circular(10),
+            ),
+            child: Builder(builder: (context) {
+              final avatarWidget = _buildUserAvatar();
+              return Row(
+                children: [
+                  if (avatarWidget != null) avatarWidget,
+                  const SizedBox(width: 12),
+                  Expanded(
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        Text(
+                          gFFI.userModel.displayNameOrUserName,
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: const TextStyle(
+                            fontSize: 16,
+                            fontWeight: FontWeight.w600,
+                          ),
+                        ),
+                        const SizedBox(height: 2),
+                        SelectionArea(
+                          child: Text(
+                            '@${gFFI.userModel.userName.value}',
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: TextStyle(
+                              fontSize: 13,
+                              color:
+                                  Theme.of(context).textTheme.bodySmall?.color,
+                            ),
+                          ),
+                        ),
+                      ],
+                    ),
+                  ),
+                ],
+              );
+            }),
+          ),
+        )).marginOnly(left: 18, top: 16);
+  }
+
+  Widget? _buildUserAvatar() {
+    final avatar =
+        bind.mainResolveAvatarUrl(avatar: gFFI.userModel.avatar.value);
+    return buildAvatarWidget(
+      avatar: avatar,
+      size: 44,
+    );
+  }
+}
+
 class _Checkbox extends StatefulWidget {
   final String label;
   final bool Function() getValue;
@@ -2787,15 +3101,18 @@ class _AboutState extends State<_About> with AutomaticKeepAliveClientMixin {
       final version = await bind.mainGetVersion();
       final buildDate = await bind.mainGetBuildDate();
       final fingerprint = await bind.mainGetFingerprint();
+      final myId = await bind.mainGetMyId();
       return {
         'version': version,
         'buildDate': buildDate,
         'fingerprint': fingerprint,
+        'myId': myId,
       };
     }(), hasData: (data) {
       final version = data['version'].toString();
       final buildDate = data['buildDate'].toString();
       final fingerprint = data['fingerprint'].toString();
+      final myId = data['myId'].toString();
       return SingleChildScrollView(
         controller: _scrollController,
         child: _Card(title: 'About RustDesk', children: [
@@ -2815,16 +3132,20 @@ class _AboutState extends State<_About> with AutomaticKeepAliveClientMixin {
                 SelectionArea(
                     child: Text('${translate('Fingerprint')}: $fingerprint')
                         .marginSymmetric(vertical: 4.0)),
+              if (myId.isNotEmpty)
+                SelectionArea(
+                    child: Text('${translate('ID')}: $myId')
+                        .marginSymmetric(vertical: 4.0)),
               SelectionArea(
                   child: Text(
                           '${translate('LAN Address')}: ${gFFI.serverModel.primaryLanAddress.isNotEmpty ? gFFI.serverModel.primaryLanAddress : ":${gFFI.serverModel.lanPort}"}')
                       .marginSymmetric(vertical: 4.0)),
               SelectionArea(
                   child: Text(
-                          '${translate('Mode')}: ${translate('LAN-Only Direct (Zero Cloud Servers)')}')
+                          '${translate('Mode')}: ${translate('Hybrid (LAN Direct + Cloud)')}')
                       .marginSymmetric(vertical: 4.0)),
               Container(
-                decoration: const BoxDecoration(color: Color(0xFF2c8cff)),
+                decoration: const BoxDecoration(color: Color(0xFF10B981)),
                 padding:
                     const EdgeInsets.symmetric(vertical: 20, horizontal: 12),
                 child: SelectionArea(
@@ -2835,7 +3156,7 @@ class _AboutState extends State<_About> with AutomaticKeepAliveClientMixin {
                         crossAxisAlignment: CrossAxisAlignment.start,
                         children: [
                           Text(
-                            translate('lan_about_banner'),
+                            translate('hybrid_about_banner'),
                             style: const TextStyle(color: Colors.white),
                           ),
                         ],

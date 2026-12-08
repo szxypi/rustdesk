@@ -1356,10 +1356,12 @@ void showOnBlockDialog(
       showRequestElevationDialog(sessionId, dialogManager);
     }
 
+    final blockTip = type == 'on-uac'
+        ? "${translate(text)}\n\n${translate('on_uac_lock_screen_tip')}"
+        : "${translate(text)}\n\n${translate('request_elevation_tip')}";
     return CustomAlertDialog(
       title: null,
-      content: msgboxContent(type, title,
-          "${translate(text)}${type.contains('uac') ? '\n' : '\n\n'}${translate('request_elevation_tip')}"),
+      content: msgboxContent(type, title, blockTip),
       actions: [
         dialogButton('Wait', onPressed: close, isOutline: true),
         dialogButton('Request Elevation', onPressed: submit),

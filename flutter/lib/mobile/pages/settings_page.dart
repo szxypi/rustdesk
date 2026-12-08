@@ -3,6 +3,7 @@ import 'dart:convert';
 import 'dart:typed_data';
 
 import 'package:flutter/material.dart';
+import 'package:flutter_hbb/common/lan_l10n.dart';
 import 'package:flutter_hbb/common/widgets/setting_widgets.dart';
 import 'package:flutter_hbb/desktop/pages/desktop_setting_page.dart';
 import 'package:get/get.dart';
@@ -1318,6 +1319,21 @@ class __DisplayPageState extends State<_DisplayPage> {
               tail: customImageQualitySetting(),
               showTail: showCustomImageQuality,
               notCloseValue: kRemoteImageQualityCustom,
+            ),
+            _getPopupDialogRadioEntry(
+              title: 'Default Frame Rate (FPS)',
+              list: kLanFpsPresets
+                  .map((fps) => _RadioEntry('$fps FPS', fps.toString()))
+                  .toList(),
+              getter: () => parseLanFpsOption(
+                      bind.mainGetUserDefaultOption(key: 'custom-fps'))
+                  .toString(),
+              asyncSetter: isOptionFixed('custom-fps')
+                  ? null
+                  : (value) async {
+                      await bind.mainSetUserDefaultOption(
+                          key: 'custom-fps', value: value);
+                    },
             ),
             _getPopupDialogRadioEntry(
               title: 'Default Codec',

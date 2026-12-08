@@ -99,7 +99,8 @@ class _OnlineStatusWidgetState extends State<OnlineStatusWidget> {
           return Obx(() {
             widget.onSvcStatusChanged?.call();
             final stopped = _svcStopped.value;
-            final statusNum = serverModel.connectStatus;
+            final statusNum = serverModel.lanConnectStatus;
+            final cloudReady = !stopped && serverModel.cloudConnectStatus == 1;
             final port = serverModel.lanPort;
             final error = serverModel.lanError;
             final primaryIp = serverModel.primaryLanIp;
@@ -152,6 +153,24 @@ class _OnlineStatusWidgetState extends State<OnlineStatusWidget> {
                     ),
                   ),
                 ),
+                if (!isIncomingOnly && cloudReady)
+                  Container(
+                    margin: const EdgeInsets.only(left: 8),
+                    padding:
+                        const EdgeInsets.symmetric(horizontal: 8, vertical: 2),
+                    decoration: BoxDecoration(
+                      color: const Color.fromARGB(32, 50, 190, 166),
+                      borderRadius: BorderRadius.circular(10),
+                    ),
+                    child: Text(
+                      translate('Cloud Ready'),
+                      style: const TextStyle(
+                        fontSize: 12,
+                        color: Color.fromARGB(255, 50, 190, 166),
+                        fontWeight: FontWeight.w500,
+                      ),
+                    ),
+                  ),
                 if (!isIncomingOnly && isReady && peerCount > 0)
                   Container(
                     margin: const EdgeInsets.only(left: 10),
@@ -463,6 +482,7 @@ class _ConnectionPageState extends State<ConnectionPage>
                                   .contains(textToFind) ||
                               peer.alias.toLowerCase().contains(textToFind))
                           .toList();
+                      _allPeersLoader.queryOnlines(_autocompleteOpts);
                     }
                     return _autocompleteOpts;
                   },
@@ -495,7 +515,7 @@ class _ConnectionPageState extends State<ConnectionPage>
                               hintText: _idInputFocused.value
                                   ? null
                                   : translate(
-                                      'Enter LAN IP or Hostname (e.g. 192.168.1.100)'),
+                                      'Enter Remote ID or LAN IP (e.g. 192.168.1.100)'),
                               hintStyle: const TextStyle(fontSize: 15),
                               contentPadding: const EdgeInsets.symmetric(
                                   horizontal: 15, vertical: 13)),

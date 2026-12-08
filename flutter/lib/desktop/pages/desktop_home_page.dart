@@ -187,13 +187,15 @@ class _DesktopHomePageState extends State<DesktopHomePage>
         final primaryIp = model.primaryLanIp;
         final port = model.lanPort;
         final primaryCopyValue = model.primaryLanAddress;
+        final cloudIdText = model.serverId.text.trim();
         final lang = activeLanLang();
 
         return Obx(() {
           final isStopped = svcStopped.value;
-          final isReady = !isStopped && model.connectStatus == 1;
+          final lanStatus = model.lanConnectStatus;
+          final isReady = !isStopped && lanStatus == 1;
           final isError =
-              isStopped || model.connectStatus == -1 || model.lanError.isNotEmpty;
+              isStopped || lanStatus == -1 || model.lanError.isNotEmpty;
           final statusColor = isReady
               ? const Color.fromARGB(255, 50, 190, 166)
               : (isError
@@ -201,7 +203,7 @@ class _DesktopHomePageState extends State<DesktopHomePage>
                   : kColorWarn);
           final statusLine = formatLanLeftStatus(
             stopped: isStopped,
-            statusNum: model.connectStatus,
+            statusNum: lanStatus,
             port: port,
             error: model.lanError,
             lang: lang,
@@ -361,6 +363,62 @@ class _DesktopHomePageState extends State<DesktopHomePage>
                                   ),
                                 );
                               }).toList(),
+                            ),
+                          ],
+                          if (cloudIdText.isNotEmpty) ...[
+                            const SizedBox(height: 8),
+                            Row(
+                              children: [
+                                Text(
+                                  translate("ID"),
+                                  style: TextStyle(
+                                    fontSize: 11.5,
+                                    color: textColor?.withOpacity(0.55),
+                                  ),
+                                ),
+                                const SizedBox(width: 6),
+                                Expanded(
+                                  child: Tooltip(
+                                    message:
+                                        "${translate('Click to copy')}: $cloudIdText",
+                                    child: GestureDetector(
+                                      onTap: () {
+                                        Clipboard.setData(
+                                            ClipboardData(text: cloudIdText));
+                                        showToast(translate("Copied"));
+                                      },
+                                      child: AutoSizeText(
+                                        cloudIdText,
+                                        maxLines: 1,
+                                        minFontSize: 11,
+                                        style: const TextStyle(
+                                          fontSize: 13.5,
+                                          fontWeight: FontWeight.w600,
+                                        ),
+                                      ),
+                                    ),
+                                  ),
+                                ),
+                                Tooltip(
+                                  message: translate("Copy"),
+                                  child: InkWell(
+                                    borderRadius: BorderRadius.circular(6),
+                                    onTap: () {
+                                      Clipboard.setData(
+                                          ClipboardData(text: cloudIdText));
+                                      showToast(translate("Copied"));
+                                    },
+                                    child: Padding(
+                                      padding: const EdgeInsets.all(3),
+                                      child: Icon(
+                                        Icons.copy_rounded,
+                                        size: 14,
+                                        color: textColor?.withOpacity(0.6),
+                                      ),
+                                    ),
+                                  ),
+                                ),
+                              ],
                             ),
                           ],
                         ],
@@ -533,7 +591,7 @@ class _DesktopHomePageState extends State<DesktopHomePage>
           ),
           if (!isOutgoingOnly)
             Text(
-              translate("lan_desk_tip"),
+              translate("hybrid_desk_tip"),
               overflow: TextOverflow.clip,
               style: Theme.of(context).textTheme.bodySmall,
             ),
@@ -771,6 +829,7 @@ class _DesktopHomePageState extends State<DesktopHomePage>
   void initState() {
     super.initState();
     _updateTimer = periodic_immediate(const Duration(seconds: 2), () async {
+      await gFFI.serverModel.fetchID();
       final error = await bind.mainGetError();
       if (systemError != error && mounted) {
         systemError = error;
@@ -853,7 +912,7 @@ class _DesktopHomePageState extends State<DesktopHomePage>
       if (call.method == kWindowMainWindowOnTop) {
         windowOnTop(null);
       } else if (call.method == kWindowRefreshCurrentUser) {
-        // Cloud account refresh is disabled in LAN-only mode.
+        gFFI.userModel.refreshCurrentUser();
       } else if (call.method == kWindowGetScreenList) {
         return jsonEncode(
             (await window_size.getScreenList()).map(screenToMap).toList());

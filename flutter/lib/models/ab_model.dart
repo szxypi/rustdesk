@@ -67,7 +67,6 @@ class AbModel {
 
   var _syncAllFromRecent = true;
   var _syncFromRecentLock = false;
-  var _timerCounter = 0;
   var _cacheLoadOnceFlag = false;
   var _pulledOnce = false;
   var listInitialized = false;
@@ -84,13 +83,11 @@ class AbModel {
         getInitPeers: () => currentAbPeers,
         loadEvent: LoadEvent.addressBook);
     if (desktopType == DesktopType.main) {
-      Timer.periodic(Duration(milliseconds: 500), (timer) async {
-        if (_timerCounter++ % 6 == 0) {
-          if (!gFFI.userModel.isLogin) return;
-          if (!listInitialized) return;
-          if (!current.initialized || !current.canWrite()) return;
-          _syncFromRecent();
-        }
+      Timer.periodic(const Duration(seconds: 3), (timer) async {
+        if (!gFFI.userModel.isLogin) return;
+        if (!listInitialized) return;
+        if (!current.initialized || !current.canWrite()) return;
+        _syncFromRecent();
       });
     }
   }
@@ -595,7 +592,7 @@ class AbModel {
     await bind.mainSetLocalOption(
         key: syncAbOption, value: v ? 'Y' : defaultOptionNo);
     _syncAllFromRecent = true;
-    _timerCounter = 0;
+  // Reset sync throttle (no-op with 3s periodic timer).
   }
 
 // #endregion
