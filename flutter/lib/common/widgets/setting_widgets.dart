@@ -25,12 +25,12 @@ customImageQualityWidget(
 
   final RxBool moreQualityChecked = RxBool(qualityValue.value > kMaxQuality);
   final debouncerQuality = Debouncer<double>(
-    Duration(milliseconds: 1000),
+    const Duration(milliseconds: 250),
     onChanged: setQuality,
     initialValue: qualityValue.value,
   );
   final debouncerFps = Debouncer<double>(
-    Duration(milliseconds: 1000),
+    const Duration(milliseconds: 250),
     onChanged: setFps,
     initialValue: fpsValue.value,
   );
@@ -112,35 +112,60 @@ customImageQualityWidget(
               ],
             )),
       if (showFps)
-        Obx(() => Row(
+        Obx(() => Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
               children: [
-                Expanded(
-                  flex: 3,
-                  child: Slider(
-                    value: fpsValue.value,
-                    min: kMinFps,
-                    max: kMaxFps,
-                    divisions: ((kMaxFps - kMinFps) / 5).round(),
-                    onChanged: setFps == null
-                        ? null
-                        : (double value) async {
-                            fpsValue.value = value;
-                            debouncerFps.value = value;
-                          },
+                Row(
+                  children: [
+                    Expanded(
+                      flex: 3,
+                      child: Slider(
+                        value: fpsValue.value.clamp(kMinFps, kMaxFps),
+                        min: kMinFps,
+                        max: kMaxFps,
+                        divisions: (kMaxFps - kMinFps).round(),
+                        onChanged: setFps == null
+                            ? null
+                            : (double value) async {
+                                fpsValue.value = value;
+                                debouncerFps.value = value;
+                              },
+                      ),
+                    ),
+                    Expanded(
+                        flex: 1,
+                        child: Text(
+                          '${fpsValue.value.round()}',
+                          style: const TextStyle(fontSize: 15),
+                        )),
+                    Expanded(
+                        flex: 2,
+                        child: Text(
+                          translate('FPS'),
+                          style: const TextStyle(fontSize: 15),
+                        ))
+                  ],
+                ),
+                Padding(
+                  padding: const EdgeInsets.only(left: 12, bottom: 6),
+                  child: Wrap(
+                    spacing: 6,
+                    runSpacing: 6,
+                    children: kLanFpsPresets.map((preset) {
+                      final selected = fpsValue.value.round() == preset;
+                      return ChoiceChip(
+                        label: Text('$preset FPS'),
+                        selected: selected,
+                        onSelected: setFps == null
+                            ? null
+                            : (_) {
+                                fpsValue.value = preset.toDouble();
+                                debouncerFps.value = preset.toDouble();
+                              },
+                      );
+                    }).toList(),
                   ),
                 ),
-                Expanded(
-                    flex: 1,
-                    child: Text(
-                      '${fpsValue.value.round()}',
-                      style: const TextStyle(fontSize: 15),
-                    )),
-                Expanded(
-                    flex: 2,
-                    child: Text(
-                      translate('FPS'),
-                      style: const TextStyle(fontSize: 15),
-                    ))
               ],
             )),
     ],

@@ -886,6 +886,27 @@ Future<List<TRadioMenu<String>>> toolbarImageQuality(
   ], ownedActionIds: _kToolbarImageQualityActionIds);
 }
 
+Future<List<TRadioMenu<int>>> toolbarFps(
+    BuildContext context, String id, FFI ffi) async {
+  final sessionId = ffi.sessionId;
+  final fpsOption =
+      await bind.sessionGetOption(sessionId: sessionId, arg: 'custom-fps');
+  final currentFps = int.tryParse(fpsOption ?? '') ?? kDefaultFps.round();
+  onChanged(int? value) async {
+    if (value == null) return;
+    await bind.sessionSetCustomFps(sessionId: sessionId, fps: value);
+  }
+
+  return kLanFpsPresets
+      .map((fps) => TRadioMenu<int>(
+            child: Text('$fps FPS'),
+            value: fps,
+            groupValue: currentFps,
+            onChanged: onChanged,
+          ))
+      .toList();
+}
+
 Future<List<TRadioMenu<String>>> toolbarCodec(
     BuildContext context, String id, FFI ffi) async {
   final sessionId = ffi.sessionId;
@@ -938,11 +959,11 @@ Future<List<TRadioMenu<String>>> toolbarCodec(
   }
   return _registerRadioMenuShortcuts(ffi, [
     radio(autoLabel, 'auto', true, kShortcutActionCodecAuto),
-    if (codecs[0]) radio('VP8', 'vp8', codecs[0], kShortcutActionCodecVp8),
+    if (codecs[3]) radio('H265', 'h265', codecs[3], kShortcutActionCodecH265),
+    if (codecs[2]) radio('H264', 'h264', codecs[2], kShortcutActionCodecH264),
     radio('VP9', 'vp9', true, kShortcutActionCodecVp9),
     if (codecs[1]) radio('AV1', 'av1', codecs[1], kShortcutActionCodecAv1),
-    if (codecs[2]) radio('H264', 'h264', codecs[2], kShortcutActionCodecH264),
-    if (codecs[3]) radio('H265', 'h265', codecs[3], kShortcutActionCodecH265),
+    if (codecs[0]) radio('VP8', 'vp8', codecs[0], kShortcutActionCodecVp8),
   ], ownedActionIds: _kToolbarCodecActionIds);
 }
 

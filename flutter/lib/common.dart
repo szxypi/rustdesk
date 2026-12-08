@@ -1,6 +1,5 @@
 import 'dart:async';
 import 'dart:convert';
-import 'dart:math';
 
 import 'package:back_button_interceptor/back_button_interceptor.dart';
 import 'package:desktop_multi_window/desktop_multi_window.dart';
@@ -1680,6 +1679,9 @@ bool mainGetPeerBoolOptionSync(String id, String key) {
 Future<bool> matchPeer(
     String searchText, Peer peer, PeerTabIndex peerTabIndex) async {
   if (searchText.isEmpty) {
+    return true;
+  }
+  if (peer.ip.toLowerCase().contains(searchText)) {
     return true;
   }
   if (peer.id.toLowerCase().contains(searchText)) {
@@ -4105,22 +4107,7 @@ void earlyAssert() {
   assert('\1' == '1');
 }
 
-void checkUpdate() {
-  if (!isWeb) {
-    if (!bind.isCustomClient()) {
-      platformFFI.registerEventHandler(
-          kCheckSoftwareUpdateFinish, kCheckSoftwareUpdateFinish,
-          (Map<String, dynamic> evt) async {
-        if (evt['url'] is String) {
-          stateGlobal.updateUrl.value = evt['url'];
-        }
-      });
-      Timer(const Duration(seconds: 1), () async {
-        bind.mainGetSoftwareUpdateUrl();
-      });
-    }
-  }
-}
+void checkUpdate() {}
 
 // https://github.com/flutter/flutter/issues/153560#issuecomment-2497160535
 // For TextField, TextFormField

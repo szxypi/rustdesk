@@ -10,7 +10,6 @@ import 'package:flutter_hbb/consts.dart';
 import 'package:flutter_hbb/desktop/widgets/popup_menu.dart';
 import 'package:flutter_hbb/models/state_model.dart';
 import 'package:get/get.dart';
-import 'package:url_launcher/url_launcher_string.dart';
 import 'package:window_manager/window_manager.dart';
 import 'package:flutter_hbb/models/peer_model.dart';
 
@@ -34,26 +33,18 @@ class OnlineStatusWidget extends StatefulWidget {
 /// State for the connection page.
 class _OnlineStatusWidgetState extends State<OnlineStatusWidget> {
   final _svcStopped = Get.find<RxBool>(tag: 'stop-service');
-  final _svcIsUsingPublicServer = true.obs;
+  final _lanAddressSummary = ''.obs;
+  final _lanError = ''.obs;
   Timer? _updateTimer;
 
   double get em => 14.0;
   double? get height => bind.isIncomingOnly() ? null : em * 3;
 
-  void onUsePublicServerGuide() {
-    const url = "https://rustdesk.com/pricing";
-    canLaunchUrlString(url).then((can) {
-      if (can) {
-        launchUrlString(url);
-      }
-    });
-  }
-
   @override
   void initState() {
     super.initState();
-    _updateTimer = periodic_immediate(Duration(seconds: 1), () async {
-      updateStatus();
+    _updateTimer = periodic_immediate(const Duration(seconds: 2), () async {
+      await updateStatus();
     });
   }
 
@@ -78,37 +69,6 @@ class _OnlineStatusWidgetState extends State<OnlineStatusWidget> {
               .marginOnly(left: em),
         );
 
-    setupServerWidget() => Flexible(
-          child: Offstage(
-            offstage: !(!_svcStopped.value &&
-                stateGlobal.svcStatus.value == SvcStatus.ready &&
-                _svcIsUsingPublicServer.value),
-            child: Row(
-              crossAxisAlignment: CrossAxisAlignment.center,
-              children: [
-                Text(', ', style: TextStyle(fontSize: em)),
-                Flexible(
-                  child: InkWell(
-                    onTap: onUsePublicServerGuide,
-                    child: Row(
-                      children: [
-                        Flexible(
-                          child: Text(
-                            translate('setup_server_tip'),
-                            style: TextStyle(
-                                decoration: TextDecoration.underline,
-                                fontSize: em),
-                          ),
-                        ),
-                      ],
-                    ),
-                  ),
-                )
-              ],
-            ),
-          ),
-        );
-
     basicWidget() => Row(
           crossAxisAlignment: CrossAxisAlignment.center,
           children: [
@@ -125,15 +85,13 @@ class _OnlineStatusWidgetState extends State<OnlineStatusWidget> {
                         : Color.fromARGB(255, 224, 79, 95)),
               ),
             ).marginSymmetric(horizontal: em),
-            Container(
-              width: isIncomingOnly ? 226 : null,
-              child: _buildConnStatusMsg(),
+            Flexible(
+              child: Container(
+                width: isIncomingOnly ? 226 : null,
+                child: _buildConnStatusMsg(),
+              ),
             ),
-            // stop
             if (!isIncomingOnly) startServiceWidget(),
-            // ready && public
-            // No need to show the guide if is custom client.
-            if (!isIncomingOnly) setupServerWidget(),
           ],
         );
 
@@ -155,22 +113,32 @@ class _OnlineStatusWidgetState extends State<OnlineStatusWidget> {
 
   _buildConnStatusMsg() {
     widget.onSvcStatusChanged?.call();
+    String statusText;
+    if (_svcStopped.value) {
+      statusText = translate("Service is not running");
+    } else if (stateGlobal.svcStatus.value == SvcStatus.connecting) {
+      statusText = "Starting LAN service...";
+    } else if (stateGlobal.svcStatus.value == SvcStatus.notReady) {
+      statusText = _lanError.value.isNotEmpty
+          ? "LAN listener error: ${_lanError.value}"
+          : "LAN service unavailable";
+    } else {
+      statusText = _lanAddressSummary.value.isNotEmpty
+          ? "LAN Ready · ${_lanAddressSummary.value}"
+          : "LAN Ready";
+    }
     return Text(
-      _svcStopped.value
-          ? translate("Service is not running")
-          : stateGlobal.svcStatus.value == SvcStatus.connecting
-              ? translate("connecting_status")
-              : stateGlobal.svcStatus.value == SvcStatus.notReady
-                  ? translate("not_ready_status")
-                  : translate('Ready'),
+      statusText,
+      overflow: TextOverflow.ellipsis,
       style: TextStyle(fontSize: em),
     );
   }
 
   updateStatus() async {
-    final status =
-        jsonDecode(await bind.mainGetConnectStatus()) as Map<String, dynamic>;
-    final statusNum = status['status_num'] as int;
+    final raw = await bind.mainGetConnectStatus();
+    if (raw.isEmpty) return;
+    final status = jsonDecode(raw) as Map<String, dynamic>;
+    final statusNum = status['status_num'] as int? ?? 0;
     if (statusNum == 0) {
       stateGlobal.svcStatus.value = SvcStatus.connecting;
     } else if (statusNum == -1) {
@@ -180,7 +148,14 @@ class _OnlineStatusWidgetState extends State<OnlineStatusWidget> {
     } else {
       stateGlobal.svcStatus.value = SvcStatus.notReady;
     }
-    _svcIsUsingPublicServer.value = await bind.mainIsUsingPublicServer();
+    final lanIps = status['lan_ips'];
+    final lanPort = status['lan_port'] as int? ?? kDefaultLanDirectPort;
+    if (lanIps is List && lanIps.isNotEmpty) {
+      _lanAddressSummary.value = '${lanIps.first}:$lanPort';
+    } else {
+      _lanAddressSummary.value = ':$lanPort';
+    }
+    _lanError.value = status['lan_error']?.toString() ?? '';
     try {
       stateGlobal.videoConnCount.value = status['video_conn_count'] as int;
     } catch (_) {}
@@ -424,6 +399,7 @@ class _ConnectionPageState extends State<ConnectionPage>
                       String textToFind = textEditingValue.text.toLowerCase();
                       _autocompleteOpts = _allPeersLoader.peers
                           .where((peer) =>
+                              peer.ip.toLowerCase().contains(textToFind) ||
                               peer.id.toLowerCase().contains(textToFind) ||
                               peer.username
                                   .toLowerCase()
@@ -433,7 +409,6 @@ class _ConnectionPageState extends State<ConnectionPage>
                                   .contains(textToFind) ||
                               peer.alias.toLowerCase().contains(textToFind))
                           .toList();
-                      _allPeersLoader.queryOnlines(_autocompleteOpts);
                     }
                     return _autocompleteOpts;
                   },
@@ -465,7 +440,8 @@ class _ConnectionPageState extends State<ConnectionPage>
                               counterText: '',
                               hintText: _idInputFocused.value
                                   ? null
-                                  : translate('Enter Remote ID'),
+                                  : 'Enter LAN IP or Hostname (e.g. 192.168.1.100)',
+                              hintStyle: const TextStyle(fontSize: 15),
                               contentPadding: const EdgeInsets.symmetric(
                                   horizontal: 15, vertical: 13)),
                           controller: fieldTextEditingController,
@@ -480,7 +456,7 @@ class _ConnectionPageState extends State<ConnectionPage>
                   },
                   onSelected: (option) {
                     setState(() {
-                      _idController.id = option.id;
+                      _idController.id = option.lanConnectTarget;
                       FocusScope.of(context).unfocus();
                     });
                   },

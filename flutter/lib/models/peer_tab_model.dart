@@ -21,7 +21,7 @@ enum PeerTabIndex {
 class PeerTabModel with ChangeNotifier {
   WeakReference<FFI> parent;
   int get currentTab => _currentTab;
-  int _currentTab = 0; // index in tabNames
+  int _currentTab = PeerTabIndex.lan.index; // default to LAN Discovery
   static const int maxTabCount = 5;
   static const List<String> tabNames = [
     'Recent sessions',
@@ -33,16 +33,16 @@ class PeerTabModel with ChangeNotifier {
   static const List<IconData> icons = [
     Icons.access_time_filled,
     Icons.star,
-    Icons.explore,
+    Icons.lan_outlined,
     IconFont.addressBook,
     IconFont.deviceGroupFill,
   ];
   List<bool> isEnabled = List.from([
     true,
     true,
-    !isWeb && bind.mainGetLocalOption(key: "disable-discovery-panel") != "Y",
-    !(bind.isDisableAb() || bind.isDisableAccount()),
-    !(bind.isDisableGroupPanel() || bind.isDisableAccount()),
+    !isWeb,
+    false,
+    false,
   ]);
   final List<bool> _isVisible = List.filled(maxTabCount, true, growable: false);
   List<bool> get isVisibleEnabled => () {
@@ -52,8 +52,13 @@ class PeerTabModel with ChangeNotifier {
         }
         return list;
       }();
-  final List<int> orders =
-      List.generate(maxTabCount, (index) => index, growable: false);
+  final List<int> orders = List<int>.from([
+    PeerTabIndex.lan.index,
+    PeerTabIndex.fav.index,
+    PeerTabIndex.recent.index,
+    PeerTabIndex.ab.index,
+    PeerTabIndex.group.index,
+  ], growable: false);
   List<int> get visibleEnabledOrderedIndexs =>
       orders.where((e) => isVisibleEnabled[e]).toList();
   List<Peer> _selectedPeers = List.empty(growable: true);
@@ -108,11 +113,12 @@ class PeerTabModel with ChangeNotifier {
     } catch (e) {
       debugPrint("failed to get peer tab order list: $e");
     }
-    // init currentTab
+    // init currentTab (default to LAN Discovery)
     _currentTab =
-        int.tryParse(bind.getLocalFlutterOption(k: kOptionPeerTabIndex)) ?? 0;
+        int.tryParse(bind.getLocalFlutterOption(k: kOptionPeerTabIndex)) ??
+            PeerTabIndex.lan.index;
     if (_currentTab < 0 || _currentTab >= maxTabCount) {
-      _currentTab = 0;
+      _currentTab = PeerTabIndex.lan.index;
     }
     _trySetCurrentTabToFirstVisibleEnabled();
   }

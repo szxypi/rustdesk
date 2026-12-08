@@ -39,7 +39,7 @@ class _PixelbufferTexture {
     });
   }
 
-  destroy(bool unregisterTexture, FFI ffi) async {
+  Future<void> destroy(bool unregisterTexture, FFI ffi) async {
     if (!_destroying && _textureKey != -1 && _sessionId != null) {
       _destroying = true;
       if (unregisterTexture) {
@@ -95,7 +95,7 @@ class _GpuTexture {
     }
   }
 
-  destroy(bool unregisterTexture, FFI ffi) async {
+  Future<void> destroy(bool unregisterTexture, FFI ffi) async {
     // must stop texture render, render unregistered texture cause crash
     if (!_destroying && support && _sessionId != null && _textureId != -1) {
       _destroying = true;
@@ -124,18 +124,28 @@ class _Control {
   bool get isGpuTexture => _isGpuTexture;
 
   setTextureType({bool gpuTexture = false}) {
+    if (_isGpuTexture == gpuTexture &&
+        textureID.value == (_isGpuTexture ? gpuTextureId : rgbaTextureId)) {
+      return;
+    }
     _isGpuTexture = gpuTexture;
     textureID.value = _isGpuTexture ? gpuTextureId : rgbaTextureId;
   }
 
   setRgbaTextureId(int id) {
+    if (_rgbaTextureId == id) return;
     _rgbaTextureId = id;
-    textureID.value = _isGpuTexture ? gpuTextureId : rgbaTextureId;
+    if (!_isGpuTexture) {
+      textureID.value = rgbaTextureId;
+    }
   }
 
   setGpuTextureId(int id) {
+    if (_gpuTextureId == id) return;
     _gpuTextureId = id;
-    textureID.value = _isGpuTexture ? gpuTextureId : rgbaTextureId;
+    if (_isGpuTexture) {
+      textureID.value = gpuTextureId;
+    }
   }
 }
 
@@ -227,23 +237,23 @@ class TextureModel {
   onRemotePageDispose(bool closeSession) async {
     final ffi = parent.target;
     if (ffi == null) return;
-    for (final texture in _pixelbufferRenderTextures.values) {
-      await texture.destroy(closeSession, ffi);
-    }
-    for (final texture in _gpuRenderTextures.values) {
-      await texture.destroy(closeSession, ffi);
-    }
+    await Future.wait([
+      for (final texture in _pixelbufferRenderTextures.values)
+        texture.destroy(closeSession, ffi),
+      for (final texture in _gpuRenderTextures.values)
+        texture.destroy(closeSession, ffi),
+    ]);
   }
 
   onViewCameraPageDispose(bool closeSession) async {
     final ffi = parent.target;
     if (ffi == null) return;
-    for (final texture in _pixelbufferRenderTextures.values) {
-      await texture.destroy(closeSession, ffi);
-    }
-    for (final texture in _gpuRenderTextures.values) {
-      await texture.destroy(closeSession, ffi);
-    }
+    await Future.wait([
+      for (final texture in _pixelbufferRenderTextures.values)
+        texture.destroy(closeSession, ffi),
+      for (final texture in _gpuRenderTextures.values)
+        texture.destroy(closeSession, ffi),
+    ]);
   }
 
   ensureControl(int display) {

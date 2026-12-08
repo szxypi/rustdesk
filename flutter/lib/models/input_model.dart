@@ -462,6 +462,8 @@ class InputModel {
   int _pressedMouseButtons = 0;
   Offset lastMousePos = Offset.zero;
   int _lastWheelTsUs = 0;
+  String? _lastSentMouseMoveX;
+  String? _lastSentMouseMoveY;
 
   // Wheel acceleration thresholds.
   static const int _wheelAccelFastThresholdUs = 40000; // 40ms
@@ -2230,6 +2232,24 @@ class InputModel {
     final evtToPeer = processEventToPeer(evt, offset,
         onExit: onExit, moveCanvas: moveCanvas, edgeScroll: edgeScroll);
     if (evtToPeer != null) {
+      final isPureMove = evtToPeer['type'] == kMouseEventTypeDefault &&
+          evtToPeer['buttons'] == '' &&
+          !onExit;
+      if (isPureMove) {
+        final sx = evtToPeer['x'] as String?;
+        final sy = evtToPeer['y'] as String?;
+        if (sx != null &&
+            sy != null &&
+            sx == _lastSentMouseMoveX &&
+            sy == _lastSentMouseMoveY) {
+          return evtToPeer;
+        }
+        _lastSentMouseMoveX = sx;
+        _lastSentMouseMoveY = sy;
+      } else {
+        _lastSentMouseMoveX = null;
+        _lastSentMouseMoveY = null;
+      }
       bind.sessionSendMouse(
           sessionId: sessionId, msg: json.encode(modify(evtToPeer)));
     }

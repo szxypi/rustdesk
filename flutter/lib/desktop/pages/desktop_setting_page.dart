@@ -14,7 +14,6 @@ import 'package:flutter_hbb/common/widgets/keyboard_shortcuts/page_body.dart';
 import 'package:flutter_hbb/desktop/pages/desktop_keyboard_shortcuts_page.dart';
 import 'package:flutter_hbb/desktop/pages/desktop_tab_page.dart';
 import 'package:flutter_hbb/desktop/widgets/remote_toolbar.dart';
-import 'package:flutter_hbb/mobile/widgets/dialog.dart';
 import 'package:flutter_hbb/models/platform_model.dart';
 import 'package:flutter_hbb/models/printer_model.dart';
 import 'package:flutter_hbb/models/server_model.dart';
@@ -23,7 +22,6 @@ import 'package:flutter_hbb/models/state_model.dart';
 import 'package:get/get.dart';
 import 'package:provider/provider.dart';
 import 'package:url_launcher/url_launcher.dart';
-import 'package:url_launcher/url_launcher_string.dart';
 
 import '../../common/widgets/dialog.dart';
 import '../../common/widgets/login.dart';
@@ -524,8 +522,6 @@ class _GeneralState extends State<_General> {
   Widget other() {
     final incomingOnly = bind.isIncomingOnly();
     final outgoingOnly = bind.isOutgoingOnly();
-    final showAutoUpdate = (isWindows && bind.mainIsInstalled()) ||
-    (isMacOS && bind.mainIsInstalled() && bind.mainIsInstalledDaemon(prompt: false) && !bind.isCustomClient());
     final children = <Widget>[
       if (!isWeb && isWindows && !incomingOnly)
         _OptionCheckBox(
@@ -601,47 +597,12 @@ class _GeneralState extends State<_General> {
             ),
           ),
       ],
-      if (!isWeb && !bind.isCustomClient())
-        _OptionCheckBox(
-          context,
-          'Check for software update on startup',
-          kOptionEnableCheckUpdate,
-          isServer: false,
-        ),
-      if (showAutoUpdate)
-        _OptionCheckBox(
-          context,
-          'Auto update',
-          kOptionAllowAutoUpdate,
-          isServer: true,
-        ),
       if (isWindows && !outgoingOnly)
         _OptionCheckBox(
           context,
           'Capture screen using DirectX',
           kOptionDirectxCapture,
         ),
-      if (!isWeb && !incomingOnly) ...[
-        _OptionCheckBox(
-          context,
-          'Enable TCP hole punching',
-          kOptionEnableTcpPunch,
-          isServer: false,
-        ),
-        _OptionCheckBox(
-          context,
-          'Enable UDP hole punching',
-          kOptionEnableUdpPunch,
-          isServer: false,
-        ),
-        _OptionCheckBox(
-          context,
-          'Enable IPv6 P2P connection',
-          kOptionEnableIpv6Punch,
-          isServer: false,
-        ),
-      ],
-      if (!incomingOnly) ...webrtcOptions(context),
       if (!isWeb && !incomingOnly)
         Tooltip(
           message: translate('sync-clipboard-between-sessions-tip'),
@@ -1837,166 +1798,138 @@ class _NetworkState extends State<_Network> with AutomaticKeepAliveClientMixin {
     ]).marginOnly(bottom: _kListViewBottomMargin);
   }
 
+  final _portController = TextEditingController();
+  final RxBool _portApplyEnabled = false.obs;
+
+  @override
+  void initState() {
+    super.initState();
+    _portController.text =
+        bind.mainGetOptionSync(key: kOptionDirectAccessPort);
+  }
+
+  @override
+  void dispose() {
+    _portController.dispose();
+    scrollController.dispose();
+    super.dispose();
+  }
+
   Widget network(BuildContext context) {
-    final hideServer =
-        bind.mainGetBuildinOption(key: kOptionHideServerSetting) == 'Y';
-    final hideProxy =
-        isWeb || bind.mainGetBuildinOption(key: kOptionHideProxySetting) == 'Y';
-    final hideWebSocket = isWeb ||
-        bind.mainGetBuildinOption(key: kOptionHideWebSocketSetting) == 'Y';
+    final model = gFFI.serverModel;
+    final isPortFixed = isOptionFixed(kOptionDirectAccessPort);
+    final ips = model.lanIps;
+    final port = model.lanPort;
+    final statusText = model.connectStatus == 1
+        ? "LAN Ready · :$port"
+        : (model.lanError.isNotEmpty
+            ? "Bind error: ${model.lanError}"
+            : "Starting LAN listener...");
 
-    if (hideServer && hideProxy && hideWebSocket) {
-      return Offstage();
-    }
-
-    // Helper function to create network setting ListTiles
-    Widget listTile({
-      required IconData icon,
-      required String title,
-      VoidCallback? onTap,
-      Widget? trailing,
-      bool showTooltip = false,
-      String tooltipMessage = '',
-    }) {
-      final titleWidget = showTooltip
-          ? Row(
-              children: [
-                Tooltip(
-                  waitDuration: Duration(milliseconds: 1000),
-                  message: translate(tooltipMessage),
-                  child: Row(
-                    children: [
-                      Text(
-                        translate(title),
-                        style: TextStyle(fontSize: _kContentFontSize),
-                      ),
-                      SizedBox(width: 5),
-                      Icon(
-                        Icons.help_outline,
-                        size: 14,
-                        color: Theme.of(context)
-                            .textTheme
-                            .titleLarge
-                            ?.color
-                            ?.withOpacity(0.7),
-                      ),
-                    ],
-                  ),
-                ),
-              ],
-            )
-          : Text(
-              translate(title),
-              style: TextStyle(fontSize: _kContentFontSize),
-            );
-
-      return ListTile(
-        leading: Icon(icon, color: _accentColor),
-        title: titleWidget,
-        enabled: !locked,
-        onTap: onTap,
-        trailing: trailing,
-        shape: RoundedRectangleBorder(
-          borderRadius: BorderRadius.circular(10),
-        ),
-        contentPadding: EdgeInsets.symmetric(horizontal: 16),
-        minLeadingWidth: 0,
-        horizontalTitleGap: 10,
-      );
-    }
-
-    Widget switchWidget(IconData icon, String title, String tooltipMessage,
-            String optionKey) =>
-        listTile(
-          icon: icon,
-          title: title,
-          showTooltip: true,
-          tooltipMessage: tooltipMessage,
-          trailing: Switch(
-            value: mainGetBoolOptionSync(optionKey),
-            onChanged: locked || isOptionFixed(optionKey)
-                ? null
-                : (value) {
-                    mainSetBoolOption(optionKey, value);
-                    setState(() {});
-                  },
-          ),
-        );
-
-    final outgoingOnly = bind.isOutgoingOnly();
-
-    final divider = const Divider(height: 1, indent: 16, endIndent: 16);
     return _Card(
-      title: 'Network',
+      title: 'LAN Network',
       children: [
-        Container(
+        Padding(
+          padding: const EdgeInsets.symmetric(
+              horizontal: _kContentHMargin, vertical: 8),
           child: Column(
             crossAxisAlignment: CrossAxisAlignment.start,
             children: [
-              if (!hideServer)
-                listTile(
-                  icon: Icons.dns_outlined,
-                  title: 'ID/Relay Server',
-                  onTap: () => showServerSettings(gFFI.dialogManager, setState),
+              Row(
+                children: [
+                  Container(
+                    width: 8,
+                    height: 8,
+                    decoration: BoxDecoration(
+                      shape: BoxShape.circle,
+                      color: model.connectStatus == 1
+                          ? const Color.fromARGB(255, 50, 190, 166)
+                          : kColorWarn,
+                    ),
+                  ),
+                  const SizedBox(width: 8),
+                  Expanded(
+                    child: Text(
+                      statusText,
+                      style: const TextStyle(fontSize: _kContentFontSize),
+                    ),
+                  ),
+                  OutlinedButton.icon(
+                    onPressed: () {
+                      bind.mainDiscover();
+                      bind.mainLoadLanPeers();
+                      showToast("Scanning LAN...");
+                    },
+                    icon: const Icon(Icons.radar, size: 16),
+                    label: const Text("Scan LAN"),
+                  ),
+                ],
+              ),
+              const SizedBox(height: 12),
+              Text(
+                "Local IPv4 Addresses",
+                style: Theme.of(context).textTheme.bodySmall,
+              ),
+              const SizedBox(height: 6),
+              if (ips.isEmpty)
+                const Text("No active LAN IPv4 address detected")
+              else
+                Wrap(
+                  spacing: 8,
+                  runSpacing: 8,
+                  children: ips.map((ip) {
+                    final addr = model.formatLanAddress(ip);
+                    return ActionChip(
+                      avatar: const Icon(Icons.copy_rounded, size: 14),
+                      label: Text(addr),
+                      onPressed: () {
+                        Clipboard.setData(ClipboardData(text: addr));
+                        showToast(translate('Copied'));
+                      },
+                    );
+                  }).toList(),
                 ),
-              if (!hideProxy && !hideServer) divider,
-              if (!hideProxy)
-                listTile(
-                  icon: Icons.network_ping_outlined,
-                  title: 'Socks5/Http(s) Proxy',
-                  onTap: changeSocks5Proxy,
-                ),
-              if (!hideWebSocket && (!hideServer || !hideProxy)) divider,
-              if (!hideWebSocket)
-                switchWidget(
-                    Icons.web_asset_outlined,
-                    'Use WebSocket',
-                    '${translate('websocket_tip')}\n\n${translate('server-oss-not-support-tip')}',
-                    kOptionAllowWebSocket),
-              if (!isWeb)
-                futureBuilder(
-                  future: bind.mainIsUsingPublicServer(),
-                  hasData: (isUsingPublicServer) {
-                    if (isUsingPublicServer) {
-                      return Offstage();
-                    } else {
-                      return Column(
-                        children: [
-                          if (!hideServer || !hideProxy || !hideWebSocket)
-                            divider,
-                          switchWidget(
-                              Icons.no_encryption_outlined,
-                              'Allow insecure TLS fallback',
-                              'allow-insecure-tls-fallback-tip',
-                              kOptionAllowInsecureTLSFallback),
-                          if (!outgoingOnly) divider,
-                          if (!outgoingOnly)
-                            listTile(
-                              icon: Icons.lan_outlined,
-                              title: 'Disable UDP',
-                              showTooltip: true,
-                              tooltipMessage:
-                                  '${translate('disable-udp-tip')}\n\n${translate('server-oss-not-support-tip')}',
-                              trailing: Switch(
-                                value: bind.mainGetOptionSync(
-                                        key: kOptionDisableUdp) ==
-                                    'Y',
-                                onChanged:
-                                    locked || isOptionFixed(kOptionDisableUdp)
-                                        ? null
-                                        : (value) async {
-                                            await bind.mainSetOption(
-                                                key: kOptionDisableUdp,
-                                                value: value ? 'Y' : 'N');
-                                            setState(() {});
-                                          },
-                              ),
-                            ),
-                        ],
-                      );
-                    }
-                  },
-                ),
+              const SizedBox(height: 16),
+              Text(
+                "Direct Listen Port (default 21118)",
+                style: Theme.of(context).textTheme.bodySmall,
+              ),
+              const SizedBox(height: 6),
+              Row(
+                children: [
+                  SizedBox(
+                    width: 110,
+                    child: TextField(
+                      controller: _portController,
+                      enabled: !locked && !isPortFixed,
+                      onChanged: (_) => _portApplyEnabled.value = true,
+                      inputFormatters: [
+                        FilteringTextInputFormatter.allow(RegExp(
+                            r'^([0-9]|[1-9]\d|[1-9]\d{2}|[1-9]\d{3}|[1-5]\d{4}|6[0-4]\d{3}|65[0-4]\d{2}|655[0-2]\d|6553[0-5])$')),
+                      ],
+                      decoration: const InputDecoration(
+                        hintText: '21118',
+                        contentPadding:
+                            EdgeInsets.symmetric(vertical: 10, horizontal: 12),
+                      ),
+                    ).workaroundFreezeLinuxMint(),
+                  ),
+                  const SizedBox(width: 12),
+                  Obx(() => ElevatedButton(
+                        onPressed:
+                            _portApplyEnabled.value && !locked && !isPortFixed
+                                ? () async {
+                                    _portApplyEnabled.value = false;
+                                    await bind.mainSetOption(
+                                        key: kOptionDirectAccessPort,
+                                        value: _portController.text.trim());
+                                    showToast(translate('Successful'));
+                                  }
+                                : null,
+                        child: Text(translate('Apply')),
+                      )),
+                ],
+              ),
             ],
           ),
         ),
@@ -2037,6 +1970,7 @@ class _DisplayState extends State<_Display> {
       viewStyle(context),
       scrollStyle(context),
       imageQuality(context),
+      defaultFps(context),
       codec(context),
       if (isDesktop) trackpadSpeed(context),
       if (shouldShowKeyboardModeSetting()) keyboardMode(),
@@ -2151,6 +2085,40 @@ class _DisplayState extends State<_Display> {
     ]);
   }
 
+  Widget defaultFps(BuildContext context) {
+    const fpsKey = 'custom-fps';
+    final isOptFixed = isOptionFixed(fpsKey);
+    final currentFps =
+        int.tryParse(bind.mainGetUserDefaultOption(key: fpsKey)) ??
+            kDefaultFps.round();
+    return _Card(
+      title: 'Default Frame Rate (FPS)',
+      children: [
+        Padding(
+          padding: const EdgeInsets.symmetric(
+              horizontal: _kContentHMargin, vertical: 6),
+          child: Wrap(
+            spacing: 8,
+            runSpacing: 8,
+            children: kLanFpsPresets.map((fps) {
+              return ChoiceChip(
+                label: Text('$fps FPS'),
+                selected: currentFps == fps,
+                onSelected: isOptFixed
+                    ? null
+                    : (_) async {
+                        await bind.mainSetUserDefaultOption(
+                            key: fpsKey, value: fps.toString());
+                        setState(() {});
+                      },
+              );
+            }).toList(),
+          ),
+        ),
+      ],
+    );
+  }
+
   Widget trackpadSpeed(BuildContext context) {
     final initSpeed =
         (int.tryParse(bind.mainGetUserDefaultOption(key: kKeyTrackpadSpeed)) ??
@@ -2206,18 +2174,18 @@ class _DisplayState extends State<_Display> {
       final Map codecsJson = jsonDecode(bind.mainSupportedHwdecodings());
       final h264 = codecsJson['h264'] ?? false;
       final h265 = codecsJson['h265'] ?? false;
-      if (h264) {
-        hwRadios.add(_Radio(context,
-            value: 'h264',
-            groupValue: groupValue,
-            label: 'H264',
-            onChanged: isOptFixed ? null : onChanged));
-      }
       if (h265) {
         hwRadios.add(_Radio(context,
             value: 'h265',
             groupValue: groupValue,
             label: 'H265',
+            onChanged: isOptFixed ? null : onChanged));
+      }
+      if (h264) {
+        hwRadios.add(_Radio(context,
+            value: 'h264',
+            groupValue: groupValue,
+            label: 'H264',
             onChanged: isOptFixed ? null : onChanged));
       }
     } catch (e) {
@@ -2229,11 +2197,7 @@ class _DisplayState extends State<_Display> {
           groupValue: groupValue,
           label: 'Auto',
           onChanged: isOptFixed ? null : onChanged),
-      _Radio(context,
-          value: 'vp8',
-          groupValue: groupValue,
-          label: 'VP8',
-          onChanged: isOptFixed ? null : onChanged),
+      ...hwRadios,
       _Radio(context,
           value: 'vp9',
           groupValue: groupValue,
@@ -2244,7 +2208,11 @@ class _DisplayState extends State<_Display> {
           groupValue: groupValue,
           label: 'AV1',
           onChanged: isOptFixed ? null : onChanged),
-      ...hwRadios,
+      _Radio(context,
+          value: 'vp8',
+          groupValue: groupValue,
+          label: 'VP8',
+          onChanged: isOptFixed ? null : onChanged),
     ]);
   }
 
@@ -2619,25 +2587,18 @@ class _AboutState extends State<_About> {
   @override
   Widget build(BuildContext context) {
     return futureBuilder(future: () async {
-      final license = await bind.mainGetLicense();
       final version = await bind.mainGetVersion();
       final buildDate = await bind.mainGetBuildDate();
       final fingerprint = await bind.mainGetFingerprint();
-      final myId = await bind.mainGetMyId();
       return {
-        'license': license,
         'version': version,
         'buildDate': buildDate,
         'fingerprint': fingerprint,
-        'myId': myId
       };
     }(), hasData: (data) {
-      final license = data['license'].toString();
       final version = data['version'].toString();
       final buildDate = data['buildDate'].toString();
       final fingerprint = data['fingerprint'].toString();
-      final myId = data['myId'].toString();
-      const linkStyle = TextStyle(decoration: TextDecoration.underline);
       final scrollController = ScrollController();
       return SingleChildScrollView(
         controller: scrollController,
@@ -2659,28 +2620,16 @@ class _AboutState extends State<_About> {
                     child: Text('${translate('Fingerprint')}: $fingerprint')
                         .marginSymmetric(vertical: 4.0)),
               SelectionArea(
-                  child: Text('${translate('ID')}: $myId')
+                  child: Text(
+                          'LAN Address: ${gFFI.serverModel.primaryLanAddress.isNotEmpty ? gFFI.serverModel.primaryLanAddress : ":$kDefaultLanDirectPort"}')
                       .marginSymmetric(vertical: 4.0)),
-              InkWell(
-                  onTap: () {
-                    launchUrlString('https://rustdesk.com/privacy.html');
-                  },
-                  child: Text(
-                    translate('Privacy Statement'),
-                    style: linkStyle,
-                  ).marginSymmetric(vertical: 4.0)),
-              InkWell(
-                  onTap: () {
-                    launchUrlString('https://rustdesk.com');
-                  },
-                  child: Text(
-                    translate('Website'),
-                    style: linkStyle,
-                  ).marginSymmetric(vertical: 4.0)),
+              SelectionArea(
+                  child: Text('Mode: LAN-Only Direct (Zero Cloud Servers)')
+                      .marginSymmetric(vertical: 4.0)),
               Container(
                 decoration: const BoxDecoration(color: Color(0xFF2c8cff)),
                 padding:
-                    const EdgeInsets.symmetric(vertical: 24, horizontal: 8),
+                    const EdgeInsets.symmetric(vertical: 20, horizontal: 12),
                 child: SelectionArea(
                     child: Row(
                   children: [
@@ -2689,15 +2638,9 @@ class _AboutState extends State<_About> {
                         crossAxisAlignment: CrossAxisAlignment.start,
                         children: [
                           Text(
-                            'Copyright © ${DateTime.now().toString().substring(0, 4)} Purslane Tech Pte. Ltd.\n$license',
+                            'RustDesk LAN Edition\nDirect encrypted LAN remote desktop (2K/4K 60-144 FPS)',
                             style: const TextStyle(color: Colors.white),
                           ),
-                          Text(
-                            translate('Slogan_tip'),
-                            style: TextStyle(
-                                fontWeight: FontWeight.w800,
-                                color: Colors.white),
-                          )
                         ],
                       ),
                     ),

@@ -20,7 +20,8 @@ Widget getConnectionPageTitle(BuildContext context, bool isWeb) {
           ).marginOnly(right: 4),
           Tooltip(
             waitDuration: Duration(milliseconds: 300),
-            message: translate(isWeb ? "web_id_input_tip" : "id_input_tip"),
+            message:
+                "Enter a LAN IP (e.g. 192.168.1.100), IP:port, or local hostname.",
             child: Icon(
               Icons.help_outline_outlined,
               size: 16,

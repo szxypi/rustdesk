@@ -68,14 +68,11 @@ fn initialize(app_dir: &str, custom_client_config: &str) {
         crate::platform::android_log::initialize();
         #[cfg(feature = "mediacodec")]
         scrap::mediacodec::check_mediacodec();
-        crate::common::test_rendezvous_server();
-        crate::common::test_nat_type();
     }
     #[cfg(target_os = "ios")]
     {
         use hbb_common::env_logger::*;
         init_from_env(Env::default().filter_or(DEFAULT_FILTER_ENV, "debug"));
-        crate::common::test_nat_type();
     }
     #[cfg(any(target_os = "android", target_os = "ios"))]
     {
@@ -1083,8 +1080,6 @@ pub fn main_set_option(key: String, value: String) -> hbb_common::anyhow::Result
         set_option(key, value.clone());
         #[cfg(target_os = "android")]
         crate::rendezvous_mediator::RendezvousMediator::restart();
-        #[cfg(any(target_os = "android", target_os = "ios"))]
-        crate::common::test_rendezvous_server();
     } else {
         set_option(key, value.clone());
     }
@@ -1189,11 +1184,22 @@ pub fn main_get_connect_status() -> String {
     }
     #[cfg(any(target_os = "android", target_os = "ios"))]
     {
-        let mut state = hbb_common::config::get_online_state();
-        if state > 0 {
-            state = 1;
-        }
-        serde_json::json!({ "status_num": state }).to_string()
+        let lan_running = crate::lan::is_direct_server_running();
+        let lan_error = crate::lan::get_direct_server_bind_error();
+        let state = if !lan_error.is_empty() {
+            -1
+        } else if lan_running {
+            1
+        } else {
+            0
+        };
+        serde_json::json!({
+            "status_num": state,
+            "lan_ips": crate::lan::get_local_lan_ips(),
+            "lan_port": crate::lan::get_direct_listen_port(),
+            "lan_error": lan_error,
+        })
+        .to_string()
     }
 }
 
@@ -1203,7 +1209,7 @@ pub fn main_check_connect_status() {
 }
 
 pub fn main_is_using_public_server() -> bool {
-    crate::using_public_server()
+    false
 }
 
 pub fn main_discover() {
@@ -1211,7 +1217,7 @@ pub fn main_discover() {
 }
 
 pub fn main_get_api_server() -> String {
-    get_api_server()
+    String::new()
 }
 
 pub fn main_deploy_device(token: String, id: String) -> String {
@@ -1825,9 +1831,7 @@ pub fn main_get_last_remote_id() -> String {
     LocalConfig::get_remote_id()
 }
 
-pub fn main_get_software_update_url() {
-    crate::common::check_software_update();
-}
+pub fn main_get_software_update_url() {}
 
 pub fn main_get_home_dir() -> String {
     fs::get_home_as_string()
@@ -2572,15 +2576,15 @@ pub fn is_disable_settings() -> SyncReturn<bool> {
 }
 
 pub fn is_disable_ab() -> SyncReturn<bool> {
-    SyncReturn(config::is_disable_ab())
+    SyncReturn(true)
 }
 
 pub fn is_disable_account() -> SyncReturn<bool> {
-    SyncReturn(config::is_disable_account())
+    SyncReturn(true)
 }
 
 pub fn is_disable_group_panel() -> SyncReturn<bool> {
-    SyncReturn(LocalConfig::get_option("disable-group-panel") == "Y")
+    SyncReturn(true)
 }
 
 // windows only
@@ -2802,6 +2806,10 @@ pub fn main_get_common(key: String) -> String {
         return ui_interface::is_permanent_password_set().to_string();
     } else if key == "local-permanent-password-set" {
         return ui_interface::is_local_permanent_password_set().to_string();
+    } else if key == "lan-info" {
+        return ui_interface::get_lan_info_json();
+    } else if key == "local-lan-ips" {
+        return serde_json::to_string(&crate::lan::get_local_lan_ips()).unwrap_or_default();
     } else {
         if key.starts_with("download-data-") {
             let id = key.replace("download-data-", "");

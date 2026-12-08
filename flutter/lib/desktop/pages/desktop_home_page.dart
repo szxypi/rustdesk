@@ -12,7 +12,6 @@ import 'package:flutter_hbb/consts.dart';
 import 'package:flutter_hbb/desktop/pages/connection_page.dart';
 import 'package:flutter_hbb/desktop/pages/desktop_setting_page.dart';
 import 'package:flutter_hbb/desktop/pages/desktop_tab_page.dart';
-import 'package:flutter_hbb/desktop/widgets/update_progress.dart';
 import 'package:flutter_hbb/models/platform_model.dart';
 import 'package:flutter_hbb/models/server_model.dart';
 import 'package:flutter_hbb/models/state_model.dart';
@@ -51,6 +50,9 @@ class _DesktopHomePageState extends State<DesktopHomePage>
   bool isCardClosed = false;
 
   final RxBool _editHover = false.obs;
+  final RxBool _menuHover = false.obs;
+  final RxBool _refreshPwdHover = false.obs;
+  final RxBool _editPwdHover = false.obs;
   final RxBool _block = false.obs;
 
   final GlobalKey _childKey = GlobalKey();
@@ -92,24 +94,15 @@ class _DesktopHomePageState extends State<DesktopHomePage>
       buildTip(context),
       if (!isOutgoingOnly) buildIDBoard(context),
       if (!isOutgoingOnly) buildPasswordBoard(context),
-      FutureBuilder<Widget>(
-        future: Future.value(
-            Obx(() => buildHelpCards(stateGlobal.updateUrl.value))),
-        builder: (_, data) {
-          if (data.hasData) {
-            if (isIncomingOnly) {
-              if (isInHomePage()) {
-                Future.delayed(Duration(milliseconds: 300), () {
-                  _updateWindowSize();
-                });
-              }
-            }
-            return data.data!;
-          } else {
-            return const Offstage();
-          }
-        },
-      ),
+      Obx(() {
+        final card = buildHelpCards(stateGlobal.updateUrl.value);
+        if (isIncomingOnly && isInHomePage()) {
+          Future.delayed(Duration(milliseconds: 300), () {
+            _updateWindowSize();
+          });
+        }
+        return card;
+      }),
     ];
     if (isIncomingOnly) {
       children.addAll([
@@ -129,7 +122,7 @@ class _DesktopHomePageState extends State<DesktopHomePage>
     return ChangeNotifierProvider.value(
       value: gFFI.serverModel,
       child: Container(
-        width: isIncomingOnly ? 280.0 : 200.0,
+        width: isIncomingOnly ? 280.0 : 224.0,
         color: Theme.of(context).colorScheme.background,
         child: Stack(
           children: [
@@ -186,76 +179,185 @@ class _DesktopHomePageState extends State<DesktopHomePage>
   }
 
   buildIDBoard(BuildContext context) {
-    final model = gFFI.serverModel;
-    return Container(
-      margin: const EdgeInsets.only(left: 20, right: 11),
-      height: 57,
-      child: Row(
-        crossAxisAlignment: CrossAxisAlignment.baseline,
-        textBaseline: TextBaseline.alphabetic,
-        children: [
-          Container(
-            width: 2,
-            decoration: const BoxDecoration(color: MyTheme.accent),
-          ).marginOnly(top: 5),
-          Expanded(
-            child: Padding(
-              padding: const EdgeInsets.only(left: 7),
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  Container(
-                    height: 25,
-                    child: Row(
-                      mainAxisAlignment: MainAxisAlignment.spaceBetween,
-                      crossAxisAlignment: CrossAxisAlignment.start,
-                      children: [
-                        Text(
-                          translate("ID"),
-                          style: TextStyle(
-                              fontSize: 14,
-                              color: Theme.of(context)
-                                  .textTheme
-                                  .titleLarge
-                                  ?.color
-                                  ?.withOpacity(0.5)),
-                        ).marginOnly(top: 5),
-                        buildPopupMenu(context)
+    return Consumer<ServerModel>(
+      builder: (context, model, child) {
+        final textColor = Theme.of(context).textTheme.titleLarge?.color;
+        final ips = model.lanIps;
+        final primaryIp = model.primaryLanIp;
+        final port = model.lanPort;
+        final primaryCopyValue = model.primaryLanAddress;
+        final isStopped = svcStopped.value;
+        final isReady = !isStopped && model.connectStatus == 1;
+        final isError = isStopped || model.connectStatus == -1;
+        final statusColor = isReady
+            ? const Color.fromARGB(255, 50, 190, 166)
+            : (isError
+                ? const Color.fromARGB(255, 224, 79, 95)
+                : kColorWarn);
+        final statusLabel = isStopped
+            ? translate("Service is not running")
+            : isReady
+                ? "LAN Ready"
+                : (model.lanError.isNotEmpty
+                    ? "Port Error"
+                    : "Starting LAN...");
+
+        return Container(
+          margin: const EdgeInsets.only(left: 20, right: 11, top: 4),
+          child: Row(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Container(
+                width: 2,
+                height: ips.length > 1 ? 94 : 74,
+                decoration: const BoxDecoration(color: MyTheme.accent),
+              ).marginOnly(top: 5),
+              Expanded(
+                child: Padding(
+                  padding: const EdgeInsets.only(left: 7),
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Row(
+                        mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                        crossAxisAlignment: CrossAxisAlignment.center,
+                        children: [
+                          Text(
+                            "LAN Address",
+                            style: TextStyle(
+                                fontSize: 13,
+                                color: textColor?.withOpacity(0.55)),
+                          ),
+                          buildPopupMenu(context),
+                        ],
+                      ),
+                      const SizedBox(height: 2),
+                      Row(
+                        children: [
+                          Expanded(
+                            child: Tooltip(
+                              message: primaryCopyValue.isNotEmpty
+                                  ? primaryCopyValue
+                                  : "No local IPv4 detected",
+                              child: GestureDetector(
+                                onTap: primaryCopyValue.isEmpty
+                                    ? null
+                                    : () {
+                                        Clipboard.setData(ClipboardData(
+                                            text: primaryCopyValue));
+                                        showToast(translate("Copied"));
+                                      },
+                                child: AutoSizeText(
+                                  primaryIp.isNotEmpty
+                                      ? primaryIp
+                                      : "No LAN IP",
+                                  maxLines: 1,
+                                  minFontSize: 13,
+                                  style: const TextStyle(
+                                    fontSize: 18,
+                                    fontWeight: FontWeight.w600,
+                                  ),
+                                ),
+                              ),
+                            ),
+                          ),
+                          if (primaryCopyValue.isNotEmpty)
+                            Tooltip(
+                              message: translate("Copy"),
+                              child: InkWell(
+                                borderRadius: BorderRadius.circular(6),
+                                onTap: () {
+                                  Clipboard.setData(
+                                      ClipboardData(text: primaryCopyValue));
+                                  showToast(translate("Copied"));
+                                },
+                                child: Padding(
+                                  padding: const EdgeInsets.all(4),
+                                  child: Icon(
+                                    Icons.copy_rounded,
+                                    size: 16,
+                                    color: textColor?.withOpacity(0.65),
+                                  ),
+                                ),
+                              ),
+                            ),
+                        ],
+                      ),
+                      const SizedBox(height: 4),
+                      Row(
+                        children: [
+                          Container(
+                            width: 7,
+                            height: 7,
+                            decoration: BoxDecoration(
+                              shape: BoxShape.circle,
+                              color: statusColor,
+                            ),
+                          ),
+                          const SizedBox(width: 6),
+                          Expanded(
+                            child: Text(
+                              "$statusLabel · :$port",
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                              style: TextStyle(
+                                fontSize: 11.5,
+                                color: textColor?.withOpacity(0.7),
+                              ),
+                            ),
+                          ),
+                        ],
+                      ),
+                      if (ips.length > 1) ...[
+                        const SizedBox(height: 6),
+                        Wrap(
+                          spacing: 4,
+                          runSpacing: 4,
+                          children: ips.skip(1).take(3).map((ip) {
+                            final copyAddr = model.formatLanAddress(ip);
+                            return Tooltip(
+                              message: "${translate('Copy')} $copyAddr",
+                              child: InkWell(
+                                borderRadius: BorderRadius.circular(4),
+                                onTap: () {
+                                  Clipboard.setData(
+                                      ClipboardData(text: copyAddr));
+                                  showToast(translate("Copied"));
+                                },
+                                child: Container(
+                                  padding: const EdgeInsets.symmetric(
+                                      horizontal: 5, vertical: 2),
+                                  decoration: BoxDecoration(
+                                    color: Theme.of(context)
+                                        .scaffoldBackgroundColor,
+                                    borderRadius: BorderRadius.circular(4),
+                                  ),
+                                  child: Text(
+                                    ip,
+                                    style: TextStyle(
+                                      fontSize: 11,
+                                      color: textColor?.withOpacity(0.75),
+                                    ),
+                                  ),
+                                ),
+                              ),
+                            );
+                          }).toList(),
+                        ),
                       ],
-                    ),
+                    ],
                   ),
-                  Flexible(
-                    child: GestureDetector(
-                      onDoubleTap: () {
-                        Clipboard.setData(
-                            ClipboardData(text: model.serverId.text));
-                        showToast(translate("Copied"));
-                      },
-                      child: TextFormField(
-                        controller: model.serverId,
-                        readOnly: true,
-                        decoration: InputDecoration(
-                          border: InputBorder.none,
-                          contentPadding: EdgeInsets.only(top: 10, bottom: 10),
-                        ),
-                        style: TextStyle(
-                          fontSize: 22,
-                        ),
-                      ).workaroundFreezeLinuxMint(),
-                    ),
-                  )
-                ],
+                ),
               ),
-            ),
+            ],
           ),
-        ],
-      ),
+        );
+      },
     );
   }
 
   Widget buildPopupMenu(BuildContext context) {
     final textColor = Theme.of(context).textTheme.titleLarge?.color;
-    RxBool hover = false.obs;
     return InkWell(
       onTap: DesktopTabPage.onAddSetting,
       child: Tooltip(
@@ -263,18 +365,19 @@ class _DesktopHomePageState extends State<DesktopHomePage>
         child: Obx(
           () => CircleAvatar(
             radius: 15,
-            backgroundColor: hover.value
+            backgroundColor: _menuHover.value
                 ? Theme.of(context).scaffoldBackgroundColor
                 : Theme.of(context).colorScheme.background,
             child: Icon(
               Icons.more_vert_outlined,
               size: 20,
-              color: hover.value ? textColor : textColor?.withOpacity(0.5),
+              color:
+                  _menuHover.value ? textColor : textColor?.withOpacity(0.5),
             ),
           ),
         ),
       ),
-      onHover: (value) => hover.value = value,
+      onHover: (value) => _menuHover.value = value,
     );
   }
 
@@ -289,8 +392,6 @@ class _DesktopHomePageState extends State<DesktopHomePage>
   }
 
   buildPasswordBoard2(BuildContext context, ServerModel model) {
-    RxBool refreshHover = false.obs;
-    RxBool editHover = false.obs;
     final textColor = Theme.of(context).textTheme.titleLarge?.color;
     final showOneTime = model.approveMode != 'click' &&
         model.verificationMethod != kUsePermanentPassword;
@@ -349,13 +450,13 @@ class _DesktopHomePageState extends State<DesktopHomePage>
                                 quarterTurns: 2,
                                 child: Icon(
                                   Icons.refresh,
-                                  color: refreshHover.value
+                                  color: _refreshPwdHover.value
                                       ? textColor
                                       : Color(0xFFDDDDDD),
                                   size: 22,
                                 ))),
                           ),
-                          onHover: (value) => refreshHover.value = value,
+                          onHover: (value) => _refreshPwdHover.value = value,
                         ).marginOnly(right: 8, top: 4),
                       if (!bind.isDisableSettings())
                         InkWell(
@@ -364,7 +465,7 @@ class _DesktopHomePageState extends State<DesktopHomePage>
                             child: Obx(
                               () => Icon(
                                 Icons.edit,
-                                color: editHover.value
+                                color: _editPwdHover.value
                                     ? textColor
                                     : Color(0xFFDDDDDD),
                                 size: 22,
@@ -373,7 +474,7 @@ class _DesktopHomePageState extends State<DesktopHomePage>
                           ),
                           onTap: () => DesktopSettingPage.switch2page(
                               SettingsTabKey.safety),
-                          onHover: (value) => editHover.value = value,
+                          onHover: (value) => _editPwdHover.value = value,
                         ),
                     ],
                   ),
@@ -412,7 +513,7 @@ class _DesktopHomePageState extends State<DesktopHomePage>
           ),
           if (!isOutgoingOnly)
             Text(
-              translate("desk_tip"),
+              "Other devices on your LAN can connect directly using this address and password.",
               overflow: TextOverflow.clip,
               style: Theme.of(context).textTheme.bodySmall,
             ),
@@ -438,32 +539,6 @@ class _DesktopHomePageState extends State<DesktopHomePage>
         await rustDeskWinManager.closeAllSubWindows();
         await start_service(true);
       });
-    }
-    if (!bind.isCustomClient() &&
-        updateUrl.isNotEmpty &&
-        !isCardClosed &&
-        bind.mainUriPrefixSync().contains('rustdesk')) {
-      final isToUpdate = (isWindows || isMacOS) && bind.mainIsInstalled();
-      String btnText = isToUpdate ? 'Update' : 'Download';
-      GestureTapCallback onPressed = () async {
-        final Uri url = Uri.parse('https://rustdesk.com/download');
-        await launchUrl(url);
-      };
-      if (isToUpdate) {
-        onPressed = () {
-          handleUpdate(updateUrl);
-        };
-      }
-      return buildInstallCard(
-          "Status",
-          "${translate("new-version-of-{${bind.mainGetAppNameSync()}}-tip")} (${bind.mainGetNewVersion()}).",
-          btnText,
-          onPressed,
-          closeButton: true,
-          help: isToUpdate ? 'Changelog' : null,
-          link: isToUpdate
-              ? 'https://github.com/rustdesk/rustdesk/releases/tag/${bind.mainGetNewVersion()}'
-              : null);
     }
     if (systemError.isNotEmpty) {
       return buildInstallCard("", systemError, "", () {});
@@ -716,15 +791,14 @@ class _DesktopHomePageState extends State<DesktopHomePage>
   @override
   void initState() {
     super.initState();
-    _updateTimer = periodic_immediate(const Duration(seconds: 1), () async {
-      await gFFI.serverModel.fetchID();
+    _updateTimer = periodic_immediate(const Duration(seconds: 2), () async {
       final error = await bind.mainGetError();
-      if (systemError != error) {
+      if (systemError != error && mounted) {
         systemError = error;
         setState(() {});
       }
       final v = await mainGetBoolOption(kOptionStopService);
-      if (v != svcStopped.value) {
+      if (v != svcStopped.value && mounted) {
         svcStopped.value = v;
         setState(() {});
       }
@@ -800,7 +874,7 @@ class _DesktopHomePageState extends State<DesktopHomePage>
       if (call.method == kWindowMainWindowOnTop) {
         windowOnTop(null);
       } else if (call.method == kWindowRefreshCurrentUser) {
-        gFFI.userModel.refreshCurrentUser();
+        // Cloud account refresh is disabled in LAN-only mode.
       } else if (call.method == kWindowGetScreenList) {
         return jsonEncode(
             (await window_size.getScreenList()).map(screenToMap).toList());

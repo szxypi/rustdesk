@@ -712,23 +712,25 @@ class _RemotePageState extends State<RemotePage>
       );
 
   Widget buildBody(BuildContext context) {
-    remoteToolbar(BuildContext context) => RemoteToolbar(
-          id: widget.id,
-          ffi: _ffi,
-          state: widget.toolbarState,
-          onEnterOrLeaveImageSetter: (id, func) {
-            _instanceIdOnEnterOrLeaveImage4Toolbar = id;
-            _onEnterOrLeaveImage4Toolbar = func;
-          },
-          onEnterOrLeaveImageCleaner: (id) {
-            // If _instanceIdOnEnterOrLeaveImage4Toolbar != id
-            // it means `_onEnterOrLeaveImage4Toolbar` is not set or it has been changed to another toolbar.
-            if (_instanceIdOnEnterOrLeaveImage4Toolbar == id) {
-              _instanceIdOnEnterOrLeaveImage4Toolbar = null;
-              _onEnterOrLeaveImage4Toolbar = null;
-            }
-          },
-          setRemoteState: setState,
+    remoteToolbar(BuildContext context) => RepaintBoundary(
+          child: RemoteToolbar(
+            id: widget.id,
+            ffi: _ffi,
+            state: widget.toolbarState,
+            onEnterOrLeaveImageSetter: (id, func) {
+              _instanceIdOnEnterOrLeaveImage4Toolbar = id;
+              _onEnterOrLeaveImage4Toolbar = func;
+            },
+            onEnterOrLeaveImageCleaner: (id) {
+              // If _instanceIdOnEnterOrLeaveImage4Toolbar != id
+              // it means `_onEnterOrLeaveImage4Toolbar` is not set or it has been changed to another toolbar.
+              if (_instanceIdOnEnterOrLeaveImage4Toolbar == id) {
+                _instanceIdOnEnterOrLeaveImage4Toolbar = null;
+                _onEnterOrLeaveImage4Toolbar = null;
+              }
+            },
+            setRemoteState: setState,
+          ),
         );
 
     bodyWidget() {
@@ -996,20 +998,23 @@ class _RemotePageState extends State<RemotePage>
     ];
 
     if (!_ffi.canvasModel.cursorEmbedded) {
-      paints
-          .add(Obx(() => _showRemoteCursor.isFalse || _remoteCursorMoved.isFalse
-              ? Offstage()
-              : CursorPaint(
-                  id: widget.id,
-                  zoomCursor: _zoomCursor,
-                )));
+      paints.add(Obx(() => _showRemoteCursor.isFalse || _remoteCursorMoved.isFalse
+          ? const Offstage()
+          : RepaintBoundary(
+              child: CursorPaint(
+                id: widget.id,
+                zoomCursor: _zoomCursor,
+              ),
+            )));
     }
     paints.add(
       Positioned(
         top: 10,
         right: 10,
-        child: _buildRawTouchAndPointerRegion(
-            QualityMonitor(_ffi.qualityMonitorModel), null, null),
+        child: RepaintBoundary(
+          child: _buildRawTouchAndPointerRegion(
+              QualityMonitor(_ffi.qualityMonitorModel), null, null),
+        ),
       ),
     );
     return Stack(
@@ -1118,7 +1123,7 @@ class _ImagePaintState extends State<ImagePaint> {
 
   @override
   Widget build(BuildContext context) {
-    final m = Provider.of<ImageModel>(context);
+    final useTexture = context.select<ImageModel, bool>((m) => m.useTextureRender);
     var c = Provider.of<CanvasModel>(context);
     final s = c.scale;
     // Read the live DPR while the canvas's post-frame update is pending.
@@ -1126,51 +1131,60 @@ class _ImagePaintState extends State<ImagePaint> {
 
     bool isViewOriginal() => c.viewStyle.style == kRemoteViewStyleOriginal;
 
-    mouseRegion({child}) => Obx(() {
-          double getCursorScale() {
-            var c = Provider.of<CanvasModel>(context);
-            if (isDesktop) {
-              return _getDesktopCursorScale(c, dpr);
-            } else {
-              return zoomCursor.value || isViewOriginal() ? s : 1.0;
+    Widget mouseRegion({required Widget child}) => Consumer<CursorModel>(
+          child: child,
+          builder: (context, cursor, cachedChild) => Obx(() {
+            double getCursorScale() {
+              if (isDesktop) {
+                return _getDesktopCursorScale(c, dpr);
+              } else {
+                return zoomCursor.value || isViewOriginal() ? s : 1.0;
+              }
             }
-          }
 
-          return MouseRegion(
-              cursor: cursorOverImage.isTrue
-                  ? c.cursorEmbedded
-                      ? SystemMouseCursors.none
-                      // Hide cursor when relative mouse mode is active
-                      : widget.ffi.inputModel.relativeMouseMode.value
-                          ? SystemMouseCursors.none
-                          : keyboardEnabled.isTrue
-                              ? (() {
-                                  if (remoteCursorMoved.isTrue) {
-                                    _lastRemoteCursorMoved = true;
-                                    return SystemMouseCursors.none;
-                                  } else {
-                                    if (_lastRemoteCursorMoved) {
-                                      _lastRemoteCursorMoved = false;
-                                      _firstEnterImage.value = true;
+            return MouseRegion(
+                cursor: cursorOverImage.isTrue
+                    ? c.cursorEmbedded
+                        ? SystemMouseCursors.none
+                        // Hide cursor when relative mouse mode is active
+                        : widget.ffi.inputModel.relativeMouseMode.value
+                            ? SystemMouseCursors.none
+                            : keyboardEnabled.isTrue
+                                ? (() {
+                                    if (remoteCursorMoved.isTrue) {
+                                      _lastRemoteCursorMoved = true;
+                                      return SystemMouseCursors.none;
+                                    } else {
+                                      if (_lastRemoteCursorMoved) {
+                                        _lastRemoteCursorMoved = false;
+                                        _firstEnterImage.value = true;
+                                      }
+                                      return _buildCustomCursor(
+                                          cursor, getCursorScale());
                                     }
-                                    return _buildCustomCursor(
-                                        context, getCursorScale());
-                                  }
-                                }())
-                              : _buildDisabledCursor(context, getCursorScale())
-                  : MouseCursor.defer,
-              onHover: (evt) {},
-              child: child);
-        });
+                                  }())
+                                : _buildDisabledCursor(
+                                    cursor, getCursorScale())
+                    : MouseCursor.defer,
+                onHover: (evt) {},
+                child: cachedChild);
+          }),
+        );
+    final useTextureRender =
+        useTexture || widget.ffi.ffiModel.pi.forceTextureRender;
     if (c.imageOverflow.isTrue && c.scrollStyle != ScrollStyle.scrollauto) {
       final paintWidth = c.getDisplayWidth() * s;
       final paintHeight = c.getDisplayHeight() * s;
       final paintSize = Size(paintWidth, paintHeight);
-      final paintWidget =
-          m.useTextureRender || widget.ffi.ffiModel.pi.forceTextureRender
-              ? _BuildPaintTextureRender(
-                  c, s, Offset.zero, paintSize, isViewOriginal())
-              : _buildScrollbarNonTextureRender(m, paintSize, s);
+      final paintWidget = RepaintBoundary(
+        child: useTextureRender
+            ? _BuildPaintTextureRender(
+                c, s, Offset.zero, paintSize, isViewOriginal())
+            : Consumer<ImageModel>(
+                builder: (_, m, __) =>
+                    _buildScrollbarNonTextureRender(m, paintSize, s),
+              ),
+      );
       return NotificationListener<ScrollNotification>(
           onNotification: (notification) {
             c.updateScrollPercent();
@@ -1188,18 +1202,22 @@ class _ImagePaintState extends State<ImagePaint> {
           ));
     } else {
       if (c.size.width > 0 && c.size.height > 0) {
-        final paintWidget =
-            m.useTextureRender || widget.ffi.ffiModel.pi.forceTextureRender
-                ? _BuildPaintTextureRender(
-                    c,
-                    s,
-                    Offset(
-                      isLinux ? c.x.toInt().toDouble() : c.x,
-                      isLinux ? c.y.toInt().toDouble() : c.y,
-                    ),
-                    c.size,
-                    isViewOriginal())
-                : _buildScrollAutoNonTextureRender(m, c, s);
+        final paintWidget = RepaintBoundary(
+          child: useTextureRender
+              ? _BuildPaintTextureRender(
+                  c,
+                  s,
+                  Offset(
+                    isLinux ? c.x.toInt().toDouble() : c.x,
+                    isLinux ? c.y.toInt().toDouble() : c.y,
+                  ),
+                  c.size,
+                  isViewOriginal())
+              : Consumer<ImageModel>(
+                  builder: (_, m, __) =>
+                      _buildScrollAutoNonTextureRender(m, c, s),
+                ),
+        );
         return mouseRegion(child: _buildListener(paintWidget));
       } else {
         return Container();
@@ -1347,14 +1365,12 @@ class _ImagePaintState extends State<ImagePaint> {
     );
   }
 
-  MouseCursor _buildCustomCursor(BuildContext context, double scale) {
-    final cursor = Provider.of<CursorModel>(context);
+  MouseCursor _buildCustomCursor(CursorModel cursor, double scale) {
     final cache = cursor.cache ?? preDefaultCursor.cache;
     return buildCursorOfCache(cursor, scale, cache);
   }
 
-  MouseCursor _buildDisabledCursor(BuildContext context, double scale) {
-    final cursor = Provider.of<CursorModel>(context);
+  MouseCursor _buildDisabledCursor(CursorModel cursor, double scale) {
     final cache = preForbiddenCursor.cache;
     return buildCursorOfCache(cursor, scale, cache);
   }

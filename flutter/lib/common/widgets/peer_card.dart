@@ -51,6 +51,7 @@ class _PeerCardState extends State<_PeerCard>
   final double _cardRadius = 16;
   final double _tileRadius = 5;
   final double _borderWidth = 2;
+  final RxBool _hovered = false.obs;
 
   @override
   Widget build(BuildContext context) {
@@ -90,43 +91,74 @@ class _PeerCardState extends State<_PeerCard>
         child: gestureDetector(
           child: Container(
               padding: EdgeInsets.only(left: 12, top: 8, bottom: 8),
-              child: _buildPeerTile(context, peer, null)),
+              child: _buildPeerTile(context, peer)),
         ));
   }
 
   Widget _buildLandscape() {
     final peer = super.widget.peer;
-    var deco = Rx<BoxDecoration?>(
-      BoxDecoration(
-        border: Border.all(color: Colors.transparent, width: _borderWidth),
-        borderRadius: BorderRadius.circular(
-          peerCardUiType.value == PeerUiType.grid ? _cardRadius : _tileRadius,
-        ),
-      ),
-    );
     return MouseRegion(
-      onEnter: (evt) {
-        deco.value = BoxDecoration(
-          border: Border.all(
-              color: Theme.of(context).colorScheme.primary,
-              width: _borderWidth),
-          borderRadius: BorderRadius.circular(
-            peerCardUiType.value == PeerUiType.grid ? _cardRadius : _tileRadius,
-          ),
-        );
-      },
-      onExit: (evt) {
-        deco.value = BoxDecoration(
-          border: Border.all(color: Colors.transparent, width: _borderWidth),
-          borderRadius: BorderRadius.circular(
-            peerCardUiType.value == PeerUiType.grid ? _cardRadius : _tileRadius,
-          ),
-        );
-      },
+      onEnter: (_) => _hovered.value = true,
+      onExit: (_) => _hovered.value = false,
       child: gestureDetector(
           child: Obx(() => peerCardUiType.value == PeerUiType.grid
-              ? _buildPeerCard(context, peer, deco)
-              : _buildPeerTile(context, peer, deco))),
+              ? _buildPeerCard(context, peer)
+              : _buildPeerTile(context, peer, isLandscape: true))),
+    );
+  }
+
+  BoxDecoration _hoverBorderDecoration(BuildContext context, bool isGrid) {
+    return BoxDecoration(
+      border: Border.all(
+          color: _hovered.value
+              ? Theme.of(context).colorScheme.primary
+              : Colors.transparent,
+          width: _borderWidth),
+      borderRadius: BorderRadius.circular(isGrid ? _cardRadius : _tileRadius),
+    );
+  }
+
+  String _primaryTitle(Peer peer) {
+    if (peer.alias.isNotEmpty) return peer.alias;
+    if (peer.ip.isNotEmpty) {
+      return peer.hostname.isNotEmpty ? peer.hostname : peer.lanConnectTarget;
+    }
+    return formatID(peer.id);
+  }
+
+  String _secondarySubtitle(Peer peer) {
+    final userHost = hideUsernameOnCard == true
+        ? peer.hostname
+        : '${peer.username}${peer.username.isNotEmpty && peer.hostname.isNotEmpty ? '@' : ''}${peer.hostname}';
+    if (peer.ip.isNotEmpty) {
+      final addr = peer.lanConnectTarget;
+      final extra = peer.username.isNotEmpty
+          ? peer.username
+          : (peer.platform.isNotEmpty ? peer.platform : '');
+      return extra.isNotEmpty ? '$addr · $extra' : addr;
+    }
+    return userHost;
+  }
+
+  Widget _quickConnectButton(Peer peer, {double iconSize = 18}) {
+    final PeerTabModel peerTabModel = Provider.of(context);
+    if (peerTabModel.multiSelectionMode) {
+      return const SizedBox.shrink();
+    }
+    return Tooltip(
+      message: translate('Connect'),
+      child: InkWell(
+        borderRadius: BorderRadius.circular(14),
+        onTap: () => widget.connect(context, peer.lanConnectTarget),
+        child: Padding(
+          padding: const EdgeInsets.all(4),
+          child: Icon(
+            Icons.play_arrow_rounded,
+            size: iconSize,
+            color: MyTheme.accent,
+          ),
+        ),
+      ),
     );
   }
 
@@ -135,9 +167,7 @@ class _PeerCardState extends State<_PeerCard>
   }
 
   makeChild(bool isPortrait, Peer peer) {
-    final name = hideUsernameOnCard == true
-        ? peer.hostname
-        : '${peer.username}${peer.username.isNotEmpty && peer.hostname.isNotEmpty ? '@' : ''}${peer.hostname}';
+    final name = _secondarySubtitle(peer);
     final greyStyle = TextStyle(
         fontSize: 11,
         color: Theme.of(context).textTheme.titleLarge?.color?.withOpacity(0.6));
@@ -189,7 +219,7 @@ class _PeerCardState extends State<_PeerCard>
                         getOnline(isPortrait ? 4 : 8, peer.online),
                         Expanded(
                             child: Text(
-                          peer.alias.isEmpty ? formatID(peer.id) : peer.alias,
+                          _primaryTitle(peer),
                           overflow: TextOverflow.ellipsis,
                           style: Theme.of(context).textTheme.titleSmall,
                         )),
@@ -236,6 +266,7 @@ class _PeerCardState extends State<_PeerCard>
                     ],
                   ).marginOnly(top: 2),
                 ),
+                if (!isPortrait) _quickConnectButton(peer, iconSize: 18),
                 isPortrait
                     ? checkBoxOrActionMorePortrait(peer)
                     : checkBoxOrActionMoreLandscape(peer, isTile: true),
@@ -247,8 +278,8 @@ class _PeerCardState extends State<_PeerCard>
     );
   }
 
-  Widget _buildPeerTile(
-      BuildContext context, Peer peer, Rx<BoxDecoration?>? deco) {
+  Widget _buildPeerTile(BuildContext context, Peer peer,
+      {bool isLandscape = false}) {
     hideUsernameOnCard ??=
         bind.mainGetBuildinOption(key: kHideUsernameOnCard) == 'Y';
     final colors = _frontN(peer.tags, 25)
@@ -262,10 +293,10 @@ class _PeerCardState extends State<_PeerCard>
               : '',
       child: Stack(children: [
         Obx(
-          () => deco == null
+          () => !isLandscape
               ? makeChild(stateGlobal.isPortrait.isTrue, peer)
               : Container(
-                  foregroundDecoration: deco.value,
+                  foregroundDecoration: _hoverBorderDecoration(context, false),
                   child: makeChild(stateGlobal.isPortrait.isTrue, peer),
                 ),
         ),
@@ -281,23 +312,17 @@ class _PeerCardState extends State<_PeerCard>
     );
   }
 
-  Widget _buildPeerCard(
-      BuildContext context, Peer peer, Rx<BoxDecoration?> deco) {
+  Widget _buildPeerCard(BuildContext context, Peer peer) {
     hideUsernameOnCard ??=
         bind.mainGetBuildinOption(key: kHideUsernameOnCard) == 'Y';
-    final name = hideUsernameOnCard == true
-        ? peer.hostname
-        : '${peer.username}${peer.username.isNotEmpty && peer.hostname.isNotEmpty ? '@' : ''}${peer.hostname}';
+    final name = _secondarySubtitle(peer);
     final child = Card(
       color: Colors.transparent,
       elevation: 0,
       margin: EdgeInsets.zero,
-      // to-do: memory leak here, more investigation needed.
-      // Continuous rebuilds of `Obx()` will cause memory leak here.
-      // The simple demo does not have this issue.
       child: Obx(
         () => Container(
-          foregroundDecoration: deco.value,
+          foregroundDecoration: _hoverBorderDecoration(context, true),
           child: ClipRRect(
             borderRadius: BorderRadius.circular(_cardRadius - _borderWidth),
             child: Column(
@@ -316,7 +341,7 @@ class _PeerCardState extends State<_PeerCard>
                               Container(
                                 padding: const EdgeInsets.all(6),
                                 child:
-                                    getPlatformImage(peer.platform, size: 60),
+                                    getPlatformImage(peer.platform, size: 56),
                               ),
                               Row(
                                 children: [
@@ -327,7 +352,7 @@ class _PeerCardState extends State<_PeerCard>
                                       child: Text(
                                         name,
                                         style: const TextStyle(
-                                            color: Colors.white70,
+                                            color: Colors.white,
                                             fontSize: 12),
                                         textAlign: TextAlign.center,
                                         overflow: TextOverflow.ellipsis,
@@ -355,7 +380,7 @@ class _PeerCardState extends State<_PeerCard>
                                   ],
                                 ),
                             ],
-                          ).paddingOnly(top: 4.0, left: 4.0, right: 4.0),
+                          ).paddingOnly(top: 4.0, left: 6.0, right: 6.0),
                         ),
                       ],
                     ),
@@ -371,14 +396,15 @@ class _PeerCardState extends State<_PeerCard>
                         getOnline(8, peer.online),
                         Expanded(
                             child: Text(
-                          peer.alias.isEmpty ? formatID(peer.id) : peer.alias,
+                          _primaryTitle(peer),
                           overflow: TextOverflow.ellipsis,
                           style: Theme.of(context).textTheme.titleSmall,
                         )),
                       ]).paddingSymmetric(vertical: 8)),
+                      _quickConnectButton(peer, iconSize: 20),
                       checkBoxOrActionMoreLandscape(peer, isTile: false),
                     ],
-                  ).paddingSymmetric(horizontal: 12.0),
+                  ).paddingSymmetric(horizontal: 10.0),
                 )
               ],
             ),
@@ -594,10 +620,6 @@ abstract class BasePeerCard extends StatelessWidget {
     }
     menuItems.add(MenuEntryDivider<String>());
     menuItems.add(_requestApprovalAction(context));
-    // menuItems.add(await _openNewConnInOptAction(peer.id));
-    if (!isWeb) {
-      menuItems.add(await _forceAlwaysRelayAction(peer.id));
-    }
     return menuItems;
   }
 
@@ -1088,14 +1110,12 @@ class RecentPeerCard extends BasePeerCard {
       menuItems.add(_unrememberPasswordAction(peer.id));
     }
 
-    if (!favs.contains(peer.id)) {
-      menuItems.add(_addFavAction(peer.id));
+    final favTarget = peer.lanConnectTarget;
+    if (!favs.contains(favTarget) && !favs.contains(peer.id)) {
+      menuItems.add(_addFavAction(favTarget));
     } else {
-      menuItems.add(_rmFavAction(peer.id, () async {}));
-    }
-
-    if (gFFI.userModel.userName.isNotEmpty) {
-      menuItems.add(_addToAb(peer));
+      menuItems.add(_rmFavAction(
+          favs.contains(favTarget) ? favTarget : peer.id, () async {}));
     }
 
     menuItems.add(MenuEntryDivider());
@@ -1168,14 +1188,12 @@ class DiscoveredPeerCard extends BasePeerCard {
       menuItems.add(_createShortCutAction(peer.id));
     }
 
-    if (!favs.contains(peer.id)) {
-      menuItems.add(_addFavAction(peer.id));
+    final favTarget = peer.lanConnectTarget;
+    if (!favs.contains(favTarget) && !favs.contains(peer.id)) {
+      menuItems.add(_addFavAction(favTarget));
     } else {
-      menuItems.add(_rmFavAction(peer.id, () async {}));
-    }
-
-    if (gFFI.userModel.userName.isNotEmpty) {
-      menuItems.add(_addToAb(peer));
+      menuItems.add(_rmFavAction(
+          favs.contains(favTarget) ? favTarget : peer.id, () async {}));
     }
 
     menuItems.add(MenuEntryDivider());
@@ -1597,7 +1615,7 @@ void connectInPeerTab(BuildContext context, Peer peer, PeerTabIndex tab,
       }
     }
   }
-  connect(context, peer.id,
+  connect(context, peer.lanConnectTarget,
       loginMethod: loginMethod,
       password: password,
       isSharedPassword: isSharedPassword,

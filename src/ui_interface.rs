@@ -24,7 +24,6 @@ use std::{
     sync::{Arc, Mutex},
 };
 
-use crate::common::SOFTWARE_UPDATE_URL;
 #[cfg(feature = "flutter")]
 use crate::hbbs_http::account;
 #[cfg(not(any(target_os = "ios")))]
@@ -46,6 +45,12 @@ pub struct UiStatus {
     pub id: String,
     #[cfg(feature = "flutter")]
     pub video_conn_count: usize,
+    #[cfg(feature = "flutter")]
+    pub lan_ips: Vec<String>,
+    #[cfg(feature = "flutter")]
+    pub lan_port: u16,
+    #[cfg(feature = "flutter")]
+    pub lan_error: String,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -66,6 +71,12 @@ lazy_static::lazy_static! {
         id: "".to_owned(),
         #[cfg(feature = "flutter")]
         video_conn_count: 0,
+        #[cfg(feature = "flutter")]
+        lan_ips: Vec::new(),
+        #[cfg(feature = "flutter")]
+        lan_port: crate::lan::DEFAULT_DIRECT_PORT,
+        #[cfg(feature = "flutter")]
+        lan_error: String::new(),
     }));
     static ref ASYNC_JOB_STATUS : Arc<Mutex<String>> = Default::default();
     static ref ASYNC_HTTP_STATUS : Arc<Mutex<HashMap<String, String>>> = Arc::new(Mutex::new(HashMap::new()));
@@ -635,10 +646,58 @@ pub fn check_mouse_time() {
     }
 }
 
+#[cfg(feature = "flutter")]
+#[inline]
+fn effective_direct_listen_port() -> u16 {
+    get_option("direct-access-port")
+        .trim()
+        .parse::<u16>()
+        .ok()
+        .filter(|p| *p > 0)
+        .unwrap_or_else(crate::lan::get_direct_listen_port)
+}
+
 #[inline]
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
 pub fn get_connect_status() -> UiStatus {
-    UI_STATUS.lock().unwrap().clone()
+    let mut status = UI_STATUS.lock().unwrap().clone();
+    let lan_running = crate::lan::is_direct_server_running();
+    let lan_error = crate::lan::get_direct_server_bind_error();
+    let service_stopped = get_option("stop-service") == "Y";
+    if service_stopped || !lan_error.is_empty() {
+        status.status_num = -1;
+    } else if lan_running || status.status_num == 1 {
+        status.status_num = 1;
+    }
+    #[cfg(feature = "flutter")]
+    {
+        status.lan_ips = crate::lan::get_local_lan_ips();
+        status.lan_port = effective_direct_listen_port();
+        status.lan_error = lan_error;
+    }
+    status
+}
+
+#[cfg(feature = "flutter")]
+pub fn get_lan_info_json() -> String {
+    let ips = crate::lan::get_local_lan_ips();
+    let primary_ip = crate::lan::get_primary_lan_ip();
+    let port = effective_direct_listen_port();
+    let error = crate::lan::get_direct_server_bind_error();
+    let service_stopped = get_option("stop-service") == "Y";
+    let ipc_ready = UI_STATUS.lock().unwrap().status_num == 1;
+    let running = !service_stopped
+        && error.is_empty()
+        && (crate::lan::is_direct_server_running() || ipc_ready);
+    serde_json::json!({
+        "ips": ips,
+        "primary_ip": primary_ip,
+        "port": port,
+        "running": running,
+        "error": error,
+        "hostname": crate::common::hostname(),
+    })
+    .to_string()
 }
 
 #[inline]
@@ -804,14 +863,7 @@ pub fn current_is_wayland() -> bool {
 
 #[inline]
 pub fn get_new_version() -> String {
-    SOFTWARE_UPDATE_URL
-        .lock()
-        .unwrap()
-        .trim_end_matches('/')
-        .rsplit('/')
-        .next()
-        .unwrap_or("")
-        .to_owned()
+    String::new()
 }
 
 #[inline]
@@ -836,6 +888,8 @@ pub fn create_shortcut(_id: String) {
 pub fn discover() {
     std::thread::spawn(move || {
         allow_err!(crate::lan::discover());
+        #[cfg(feature = "flutter")]
+        crate::flutter_ffi::main_load_lan_peers();
     });
 }
 
@@ -865,15 +919,22 @@ pub fn peer_exists(id: &str) -> bool {
 
 #[inline]
 pub fn get_lan_peers() -> Vec<HashMap<&'static str, String>> {
-    config::LanPeers::load()
-        .peers
-        .iter()
+    crate::lan::get_lan_peer_entries()
+        .into_iter()
         .map(|peer| {
             HashMap::<&str, String>::from_iter([
-                ("id", peer.id.clone()),
-                ("username", peer.username.clone()),
-                ("hostname", peer.hostname.clone()),
-                ("platform", peer.platform.clone()),
+                ("id", peer.id),
+                ("ip", peer.ip),
+                ("port", peer.port.to_string()),
+                ("mac", peer.mac),
+                ("username", peer.username),
+                ("hostname", peer.hostname),
+                ("platform", peer.platform),
+                (
+                    "online",
+                    if peer.online { "true" } else { "false" }.to_owned(),
+                ),
+                ("last_seen_ms", peer.last_seen_ms.to_string()),
             ])
         })
         .collect()
@@ -881,8 +942,14 @@ pub fn get_lan_peers() -> Vec<HashMap<&'static str, String>> {
 
 #[inline]
 pub fn remove_discovered(id: String) {
+    let target = id.trim();
     let mut peers = config::LanPeers::load().peers;
-    peers.retain(|x| x.id != id);
+    peers.retain(|x| {
+        x.id != target
+            && !x.ip_mac.keys().any(|ip| {
+                ip == target || format!("{}:{}", ip, crate::lan::DEFAULT_DIRECT_PORT) == target
+            })
+    });
     config::LanPeers::store(&peers);
 }
 
@@ -1105,10 +1172,7 @@ pub fn video_save_directory(root: bool) -> String {
 
 #[inline]
 pub fn get_api_server() -> String {
-    crate::get_api_server(
-        get_option("api-server"),
-        get_option("custom-rendezvous-server"),
-    )
+    String::new()
 }
 
 pub enum DeployResult {
@@ -1466,6 +1530,12 @@ async fn check_connect_status_(reconnect: bool, rx: mpsc::UnboundedReceiver<ipc:
                                     id: id.clone(),
                                     #[cfg(feature = "flutter")]
                                     video_conn_count,
+                                    #[cfg(feature = "flutter")]
+                                    lan_ips: Vec::new(),
+                                    #[cfg(feature = "flutter")]
+                                    lan_port: crate::lan::DEFAULT_DIRECT_PORT,
+                                    #[cfg(feature = "flutter")]
+                                    lan_error: String::new(),
                                 };
                             }
                             Ok(Some(ipc::Data::ControlPermissionsRemoteModify(v))) => {
@@ -1518,6 +1588,12 @@ async fn check_connect_status_(reconnect: bool, rx: mpsc::UnboundedReceiver<ipc:
             id: id.clone(),
             #[cfg(feature = "flutter")]
             video_conn_count,
+            #[cfg(feature = "flutter")]
+            lan_ips: Vec::new(),
+            #[cfg(feature = "flutter")]
+            lan_port: crate::lan::DEFAULT_DIRECT_PORT,
+            #[cfg(feature = "flutter")]
+            lan_error: String::new(),
         };
         sleep(1.).await;
     }

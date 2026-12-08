@@ -88,7 +88,6 @@ class _PeersView extends StatefulWidget {
 /// State for the peer widget.
 class _PeersViewState extends State<_PeersView>
     with WindowListener, WidgetsBindingObserver {
-  static const int _maxQueryCount = 3;
   final HashMap<String, String> _emptyMessages = HashMap.from({
     LoadEvent.recent: 'empty_recent_tip',
     LoadEvent.favorite: 'empty_favorite_tip',
@@ -97,29 +96,34 @@ class _PeersViewState extends State<_PeersView>
   });
   final space = (isDesktop || isWebDesktop) ? 12.0 : 8.0;
   final _curPeers = <String>{};
-  var _lastChangeTime = DateTime.now();
-  var _lastQueryPeers = <String>{};
-  var _lastQueryTime = DateTime.now();
   var _lastWindowRestoreTime = DateTime.now();
-  var _queryCount = 0;
   var _exit = false;
   bool _isActive = true;
 
-  final _scrollController = ScrollController();
+  Timer? _lanRefreshTimer;
 
-  _PeersViewState() {
-    _startCheckOnlines();
-  }
+  final _scrollController = ScrollController();
 
   @override
   void initState() {
     windowManager.addListener(this);
     WidgetsBinding.instance.addObserver(this);
+    if (widget.peerTabIndex == PeerTabIndex.lan) {
+      bind.mainLoadLanPeers();
+      bind.mainDiscover();
+      _lanRefreshTimer = Timer.periodic(const Duration(seconds: 12), (_) {
+        if (!_exit && _isActive) {
+          bind.mainDiscover();
+          bind.mainLoadLanPeers();
+        }
+      });
+    }
     super.initState();
   }
 
   @override
   void dispose() {
+    _lanRefreshTimer?.cancel();
     windowManager.removeListener(this);
     WidgetsBinding.instance.removeObserver(this);
     _exit = true;
@@ -128,7 +132,6 @@ class _PeersViewState extends State<_PeersView>
 
   @override
   void onWindowFocus() {
-    _queryCount = 0;
     _isActive = true;
   }
 
@@ -144,7 +147,6 @@ class _PeersViewState extends State<_PeersView>
             const Duration(milliseconds: 300)) {
       return;
     }
-    _queryCount = _maxQueryCount;
     _isActive = false;
   }
 
@@ -153,7 +155,6 @@ class _PeersViewState extends State<_PeersView>
     // Window restore (on MacOS and Linux) also triggers `onWindowFocus()`.
     // But on Windows, it triggers `onWindowBlur()`, maybe it's a bug of the window manager.
     if (!isWindows) return;
-    _queryCount = 0;
     _isActive = true;
     _lastWindowRestoreTime = DateTime.now();
   }
@@ -171,7 +172,6 @@ class _PeersViewState extends State<_PeersView>
     if (isDesktop || isWebDesktop) return;
     if (state == AppLifecycleState.resumed) {
       _isActive = true;
-      _queryCount = 0;
     } else if (state == AppLifecycleState.inactive) {
       _isActive = false;
     }
@@ -222,7 +222,6 @@ class _PeersViewState extends State<_PeersView>
     } else {
       _curPeers.remove(peerId);
     }
-    _lastChangeTime = DateTime.now();
   }
 
   String _cardId(String id) => widget.peers.name + id;
@@ -238,25 +237,22 @@ class _PeersViewState extends State<_PeersView>
             if (peers.length > 1000) peers = peers.sublist(0, 1000);
             gFFI.peerTabModel.setCurrentTabCachedPeers(peers);
             buildOnePeer(Peer peer, bool isPortrait) {
-              final visibilityChild = VisibilityDetector(
-                key: ValueKey(_cardId(peer.id)),
-                onVisibilityChanged: onVisibilityChanged,
+              final cardWidget = RepaintBoundary(
                 child: widget.peerCardBuilder(peer),
               );
-              // `Provider.of<PeerTabModel>(context)` will causes infinete loop.
-              // Because `gFFI.peerTabModel.setCurrentTabCachedPeers(peers)` will trigger `notifyListeners()`.
-              //
-              // No need to listen the currentTab change event.
-              // Because the currentTab change event will trigger the peers change event,
-              // and the peers change event will trigger _buildPeersView().
+              final visibilityChild = VisibilityDetector(
+                key: ValueKey(_cardId(peer.id.isNotEmpty ? peer.id : peer.ip)),
+                onVisibilityChanged: onVisibilityChanged,
+                child: cardWidget,
+              );
               return !isPortrait
                   ? Obx(() => peerCardUiType.value == PeerUiType.list
-                      ? Container(height: 45, child: visibilityChild)
+                      ? Container(height: 48, child: visibilityChild)
                       : peerCardUiType.value == PeerUiType.grid
                           ? SizedBox(
-                              width: 220, height: 140, child: visibilityChild)
+                              width: 224, height: 148, child: visibilityChild)
                           : SizedBox(
-                              width: 220, height: 42, child: visibilityChild))
+                              width: 224, height: 48, child: visibilityChild))
                   : Container(child: visibilityChild);
             }
 
@@ -291,7 +287,8 @@ class _PeersViewState extends State<_PeersView>
                           return buildOnePeer(peers[index], false);
                         }));
 
-            if (updateEvent == UpdateEvent.load) {
+            if (updateEvent == UpdateEvent.load &&
+                widget.peerTabIndex != PeerTabIndex.lan) {
               _curPeers.clear();
               _curPeers.addAll(peers.map((e) => e.id));
               _queryOnlines(true);
@@ -310,51 +307,9 @@ class _PeersViewState extends State<_PeersView>
     return body;
   }
 
-  var _queryInterval = const Duration(seconds: 20);
-
-  void _startCheckOnlines() {
-    () async {
-      final p = await bind.mainIsUsingPublicServer();
-      if (!p) {
-        _queryInterval = const Duration(seconds: 6);
-      }
-      while (!_exit) {
-        final now = DateTime.now();
-        if (!setEquals(_curPeers, _lastQueryPeers)) {
-          if (now.difference(_lastChangeTime) > const Duration(seconds: 1)) {
-            _queryOnlines(false);
-          }
-        } else {
-          final skipIfIsWeb =
-              isWeb && !(stateGlobal.isWebVisible && stateGlobal.isInMainPage);
-          final skipIfMobile =
-              (isAndroid || isIOS) && !stateGlobal.isInMainPage;
-          final skipIfNotActive = skipIfIsWeb || skipIfMobile || !_isActive;
-          if (!skipIfNotActive && (_queryCount < _maxQueryCount || !p)) {
-            if (now.difference(_lastQueryTime) >= _queryInterval) {
-              if (_curPeers.isNotEmpty) {
-                bind.queryOnlines(ids: _curPeers.toList(growable: false));
-                _lastQueryTime = DateTime.now();
-                _queryCount += 1;
-              }
-            }
-          }
-        }
-        await Future.delayed(const Duration(milliseconds: 300));
-      }
-    }();
-  }
-
   _queryOnlines(bool isLoadEvent) {
     if (_curPeers.isNotEmpty) {
       bind.queryOnlines(ids: _curPeers.toList(growable: false));
-      _queryCount = 0;
-    }
-    _lastQueryPeers = {..._curPeers};
-    if (isLoadEvent) {
-      _lastChangeTime = DateTime.now();
-    } else {
-      _lastQueryTime = DateTime.now().subtract(_queryInterval);
     }
   }
 
@@ -501,14 +456,6 @@ class DiscoveredPeersView extends BasePeersView {
             menuPadding: menuPadding,
           ),
         );
-
-  @override
-  Widget build(BuildContext context) {
-    final widget = super.build(context);
-    bind.mainLoadLanPeers();
-    bind.mainDiscover();
-    return widget;
-  }
 }
 
 class AddressBookPeersView extends BasePeersView {

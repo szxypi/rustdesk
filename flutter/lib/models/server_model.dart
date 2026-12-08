@@ -34,7 +34,11 @@ class ServerModel with ChangeNotifier {
   bool _clipboardOk = false;
   bool _showElevation = false;
   bool hideCm = false;
-  int _connectStatus = 0; // Rendezvous Server status
+  int _connectStatus = 0; // LAN direct server status
+  List<String> _lanIps = [];
+  int _lanPort = kDefaultLanDirectPort;
+  String _lanError = "";
+  String _hostname = "";
   String _verificationMethod = "";
   String _temporaryPasswordLength = "";
   bool _allowNumericOneTimePassword = false;
@@ -69,6 +73,28 @@ class ServerModel with ChangeNotifier {
   bool get showElevation => _showElevation;
 
   int get connectStatus => _connectStatus;
+
+  List<String> get lanIps => _lanIps;
+
+  int get lanPort => _lanPort;
+
+  String get lanError => _lanError;
+
+  String get hostname => _hostname;
+
+  String get primaryLanIp => _lanIps.isNotEmpty ? _lanIps.first : '';
+
+  String formatLanAddress(String ip) {
+    if (ip.isEmpty) return '';
+    if (_lanPort != kDefaultLanDirectPort && _lanPort > 0) {
+      return ip.contains(':') && !ip.startsWith('[')
+          ? '[$ip]:$_lanPort'
+          : '$ip:$_lanPort';
+    }
+    return ip;
+  }
+
+  String get primaryLanAddress => formatLanAddress(primaryLanIp);
 
   String get verificationMethod {
     final index = [
@@ -149,12 +175,45 @@ class ServerModel with ChangeNotifier {
     }
     */
 
+    _loadInitialLanInfo();
+
     timerCallback() async {
-      final connectionStatus =
-          jsonDecode(await bind.mainGetConnectStatus()) as Map<String, dynamic>;
-      final statusNum = connectionStatus['status_num'] as int;
-      if (statusNum != _connectStatus) {
-        _connectStatus = statusNum;
+      final rawStatus = await bind.mainGetConnectStatus();
+      var changed = false;
+      if (rawStatus.isNotEmpty) {
+        try {
+          final connectionStatus =
+              jsonDecode(rawStatus) as Map<String, dynamic>;
+          final statusNum = connectionStatus['status_num'] as int? ?? 0;
+          if (statusNum != _connectStatus) {
+            _connectStatus = statusNum;
+            changed = true;
+          }
+          if (connectionStatus['lan_ips'] is List) {
+            final newIps = (connectionStatus['lan_ips'] as List)
+                .map((e) => e.toString())
+                .where((e) => e.isNotEmpty)
+                .toList();
+            if (newIps.length != _lanIps.length ||
+                !List.generate(newIps.length, (i) => newIps[i] == _lanIps[i])
+                    .every((e) => e)) {
+              _lanIps = newIps;
+              changed = true;
+            }
+          }
+          final newPort = connectionStatus['lan_port'] as int?;
+          if (newPort != null && newPort > 0 && newPort != _lanPort) {
+            _lanPort = newPort;
+            changed = true;
+          }
+          final newErr = connectionStatus['lan_error']?.toString() ?? '';
+          if (newErr != _lanError) {
+            _lanError = newErr;
+            changed = true;
+          }
+        } catch (_) {}
+      }
+      if (changed) {
         notifyListeners();
       }
 
@@ -177,7 +236,7 @@ class ServerModel with ChangeNotifier {
         }
       }
 
-      updatePasswordModel();
+      await updatePasswordModel();
     }
 
     if (!isTest) {
@@ -186,7 +245,10 @@ class ServerModel with ChangeNotifier {
           await timerCallback();
         }
       });
-      Timer.periodic(Duration(milliseconds: 500), (timer) async {
+      final pollInterval = desktopType == DesktopType.cm
+          ? const Duration(milliseconds: 500)
+          : const Duration(seconds: 2);
+      Timer.periodic(pollInterval, (timer) async {
         await timerCallback();
       });
     }
@@ -461,6 +523,32 @@ class ServerModel with ChangeNotifier {
     notifyListeners();
     // for androidUpdatekeepScreenOn only
     WakelockManager.disable(_wakelockKey);
+  }
+
+  void _loadInitialLanInfo() {
+    if (isTest || isWeb) return;
+    try {
+      final raw = bind.mainGetCommonSync(key: 'lan-info');
+      if (raw.isEmpty) return;
+      final data = jsonDecode(raw) as Map<String, dynamic>;
+      if (data['ips'] is List) {
+        _lanIps = (data['ips'] as List)
+            .map((e) => e.toString())
+            .where((e) => e.isNotEmpty)
+            .toList();
+      }
+      final port = data['port'];
+      if (port is int && port > 0) {
+        _lanPort = port;
+      }
+      _lanError = data['error']?.toString() ?? '';
+      _hostname = data['hostname']?.toString() ?? '';
+      if (data['running'] == true) {
+        _connectStatus = 1;
+      } else if (_lanError.isNotEmpty) {
+        _connectStatus = -1;
+      }
+    } catch (_) {}
   }
 
   fetchID() async {

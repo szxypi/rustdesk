@@ -44,16 +44,31 @@ EdgeInsets? _menuPadding() {
 
 class _PeerTabPageState extends State<PeerTabPage>
     with SingleTickerProviderStateMixin {
-  final List<_TabEntry> entries = [
+  final RxBool _lanScanning = false.obs;
+
+  late final List<_TabEntry> entries = [
     _TabEntry(RecentPeersView(
       menuPadding: _menuPadding(),
     )),
     _TabEntry(FavoritePeersView(
       menuPadding: _menuPadding(),
     )),
-    _TabEntry(DiscoveredPeersView(
-      menuPadding: _menuPadding(),
-    )),
+    _TabEntry(
+      DiscoveredPeersView(
+        menuPadding: _menuPadding(),
+      ),
+      ({dynamic hint}) {
+        _lanScanning.value = true;
+        bind.mainDiscover();
+        bind.mainLoadLanPeers();
+        Future.delayed(const Duration(milliseconds: 1200), () {
+          if (mounted) {
+            bind.mainLoadLanPeers();
+            _lanScanning.value = false;
+          }
+        });
+      },
+    ),
     _TabEntry(
         AddressBook(
           menuPadding: _menuPadding(),
@@ -576,10 +591,7 @@ class _PeerTabPageState extends State<PeerTabPage>
     final model = Provider.of<PeerTabModel>(context);
     return [
       const PeerSearchBar().marginOnly(right: 13),
-      _createRefresh(
-          index: PeerTabIndex.ab, loading: gFFI.abModel.currentAbLoading),
-      _createRefresh(
-          index: PeerTabIndex.group, loading: gFFI.groupModel.groupLoading),
+      _createRefresh(index: PeerTabIndex.lan, loading: _lanScanning),
       Offstage(
         offstage: model.currentTabCachedPeers.isEmpty,
         child: _createMultiSelection(),
@@ -588,14 +600,6 @@ class _PeerTabPageState extends State<PeerTabPage>
       Offstage(
         offstage: model.currentTab == PeerTabIndex.recent.index,
         child: PeerSortDropdown(),
-      ),
-      Offstage(
-        offstage: !_showWebConsole(model),
-        child: _openWebConsole(),
-      ),
-      Offstage(
-        offstage: model.currentTab != PeerTabIndex.ab.index,
-        child: _toggleTags(),
       ),
     ];
   }
@@ -647,18 +651,12 @@ class _PeerTabPageState extends State<PeerTabPage>
     // Always show search, refresh
     List<Widget> actions = [
       const PeerSearchBar(),
-      if (model.currentTab == PeerTabIndex.ab.index)
-        _createRefresh(
-            index: PeerTabIndex.ab, loading: gFFI.abModel.currentAbLoading),
-      if (model.currentTab == PeerTabIndex.group.index)
-        _createRefresh(
-            index: PeerTabIndex.group, loading: gFFI.groupModel.groupLoading),
+      if (model.currentTab == PeerTabIndex.lan.index)
+        _createRefresh(index: PeerTabIndex.lan, loading: _lanScanning),
     ];
     final List<Widget> dynamicActions = [
       if (model.currentTabCachedPeers.isNotEmpty) _createMultiSelection(),
       if (model.currentTab != PeerTabIndex.recent.index) PeerSortDropdown(),
-      if (_showWebConsole(model)) _openWebConsole(),
-      if (model.currentTab == PeerTabIndex.ab.index) _toggleTags()
     ];
     final rightWidth = availableWidth -
         searchWidth -

@@ -1,5 +1,6 @@
 import 'dart:convert';
 import 'package:flutter/foundation.dart';
+import 'package:flutter_hbb/consts.dart';
 import 'package:get/get.dart';
 import 'platform_model.dart';
 // ignore: depend_on_referenced_packages
@@ -22,12 +23,38 @@ class Peer {
   String device_group_name;
   String note;
   bool? sameServer;
+  String ip;
+  int port;
+  String mac;
+  int lastSeenMs;
 
   String getId() {
     if (alias != '') {
       return alias;
     }
+    if (ip.isNotEmpty) {
+      return lanConnectTarget;
+    }
     return id;
+  }
+
+  String get lanConnectTarget {
+    if (ip.isNotEmpty) {
+      if (port > 0 && port != kDefaultLanDirectPort) {
+        return ip.contains(':') && !ip.startsWith('[')
+            ? '[$ip]:$port'
+            : '$ip:$port';
+      }
+      return ip;
+    }
+    return id;
+  }
+
+  String get displayAddress {
+    if (ip.isNotEmpty) {
+      return lanConnectTarget;
+    }
+    return alias.isEmpty ? id : alias;
   }
 
   Peer.fromJson(Map<String, dynamic> json)
@@ -42,10 +69,15 @@ class Peer {
         forceAlwaysRelay = json['forceAlwaysRelay'] == 'true',
         rdpPort = json['rdpPort'] ?? '',
         rdpUsername = json['rdpUsername'] ?? '',
+        online = json['online'] == true || json['online'] == 'true',
         loginName = json['loginName'] ?? '',
         device_group_name = json['device_group_name'] ?? '',
         note = json['note'] is String ? json['note'] : '',
-        sameServer = json['same_server'];
+        sameServer = json['same_server'],
+        ip = json['ip'] ?? '',
+        port = int.tryParse('${json['port'] ?? ''}') ?? kDefaultLanDirectPort,
+        mac = json['mac'] ?? '',
+        lastSeenMs = int.tryParse('${json['last_seen_ms'] ?? ''}') ?? 0;
 
   Map<String, dynamic> toJson() {
     return <String, dynamic>{
@@ -60,10 +92,15 @@ class Peer {
       "forceAlwaysRelay": forceAlwaysRelay.toString(),
       "rdpPort": rdpPort,
       "rdpUsername": rdpUsername,
+      'online': online,
       'loginName': loginName,
       'device_group_name': device_group_name,
       'note': note,
       'same_server': sameServer,
+      'ip': ip,
+      'port': port,
+      'mac': mac,
+      'last_seen_ms': lastSeenMs,
     };
   }
 
@@ -109,6 +146,10 @@ class Peer {
     required this.device_group_name,
     required this.note,
     this.sameServer,
+    this.ip = '',
+    this.port = kDefaultLanDirectPort,
+    this.mac = '',
+    this.lastSeenMs = 0,
   });
 
   Peer.loading()
@@ -142,7 +183,10 @@ class Peer {
         rdpUsername == other.rdpUsername &&
         device_group_name == other.device_group_name &&
         loginName == other.loginName &&
-        note == other.note;
+        note == other.note &&
+        ip == other.ip &&
+        port == other.port &&
+        mac == other.mac;
   }
 
   factory Peer.copy(Peer other) {
@@ -161,7 +205,11 @@ class Peer {
         loginName: other.loginName,
         device_group_name: other.device_group_name,
         note: other.note,
-        sameServer: other.sameServer);
+        sameServer: other.sameServer,
+        ip: other.ip,
+        port: other.port,
+        mac: other.mac,
+        lastSeenMs: other.lastSeenMs);
     peer.online = other.online;
     return peer;
   }
@@ -219,8 +267,11 @@ class Peers extends ChangeNotifier {
   void _updateOnlineState(Map<String, dynamic> evt) {
     int changedCount = 0;
     evt['onlines'].split(',').forEach((online) {
+      if (online.isEmpty) return;
       for (var i = 0; i < peers.length; i++) {
-        if (peers[i].id == online) {
+        if (peers[i].id == online ||
+            peers[i].ip == online ||
+            peers[i].lanConnectTarget == online) {
           if (!peers[i].online) {
             changedCount += 1;
             peers[i].online = true;
@@ -230,8 +281,11 @@ class Peers extends ChangeNotifier {
     });
 
     evt['offlines'].split(',').forEach((offline) {
+      if (offline.isEmpty) return;
       for (var i = 0; i < peers.length; i++) {
-        if (peers[i].id == offline) {
+        if (peers[i].id == offline ||
+            peers[i].ip == offline ||
+            peers[i].lanConnectTarget == offline) {
           if (peers[i].online) {
             changedCount += 1;
             peers[i].online = false;
@@ -259,9 +313,13 @@ class Peers extends ChangeNotifier {
       restPeerIds = (evt['ids'] as String).split(',');
     }
 
-    for (var peer in peers) {
-      final state = onlineStates[peer.id];
-      peer.online = state != null && state != false;
+    if (loadEvent != 'load_lan_peers') {
+      for (var peer in peers) {
+        final state = onlineStates[peer.id] ?? onlineStates[peer.ip];
+        if (state != null) {
+          peer.online = state;
+        }
+      }
     }
     event = UpdateEvent.load;
     notifyListeners();

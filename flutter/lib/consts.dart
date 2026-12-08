@@ -302,8 +302,10 @@ const double kDesktopFileTransferRowHeight = 30.0;
 const double kDesktopFileTransferHeaderHeight = 25.0;
 
 const double kMinFps = 5;
-const double kDefaultFps = 30;
-const double kMaxFps = 120;
+const double kDefaultFps = 60;
+const double kMaxFps = 144;
+const List<int> kLanFpsPresets = [30, 60, 90, 120, 144];
+const int kDefaultLanDirectPort = 21118;
 
 const double kMinQuality = 10;
 const double kDefaultQuality = 50;

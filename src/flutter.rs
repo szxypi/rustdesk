@@ -478,76 +478,100 @@ impl VideoRenderer {
 
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
     pub fn on_rgba(&self, display: usize, rgba: &scrap::ImageRgb) -> bool {
-        let mut write_lock = self.map_display_sessions.write().unwrap();
-        let opt_info = if !self.is_support_multi_ui_session {
-            write_lock.values_mut().next()
-        } else {
-            write_lock.get_mut(&display)
-        };
-        let Some(info) = opt_info else {
-            return false;
-        };
-        if info.texture_rgba_ptr == usize::default() {
-            return false;
-        }
-
-        if info.size.0 != rgba.w || info.size.1 != rgba.h {
-            log::error!(
-                "width/height mismatch: ({},{}) != ({},{})",
-                info.size.0,
-                info.size.1,
-                rgba.w,
-                rgba.h
-            );
-            // Peer info's handling is async and may be late than video frame's handling
-            // Allow peer info not set, but not allow wrong width/height for correct local cursor position
-            if info.size != (0, 0) {
+        let needs_notify = {
+            let read_lock = self.map_display_sessions.read().unwrap();
+            let opt_info = if !self.is_support_multi_ui_session {
+                read_lock.values().next()
+            } else {
+                read_lock.get(&display)
+            };
+            let Some(info) = opt_info else {
+                return false;
+            };
+            if info.texture_rgba_ptr == usize::default() {
                 return false;
             }
-        }
-        if let Some(func) = &self.on_rgba_func {
-            unsafe {
-                func(
-                    info.texture_rgba_ptr as _,
-                    rgba.raw.as_ptr() as _,
-                    rgba.raw.len() as _,
-                    rgba.w as _,
-                    rgba.h as _,
-                    rgba.align() as _,
-                )
+
+            if info.size.0 != rgba.w || info.size.1 != rgba.h {
+                log::error!(
+                    "width/height mismatch: ({},{}) != ({},{})",
+                    info.size.0,
+                    info.size.1,
+                    rgba.w,
+                    rgba.h
+                );
+                // Peer info's handling is async and may be late than video frame's handling
+                // Allow peer info not set, but not allow wrong width/height for correct local cursor position
+                if info.size != (0, 0) {
+                    return false;
+                }
+            }
+            if let Some(func) = &self.on_rgba_func {
+                unsafe {
+                    func(
+                        info.texture_rgba_ptr as _,
+                        rgba.raw.as_ptr() as _,
+                        rgba.raw.len() as _,
+                        rgba.w as _,
+                        rgba.h as _,
+                        rgba.align() as _,
+                    )
+                };
+            }
+            info.notify_render_type != Some(RenderType::PixelBuffer)
+        };
+        if needs_notify {
+            let mut write_lock = self.map_display_sessions.write().unwrap();
+            let opt_info = if !self.is_support_multi_ui_session {
+                write_lock.values_mut().next()
+            } else {
+                write_lock.get_mut(&display)
             };
+            if let Some(info) = opt_info {
+                if info.notify_render_type != Some(RenderType::PixelBuffer) {
+                    info.notify_render_type = Some(RenderType::PixelBuffer);
+                    return true;
+                }
+            }
         }
-        if info.notify_render_type != Some(RenderType::PixelBuffer) {
-            info.notify_render_type = Some(RenderType::PixelBuffer);
-            true
-        } else {
-            false
-        }
+        false
     }
 
     #[cfg(feature = "vram")]
     pub fn on_texture(&self, display: usize, texture: *mut c_void) -> bool {
-        let mut write_lock = self.map_display_sessions.write().unwrap();
-        let opt_info = if !self.is_support_multi_ui_session {
-            write_lock.values_mut().next()
-        } else {
-            write_lock.get_mut(&display)
+        let needs_notify = {
+            let read_lock = self.map_display_sessions.read().unwrap();
+            let opt_info = if !self.is_support_multi_ui_session {
+                read_lock.values().next()
+            } else {
+                read_lock.get(&display)
+            };
+            let Some(info) = opt_info else {
+                return false;
+            };
+            if info.gpu_output_ptr == usize::default() {
+                return false;
+            }
+            if let Some(func) = &self.on_texture_func {
+                unsafe { func(info.gpu_output_ptr as _, texture) };
+            }
+            info.notify_render_type != Some(RenderType::Texture)
         };
-        let Some(info) = opt_info else {
-            return false;
-        };
-        if info.gpu_output_ptr == usize::default() {
-            return false;
+        if needs_notify {
+            let mut write_lock = self.map_display_sessions.write().unwrap();
+            let opt_info = if !self.is_support_multi_ui_session {
+                write_lock.values_mut().next()
+            } else {
+                write_lock.get_mut(&display)
+            };
+            if let Some(info) = opt_info {
+                if info.notify_render_type != Some(RenderType::Texture) {
+                    info.notify_render_type = Some(RenderType::Texture);
+                    return true;
+                }
+            }
         }
-        if let Some(func) = &self.on_texture_func {
-            unsafe { func(info.gpu_output_ptr as _, texture) };
-        }
-        if info.notify_render_type != Some(RenderType::Texture) {
-            info.notify_render_type = Some(RenderType::Texture);
-            true
-        } else {
-            false
-        }
+        false
     }
 
     pub fn reset_all_display_render_type(&self) {
@@ -2491,7 +2515,23 @@ pub(super) mod async_tasks {
         loop {
             match rx_onlines.recv() {
                 Ok(ids) => {
-                    crate::client::peer_online::query_online_states(ids, handle_query_onlines).await
+                    let entries = crate::lan::get_lan_peer_entries();
+                    let mut onlines = Vec::new();
+                    let mut offlines = Vec::new();
+                    for id in ids {
+                        let is_online = entries.iter().any(|entry| {
+                            entry.online
+                                && (entry.id == id
+                                    || entry.ip == id
+                                    || format!("{}:{}", entry.ip, entry.port) == id)
+                        });
+                        if is_online {
+                            onlines.push(id);
+                        } else {
+                            offlines.push(id);
+                        }
+                    }
+                    handle_query_onlines(onlines, offlines);
                 }
                 _ => {
                     // unreachable!

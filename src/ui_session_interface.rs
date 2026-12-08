@@ -493,18 +493,11 @@ impl<T: InvokeUiSession> Session<T> {
     }
 
     pub fn save_image_quality(&self, value: String) {
-        let msg = self.lc.write().unwrap().save_image_quality(value.clone());
+        let msg = self.lc.write().unwrap().save_image_quality(value);
         if let Some(msg) = msg {
             self.send(Data::Message(msg));
         }
-        if value != "custom" {
-            let custom_fps = *self.lc.read().unwrap().custom_fps.lock().unwrap();
-            if custom_fps.unwrap_or(30) != 30 {
-                // non custom quality use 30 fps
-                let msg = self.lc.write().unwrap().set_custom_fps(30, false);
-                self.send(Data::Message(msg));
-            }
-        }
+        // Preserve user's selected LAN FPS (default 60, up to 144) across quality presets.
     }
 
     pub fn save_trackpad_speed(&self, trackpad_speed: i32) {
@@ -512,7 +505,8 @@ impl<T: InvokeUiSession> Session<T> {
     }
 
     pub fn set_custom_fps(&self, custom_fps: i32) {
-        let msg = self.lc.write().unwrap().set_custom_fps(custom_fps, true);
+        let clamped_fps = custom_fps.clamp(1, 144);
+        let msg = self.lc.write().unwrap().set_custom_fps(clamped_fps, true);
         self.send(Data::Message(msg));
     }
 

@@ -132,8 +132,12 @@ class AllPeersLoader {
     _isCleared = false;
     gFFI.recentPeersModel.addListener(_mergeAllPeers);
     gFFI.lanPeersModel.addListener(_mergeAllPeers);
-    gFFI.abModel.addPeerUpdateListener(_listenerKey, _mergeAllPeers);
-    gFFI.groupModel.addPeerUpdateListener(_listenerKey, _mergeAllPeers);
+    if (!bind.isDisableAb()) {
+      gFFI.abModel.addPeerUpdateListener(_listenerKey, _mergeAllPeers);
+    }
+    if (!bind.isDisableGroupPanel()) {
+      gFFI.groupModel.addPeerUpdateListener(_listenerKey, _mergeAllPeers);
+    }
     platformFFI.registerEventHandler(_cbQueryOnlines, _listenerKey,
         (evt) async {
       _updateOnlineState(evt);
@@ -357,17 +361,28 @@ class AutocompletePeerTileState extends State<AutocompletePeerTile> {
                                                         8, widget.peer.online),
                                                     Expanded(
                                                         child: Text(
-                                                      widget.peer.alias.isEmpty
-                                                          ? formatID(
-                                                              widget.peer.id)
-                                                          : widget.peer.alias,
+                                                      widget.peer.alias
+                                                              .isNotEmpty
+                                                          ? widget.peer.alias
+                                                          : (widget.peer.ip
+                                                                  .isNotEmpty
+                                                              ? (widget
+                                                                      .peer
+                                                                      .hostname
+                                                                      .isNotEmpty
+                                                                  ? widget.peer
+                                                                      .hostname
+                                                                  : widget.peer
+                                                                      .lanConnectTarget)
+                                                              : formatID(widget
+                                                                  .peer.id)),
                                                       overflow:
                                                           TextOverflow.ellipsis,
                                                       style: Theme.of(context)
                                                           .textTheme
                                                           .titleSmall,
                                                     )),
-                                                    widget.peer.alias.isNotEmpty
+                                                    widget.peer.ip.isNotEmpty
                                                         ? Padding(
                                                             padding:
                                                                 const EdgeInsets
@@ -375,13 +390,31 @@ class AutocompletePeerTileState extends State<AutocompletePeerTile> {
                                                                     left: 5,
                                                                     right: 5),
                                                             child: Text(
-                                                              "(${widget.peer.id})",
+                                                              widget.peer
+                                                                  .lanConnectTarget,
                                                               style: greyStyle,
                                                               overflow:
                                                                   TextOverflow
                                                                       .ellipsis,
                                                             ))
-                                                        : Container(),
+                                                        : (widget.peer.alias
+                                                                .isNotEmpty
+                                                            ? Padding(
+                                                                padding:
+                                                                    const EdgeInsets
+                                                                        .only(
+                                                                        left: 5,
+                                                                        right:
+                                                                            5),
+                                                                child: Text(
+                                                                  "(${widget.peer.id})",
+                                                                  style:
+                                                                      greyStyle,
+                                                                  overflow:
+                                                                      TextOverflow
+                                                                          .ellipsis,
+                                                                ))
+                                                            : Container()),
                                                   ])),
                                               Align(
                                                 alignment: Alignment.centerLeft,
