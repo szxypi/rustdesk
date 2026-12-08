@@ -56,7 +56,10 @@ use hbb_common::{
     rendezvous_proto::*,
     sha2::{Digest, Sha256},
     socket_client::{connect_tcp, connect_tcp_local, ipv4_to_ipv6, new_direct_udp_for_unverified},
-    sodiumoxide::{base64, crypto::sign},
+    sodiumoxide::{
+        base64,
+        crypto::{box_, sign},
+    },
     timeout,
     tokio::{
         self,
@@ -415,11 +418,11 @@ impl Client {
         }
     }
 
-    /// Start a new connection.
+    /// Start a new connection (strict LAN-only direct TCP with ephemeral X25519 encryption).
     async fn _start(
         peer: &str,
-        key: &str,
-        token: &str,
+        _key: &str,
+        _token: &str,
         conn_type: ConnType,
         interface: impl Interface,
     ) -> ResultType<(
@@ -436,166 +439,127 @@ impl Client {
         if config::is_incoming_only() && !is_switch_sides_back(conn_type, &interface).await {
             bail!("Incoming only mode");
         }
-        // to-do: remember the port for each peer, so that we can retry easier
-        if hbb_common::is_ip_str(peer) {
-            return Ok((
-                (
-                    connect_tcp_local(check_port(peer, RELAY_PORT + 1), None, CONNECT_TIMEOUT)
-                        .await?,
-                    true,
-                    None,
-                    None,
-                    "TCP",
-                ),
-                (0, "".to_owned()),
-                false,
-            ));
-        }
-        // Allow connect to {domain}:{port}
-        if hbb_common::is_domain_port_str(peer) {
-            return Ok((
-                (
-                    connect_tcp_local(peer, None, CONNECT_TIMEOUT).await?,
-                    true,
-                    None,
-                    None,
-                    "TCP",
-                ),
-                (0, "".to_owned()),
-                false,
-            ));
-        }
 
-        let other_server = interface.get_lch().read().unwrap().other_server.clone();
-        let (peer, other_server, key, token) = if let Some((a, b, c)) = other_server.as_ref() {
-            (a.as_ref(), b.as_ref(), c.as_ref(), "")
-        } else {
-            (peer, "", key, token)
-        };
-        let (rendezvous_server, servers, contained) = if other_server.is_empty() {
-            crate::get_rendezvous_server(1_000).await
-        } else {
-            if other_server == PUBLIC_SERVER {
-                (
-                    check_port(RENDEZVOUS_SERVERS[0], RENDEZVOUS_PORT),
-                    RENDEZVOUS_SERVERS[1..]
-                        .iter()
-                        .map(|x| x.to_string())
-                        .collect(),
-                    true,
-                )
-            } else {
-                (check_port(other_server, RENDEZVOUS_PORT), Vec::new(), true)
+        let target = crate::lan::resolve_direct_target(peer)?;
+        let mut stream = Self::connect_lan_direct_tcp(&target.host, target.port).await?;
+        Self::client_direct_lan_handshake(&mut stream).await?;
+
+        Ok((
+            (stream, true, None, None, "TCP"),
+            (0, "".to_owned()),
+            false,
+        ))
+    }
+
+    async fn connect_lan_direct_tcp(host: &str, port: u16) -> ResultType<Stream> {
+        let mut addrs: Vec<SocketAddr> = match timeout(
+            crate::lan::LAN_CONNECT_TIMEOUT_MS,
+            tokio::net::lookup_host((host, port)),
+        )
+        .await
+        {
+            Ok(Ok(iter)) => iter.collect(),
+            Ok(Err(err)) => {
+                bail!(
+                    "LAN connection failed: unable to resolve '{}' ({}). Verify the LAN IP/hostname.",
+                    host,
+                    err
+                );
+            }
+            Err(_) => {
+                bail!(
+                    "LAN connection failed: timed out resolving '{}'. Verify the LAN IP/hostname.",
+                    host
+                );
             }
         };
 
-        // Same relay gate as the v6 socket below: under any forced relay the v6 punch cannot
-        // be used, so probing v6 reachability is wasted work on every such connection.
-        if crate::get_ipv6_punch_enabled() && !interface.is_force_relay() {
-            crate::test_ipv6().await;
+        if addrs.is_empty() {
+            bail!(
+                "LAN connection failed: '{}' resolved to no network addresses.",
+                host
+            );
         }
 
-        let (stop_udp_tx, stop_udp_rx) = oneshot::channel::<()>();
-        let udp =
-        // no need to care about multiple rendezvous servers case, since it is actually not used any more.
-        // Shared state for UDP NAT test result
-        if crate::get_udp_punch_enabled() && !interface.is_force_relay() {
-            if let Ok((socket, addr)) = new_direct_udp_for_unverified(&rendezvous_server).await {
-                let udp_port = Arc::new(Mutex::new(0));
-                let up_cloned = udp_port.clone();
-                let socket_cloned = socket.clone();
-                let func = async move {
-                    allow_err!(test_udp_uat(socket_cloned, addr, up_cloned, stop_udp_rx).await);
-                };
-                tokio::spawn(func);
-                (Some(socket), Some(udp_port))
-            } else {
-                (None, None)
-            }
-        } else {
-            (None, None)
-        };
-        // Under force-relay a direct IPv6 path is not allowed, so don't bind the v6 socket;
-        // the controlled side likewise skips v6 when relaying.
-        let ipv6 = if crate::get_ipv6_punch_enabled() && !interface.is_force_relay() {
-            crate::get_ipv6_socket().await
-        } else {
-            None
-        };
-        // WebRTC uses its own ICE sockets and does not depend on the legacy UDP punch socket.
-        // When this request carries an offer, `_start_inner` keeps its rendezvous socket solely
-        // for trickle signaling; a separate offer-less request owns any TCP punch attempt.
-        let webrtc_offerer = if Self::should_create_webrtc_offerer(&interface) {
-            // ICE policy follows relay-by-POLICY, not force_relay: under WebSocket the
-            // latter is set for the classic paths, but ICE opens its own sockets and may
-            // still go direct - that is the only P2P path ws deployments have.
-            match WebRTCStream::new("", interface.is_policy_relay(), CONNECT_TIMEOUT).await {
-                Ok(stream) => Some(stream),
-                Err(err) => {
-                    log::warn!("webrtc offerer setup failed: {}", err);
-                    None
+        // Prefer IPv4 addresses on LAN for predictable local routing.
+        addrs.sort_by_key(|a| if a.is_ipv4() { 0u8 } else { 1u8 });
+
+        let mut last_err: Option<String> = None;
+        for addr in addrs {
+            match timeout(
+                crate::lan::LAN_CONNECT_TIMEOUT_MS,
+                tokio::net::TcpStream::connect(addr),
+            )
+            .await
+            {
+                Ok(Ok(tcp_stream)) => {
+                    crate::lan::configure_lan_tcp_socket(&tcp_stream);
+                    let local_addr = tcp_stream
+                        .local_addr()
+                        .unwrap_or_else(|_| Config::get_any_listen_addr(addr.is_ipv4()));
+                    log::info!(
+                        "Connected directly over LAN TCP to {} (local {})",
+                        addr,
+                        local_addr
+                    );
+                    return Ok(Stream::from(tcp_stream, local_addr));
+                }
+                Ok(Err(err)) => {
+                    last_err = Some(err.to_string());
+                }
+                Err(_) => {
+                    last_err = Some("connection timed out".to_owned());
                 }
             }
-        } else {
-            None
-        };
-        let has_webrtc_offerer = webrtc_offerer.is_some();
-        let fut = Self::_start_inner(
-            peer.to_owned(),
-            key.to_owned(),
-            token.to_owned(),
-            conn_type,
-            interface.clone(),
-            udp.clone(),
-            Some(stop_udp_tx),
-            ipv6,
-            webrtc_offerer,
-            rendezvous_server.clone(),
-            servers.clone(),
-            contained,
-        );
-        // The fallback request exists only to carry a TCP punch, so it is pointless once TCP
-        // punch is off — it would reach `connect()` with nothing to try and just open a second
-        // relay.
-        if interface.is_force_relay()
-            || (udp.0.is_none() && !has_webrtc_offerer)
-            || !tcp_punch_allowed()
-        {
-            return fut.await;
         }
-        let preferred_fut = fut.boxed();
-        // This is deliberately a pure TCP punch request: its WebRTC argument must stay `None`.
-        // TCP punching closes the rendezvous socket before binding a new connection to the same
-        // local address; a WebRTC ICE bridge would retain that socket and break the port reuse.
-        // The preferred request retains its own socket for WebRTC signaling.
-        let fallback_fut = Self::_start_inner(
-            peer.to_owned(),
-            key.to_owned(),
-            token.to_owned(),
-            conn_type,
-            interface,
-            (None, None),
-            None,
-            None,
-            None,
-            rendezvous_server,
-            servers,
-            contained,
+
+        bail!(
+            "LAN connection failed: unable to reach {}:{} ({}). Ensure both devices are on the same LAN and RustDesk LAN is running.",
+            host,
+            port,
+            last_err.unwrap_or_else(|| "unknown error".to_owned())
         )
-        .boxed();
-        if has_webrtc_offerer {
-            return race_transports_prefer_webrtc(
-                preferred_fut,
-                vec![fallback_fut],
-                Self::relay_fallback_delay_ms(),
-                |result| result.0 .1,
-            )
-            .await;
-        }
-        let connect_futures = vec![preferred_fut, fallback_fut];
-        match select_ok(connect_futures).await {
-            Ok(conn) => Ok((conn.0 .0, conn.0 .1, conn.0 .2)),
-            Err(e) => Err(e),
+    }
+
+    pub(crate) async fn client_direct_lan_handshake(conn: &mut Stream) -> ResultType<()> {
+        match timeout(crate::lan::LAN_CONNECT_TIMEOUT_MS, conn.next()).await? {
+            Some(res) => {
+                let bytes = res?;
+                let msg_in = Message::parse_from_bytes(&bytes)
+                    .map_err(|e| anyhow!("LAN handshake failed: invalid server message ({})", e))?;
+                if let Some(message::Union::PublicKey(server_pk)) = msg_in.union {
+                    if server_pk.asymmetric_value.len() != box_::PUBLICKEYBYTES {
+                        bail!("LAN handshake failed: invalid server public key length");
+                    }
+                    let mut their_pk_b = [0u8; box_::PUBLICKEYBYTES];
+                    their_pk_b.copy_from_slice(&server_pk.asymmetric_value);
+                    let (asymmetric_value, symmetric_value, key) =
+                        create_symmetric_key_msg(their_pk_b);
+                    let picked = hbb_common::tcp::kx_version_for(server_pk.kx_version);
+                    let mut msg_out = Message::new();
+                    msg_out.set_public_key(PublicKey {
+                        asymmetric_value: asymmetric_value.clone(),
+                        symmetric_value,
+                        kx_version: picked,
+                        ..Default::default()
+                    });
+                    timeout(crate::lan::LAN_CONNECT_TIMEOUT_MS, conn.send(&msg_out)).await??;
+                    conn.set_negotiated_key(
+                        key,
+                        true,
+                        &hbb_common::tcp::KxTranscript {
+                            initiator_pk: &asymmetric_value,
+                            responder_pk: &their_pk_b,
+                            advertised: server_pk.kx_version,
+                            picked,
+                        },
+                    )?;
+                    Ok(())
+                } else {
+                    bail!("LAN handshake failed: unexpected message from peer (is the peer running RustDesk LAN?)");
+                }
+            }
+            None => bail!("LAN handshake failed: peer closed connection before key exchange"),
         }
     }
 
@@ -3387,26 +3351,23 @@ impl LoginConfigHandler {
             msg.image_quality = q.into();
         } else if q == "custom" {
             let config = self.load_config();
-            let allow_more = !crate::using_public_server() || self.direct == Some(true);
             let quality = if config.custom_image_quality.is_empty() {
                 50
             } else {
-                let mut quality = config.custom_image_quality[0];
-                if !allow_more && quality > 100 {
-                    quality = 50;
-                }
-                quality
+                config.custom_image_quality[0]
             };
             msg.custom_image_quality = quality << 8;
-            #[cfg(feature = "flutter")]
-            if let Some(custom_fps) = self.options.get("custom-fps") {
-                let mut custom_fps = custom_fps.parse().unwrap_or(30);
-                if !allow_more && custom_fps > 30 {
-                    custom_fps = 30;
-                }
-                msg.custom_fps = custom_fps;
-                *self.custom_fps.lock().unwrap() = Some(custom_fps as _);
-            }
+        }
+        #[cfg(feature = "flutter")]
+        {
+            let custom_fps: i32 = self
+                .options
+                .get("custom-fps")
+                .and_then(|v| v.trim().parse::<i32>().ok())
+                .unwrap_or(60)
+                .clamp(1, 144);
+            msg.custom_fps = custom_fps;
+            *self.custom_fps.lock().unwrap() = Some(custom_fps as _);
         }
         let view_only = self.get_toggle_option("view-only");
         if view_only {
@@ -5965,5 +5926,38 @@ mod kx_tests {
         let (seen, decrypted) = handshake(KX_VERSION_LATEST, Some(0)).await;
         assert_eq!(seen.picked, 1);
         assert!(!seen.decrypted && !decrypted);
+    }
+
+    #[cfg(not(target_os = "ios"))]
+    #[tokio::test]
+    async fn test_direct_lan_handshake_encrypts_and_exchanges_messages() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let server_task = tokio::spawn(async move {
+            let (tcp_stream, _) = listener.accept().await.unwrap();
+            let local_addr = tcp_stream.local_addr().unwrap();
+            let mut stream = Stream::from(tcp_stream, local_addr);
+            crate::server::direct_lan_handshake(&mut stream)
+                .await
+                .unwrap();
+            assert!(stream.is_secured());
+            stream.send(&test_delay(42)).await.unwrap();
+            let got = matches!(stream.next().await, Some(Ok(b)) if delay_in(&b) == Some(99));
+            assert!(got);
+        });
+
+        let mut client_stream =
+            Client::connect_lan_direct_tcp("127.0.0.1", addr.port())
+                .await
+                .unwrap();
+        Client::client_direct_lan_handshake(&mut client_stream)
+            .await
+            .unwrap();
+        assert!(client_stream.is_secured());
+        client_stream.send(&test_delay(99)).await.unwrap();
+        let got = matches!(client_stream.next().await, Some(Ok(b)) if delay_in(&b) == Some(42));
+        assert!(got);
+        server_task.await.unwrap();
     }
 }

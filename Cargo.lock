@@ -7144,6 +7144,7 @@ dependencies = [
  "sha2",
  "shared_memory",
  "shutdown_hooks",
+ "socket2 0.5.10",
  "softbuffer",
  "stunclient",
  "sys-locale",

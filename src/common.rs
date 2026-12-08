@@ -701,7 +701,12 @@ impl Drop for CheckTestNatType {
     }
 }
 
+const LAN_ONLY_DISABLE_PROBES: bool = true;
+
 pub fn test_nat_type() {
+    if LAN_ONLY_DISABLE_PROBES {
+        return;
+    }
     test_ipv6_sync();
     use std::sync::atomic::{AtomicBool, Ordering};
     std::thread::spawn(move || {
@@ -879,10 +884,16 @@ async fn test_rendezvous_server_() {
 }
 
 pub fn test_rendezvous_server() {
+    if LAN_ONLY_DISABLE_PROBES {
+        return;
+    }
     std::thread::spawn(test_rendezvous_server_);
 }
 
 pub fn refresh_rendezvous_server() {
+    if LAN_ONLY_DISABLE_PROBES {
+        return;
+    }
     #[cfg(any(target_os = "android", target_os = "ios"))]
     test_rendezvous_server();
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
@@ -1067,6 +1078,9 @@ pub fn is_modifier(evt: &KeyEvent) -> bool {
 }
 
 pub fn check_software_update() {
+    if LAN_ONLY_DISABLE_PROBES {
+        return;
+    }
     if is_custom_client() {
         return;
     }

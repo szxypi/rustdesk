@@ -360,25 +360,18 @@ impl OidcSession {
     }
 
     pub fn account_auth(
-        api_server: String,
-        op: String,
-        id: String,
-        uuid: String,
-        remember_me: bool,
+        _api_server: String,
+        _op: String,
+        _id: String,
+        _uuid: String,
+        _remember_me: bool,
     ) {
-        let auth_attempt = OIDC_SESSION.write().unwrap().start_auth_attempt();
-        Self::wait_stop_querying();
-        {
-            let mut session = OIDC_SESSION.write().unwrap();
-            if !session.is_current_auth_attempt(auth_attempt) {
-                return;
-            }
-            session.before_task();
-        }
-        std::thread::spawn(move || {
-            Self::auth_task(api_server, op, id, uuid, remember_me, auth_attempt);
-            OIDC_SESSION.write().unwrap().after_task();
-        });
+        let mut session = OIDC_SESSION.write().unwrap();
+        session.reset();
+        session.set_state(
+            REQUESTING_ACCOUNT_AUTH,
+            "Account login is disabled in LAN-only mode".to_owned(),
+        );
     }
 
     fn get_result_(&self) -> AuthResult {

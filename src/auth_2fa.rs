@@ -181,58 +181,12 @@ async fn post_telegram(url: String, body: String) -> ResultType<String> {
         .map_err(|e| anyhow!("{:?}", e.without_url()))
 }
 
-// https://gist.github.com/dideler/85de4d64f66c1966788c1b2304b9caf1
-pub async fn send_2fa_code_to_telegram(text: &str, bot: TelegramBot) -> ResultType<()> {
-    let url = format!("https://api.telegram.org/bot{}/sendMessage", bot.token_str);
-    let params = serde_json::json!({"chat_id": bot.chat_id, "text": text});
-    post_telegram(url, params.to_string()).await?;
-    Ok(())
+pub async fn send_2fa_code_to_telegram(_text: &str, _bot: TelegramBot) -> ResultType<()> {
+    bail!("External Telegram 2FA is disabled in LAN-only mode")
 }
 
-pub fn get_chatid_telegram(bot_token: &str) -> ResultType<Option<String>> {
-    let url = format!("https://api.telegram.org/bot{}/getUpdates", bot_token);
-    // because caller is in tokio runtime, so we must run the request in a new thread.
-    let handle = std::thread::spawn(move || -> ResultType<String> {
-        hbb_common::tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()?
-            .block_on(post_telegram(url, String::new()))
-    });
-    let resp = handle.join().map_err(|_| anyhow!("Thread panicked"))??;
-    let value = serde_json::from_str::<serde_json::Value>(&resp).map_err(|e| anyhow!(e))?;
-
-    // Check for an error_code in the response
-    if let Some(error_code) = value.get("error_code").and_then(|code| code.as_i64()) {
-        // If there's an error_code, try to use the description for the error message
-        let description = value["description"]
-            .as_str()
-            .unwrap_or("Unknown error occurred");
-        return Err(anyhow!(
-            "Telegram API error: {} (error_code: {})",
-            description,
-            error_code
-        ));
-    }
-
-    let chat_id = &value["result"][0]["message"]["chat"]["id"];
-    let chat_id = if let Some(id) = chat_id.as_i64() {
-        Some(id.to_string())
-    } else if let Some(id) = chat_id.as_str() {
-        Some(id.to_owned())
-    } else {
-        None
-    };
-
-    if let Some(chat_id) = chat_id.as_ref() {
-        let bot = TelegramBot {
-            token_str: bot_token.to_owned(),
-            chat_id: chat_id.to_owned(),
-            ..Default::default()
-        };
-        bot.save()?;
-    }
-
-    Ok(chat_id)
+pub fn get_chatid_telegram(_bot_token: &str) -> ResultType<Option<String>> {
+    bail!("External Telegram 2FA is disabled in LAN-only mode")
 }
 
 #[cfg(test)]

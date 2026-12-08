@@ -21,62 +21,12 @@ lazy_static::lazy_static! {
 }
 
 pub fn is_enable() -> bool {
-    ENABLE.lock().unwrap().clone()
+    false
 }
 
 pub fn run(rx: Receiver<RecordState>) {
     std::thread::spawn(move || {
-        let api_server = crate::get_api_server(
-            Config::get_option("api-server"),
-            Config::get_option("custom-rendezvous-server"),
-        );
-        // This URL is used for TLS connectivity testing and fallback detection.
-        let login_option_url = format!("{}/api/login-options", &api_server);
-        let client = create_http_client_with_url(&login_option_url);
-        let mut uploader = RecordUploader {
-            client,
-            api_server,
-            filepath: Default::default(),
-            filename: Default::default(),
-            upload_size: Default::default(),
-            running: Default::default(),
-            last_send: Instant::now(),
-        };
-        loop {
-            if let Err(e) = match rx.recv() {
-                Ok(state) => match state {
-                    RecordState::NewFile(filepath) => uploader.handle_new_file(filepath),
-                    RecordState::NewFrame => {
-                        if uploader.running {
-                            uploader.handle_frame(false)
-                        } else {
-                            Ok(())
-                        }
-                    }
-                    RecordState::WriteTail => {
-                        if uploader.running {
-                            uploader.handle_tail()
-                        } else {
-                            Ok(())
-                        }
-                    }
-                    RecordState::RemoveFile => {
-                        if uploader.running {
-                            uploader.handle_remove()
-                        } else {
-                            Ok(())
-                        }
-                    }
-                },
-                Err(e) => {
-                    log::trace!("upload thread stop: {}", e);
-                    break;
-                }
-            } {
-                uploader.running = false;
-                log::error!("upload stop: {}", e);
-            }
-        }
+        while rx.recv().is_ok() {}
     });
 }
 

@@ -929,8 +929,14 @@ async fn handle(data: Data, stream: &mut Connection) {
             }
         }
         Data::OnlineStatus(_) => {
-            let x = config::get_online_state();
-            let confirmed = Config::get_key_confirmed();
+            let x = if !crate::lan::get_direct_server_bind_error().is_empty() {
+                -1
+            } else if crate::lan::is_direct_server_running() {
+                1
+            } else {
+                0
+            };
+            let confirmed = x == 1;
             allow_err!(stream.send(&Data::OnlineStatus(Some((x, confirmed)))).await);
         }
         Data::ConfirmedKey(None) => {

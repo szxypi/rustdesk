@@ -14,6 +14,8 @@ use hbb_common::{
 use serde_derive::Serialize;
 use std::{collections::HashMap, path::PathBuf, sync::Mutex};
 
+const LAN_ONLY_DISABLE_DOWNLOADS: bool = true;
+
 lazy_static! {
     static ref DOWNLOADERS: Mutex<HashMap<String, Downloader>> = Default::default();
 }
@@ -73,6 +75,9 @@ pub fn download_file(
     path: Option<PathBuf>,
     options: DownloadOptions,
 ) -> ResultType<String> {
+    if LAN_ONLY_DISABLE_DOWNLOADS {
+        bail!("Network downloads are disabled in LAN-only mode");
+    }
     let id = url.clone();
     let (tx, rx) = unbounded_channel();
     {
