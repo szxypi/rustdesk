@@ -224,12 +224,17 @@ jobs:
       - name: Build RustDesk LAN Windows (Flutter + hwcodec + vram)
         shell: pwsh
         run: |
+          cargo build --locked --release -p dylib_virtual_display
+          if ((Test-Path .\target\release\dylib_virtual_display.dll) -and -not (Test-Path .\target\release\deps\dylib_virtual_display.dll)) {
+            New-Item -ItemType Directory -Force -Path .\target\release\deps | Out-Null
+            Copy-Item .\target\release\dylib_virtual_display.dll .\target\release\deps\dylib_virtual_display.dll -Force
+          }
           python3 .\build.py --portable --flutter --skip-portable-pack --hwcodec --vram
           if (Test-Path .\rustdesk-portable) { Remove-Item -Recurse -Force .\rustdesk-portable }
           Move-Item .\flutter\build\windows\x64\runner\Release .\rustdesk-portable
 
       - name: Run Rust unit tests (Windows)
-        if: ${{ inputs.run-tests != false }}
+        if: ${{ github.event_name != 'workflow_dispatch' || inputs.run-tests }}
         shell: bash
         run: |
           FEATURES=$(python3 ./build.py --portable --flutter --skip-portable-pack --hwcodec --vram --print-features)
@@ -387,7 +392,7 @@ jobs:
           cargo build --locked --lib --features hwcodec,flutter,unix-file-copy-paste --release
 
       - name: Run Rust unit tests (Linux)
-        if: ${{ inputs.run-tests != false }}
+        if: ${{ github.event_name != 'workflow_dispatch' || inputs.run-tests }}
         run: |
           cargo test --locked --lib --features hwcodec,flutter,unix-file-copy-paste
 
