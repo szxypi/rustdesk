@@ -1,9 +1,11 @@
 import 'package:flutter/services.dart';
+import 'package:flutter_hbb/common.dart';
 import 'package:flutter_hbb/common/formatter/id_formatter.dart';
 import 'package:flutter_hbb/common/lan_l10n.dart';
 import 'package:flutter_hbb/common/widgets/custom_password.dart';
 import 'package:flutter_hbb/common/widgets/toolbar.dart';
 import 'package:flutter_hbb/consts.dart';
+import 'package:flutter_hbb/models/input_model.dart';
 import 'package:flutter_hbb/models/peer_model.dart';
 import 'package:flutter_hbb/models/ui_option_cache.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -423,6 +425,72 @@ void main() {
       diskI444 = '';
       cache.putUserDefaultOption(kOptionI444, '');
       expect(cache.getUserDefaultOption(kOptionI444, (_) => 'Y'), '');
+    });
+
+    test('KeyEventFifoQueue preserves strict FIFO order under fast bursts',
+        () async {
+      final queue = KeyEventFifoQueue();
+      final order = <String>[];
+      // Earlier events complete slower than later events; FIFO queue must
+      // still dispatch and execute them strictly in submission order.
+      final f1 = queue.enqueue(() async {
+        await Future<void>.delayed(const Duration(milliseconds: 15));
+        order.add('n_down');
+      });
+      final f2 = queue.enqueue(() async {
+        await Future<void>.delayed(const Duration(milliseconds: 2));
+        order.add('n_up');
+      });
+      final f3 = queue.enqueue(() async {
+        throw StateError('transient error');
+      });
+      final f4 = queue.enqueue(() async {
+        order.add('i_down');
+      });
+      final f5 = queue.enqueue(() async {
+        order.add('i_up');
+      });
+
+      await f1;
+      await f2;
+      await expectLater(f3, throwsStateError);
+      await f4;
+      await f5;
+      expect(order, ['n_down', 'n_up', 'i_down', 'i_up']);
+
+      // Zero-HID IME-committed text on key-down is forwarded; stray empty up is dropped.
+      expect(
+        shouldForwardZeroHidKeyEvent(
+            usbHid: 0, isDownOrRepeat: true, character: '中'),
+        isTrue,
+      );
+      expect(
+        shouldForwardZeroHidKeyEvent(
+            usbHid: 0, isDownOrRepeat: false, character: ''),
+        isFalse,
+      );
+      expect(
+        shouldForwardZeroHidKeyEvent(
+            usbHid: 0x0004, isDownOrRepeat: false, character: ''),
+        isTrue,
+      );
+
+      // macOS window close keeps resident service alive (except outgoing-only).
+      expect(
+        shouldKeepResidentOnMacOSWindowClose(
+            isMacOSPlatform: true, isOutgoingOnly: false),
+        isTrue,
+      );
+      expect(
+        shouldKeepResidentOnMacOSWindowClose(
+            isMacOSPlatform: true, isOutgoingOnly: true),
+        isFalse,
+      );
+      expect(
+        shouldKeepResidentOnMacOSWindowClose(
+            isMacOSPlatform: false, isOutgoingOnly: false),
+        isFalse,
+      );
     });
   });
 }

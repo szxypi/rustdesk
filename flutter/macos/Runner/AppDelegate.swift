@@ -17,6 +17,19 @@ class AppDelegate: FlutterAppDelegate {
         return true
     }
     
+    override func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
+        if !flag {
+            for window in sender.windows {
+                if window is MainFlutterWindow {
+                    window.makeKeyAndOrderFront(self)
+                    break
+                }
+            }
+            sender.activate(ignoringOtherApps: true)
+        }
+        return true
+    }
+
     override func applicationDidFinishLaunching(_ aNotification: Notification) {
         launched = true;
         NSApplication.shared.activate(ignoringOtherApps: true);

@@ -239,20 +239,132 @@ fn unsafe_is_can_screen_recording(prompt: bool) -> bool {
     can_record_screen
 }
 
+const MACOS_LAUNCHD_ORG: &str = "com.rustdesk";
+
+fn launchd_label_prefix() -> String {
+    format!("{}.{}", MACOS_LAUNCHD_ORG, crate::get_app_name())
+}
+
+fn daemon_label() -> String {
+    format!("{}_service", launchd_label_prefix())
+}
+
+fn agent_label() -> String {
+    format!("{}_server", launchd_label_prefix())
+}
+
+fn daemon_plist_path() -> String {
+    format!("/Library/LaunchDaemons/{}.plist", daemon_label())
+}
+
+fn agent_plist_path() -> String {
+    format!("/Library/LaunchAgents/{}.plist", agent_label())
+}
+
+fn bootstrap_user_agent(agent_plist_file: &str) {
+    let uid = unsafe { hbb_common::libc::getuid() };
+    let domain = format!("gui/{}", uid);
+    let service_target = format!("{}/{}", domain, agent_label());
+    let _ = std::process::Command::new("launchctl")
+        .args(&["bootout", &service_target])
+        .status();
+    let bootstrapped = std::process::Command::new("launchctl")
+        .args(&["bootstrap", &domain, agent_plist_file])
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false);
+    if !bootstrapped {
+        std::process::Command::new("launchctl")
+            .args(&["load", "-w", agent_plist_file])
+            .status()
+            .ok();
+    }
+}
+
+fn bootout_user_agent() {
+    let uid = unsafe { hbb_common::libc::getuid() };
+    let service_target = format!("gui/{}/{}", uid, agent_label());
+    let _ = std::process::Command::new("launchctl")
+        .args(&["bootout", &service_target])
+        .status();
+    std::process::Command::new("launchctl")
+        .args(&["remove", &agent_label()])
+        .status()
+        .ok();
+}
+
+fn load_install_templates() -> Option<(String, String, String)> {
+    let install_script_body = PRIVILEGES_SCRIPTS_DIR
+        .get_file("install.scpt")?
+        .contents_utf8()
+        .map(correct_app_name)?;
+    let daemon_plist_body = PRIVILEGES_SCRIPTS_DIR
+        .get_file("daemon.plist")?
+        .contents_utf8()
+        .map(correct_app_name)?;
+    let agent_plist_body = PRIVILEGES_SCRIPTS_DIR
+        .get_file("agent.plist")?
+        .contents_utf8()
+        .map(correct_app_name)?;
+    Some((install_script_body, daemon_plist_body, agent_plist_body))
+}
+
+fn run_install_daemon(
+    agent_plist_file: &str,
+    install_script_body: &str,
+    daemon_plist_body: &str,
+    agent_plist_body: &str,
+) -> bool {
+    match std::process::Command::new("osascript")
+        .arg("-e")
+        .arg(install_script_body)
+        .arg(daemon_plist_body)
+        .arg(agent_plist_body)
+        .arg(&get_active_username())
+        .status()
+    {
+        Err(e) => {
+            log::error!("run osascript failed: {}", e);
+            false
+        }
+        _ => {
+            let installed = std::path::Path::new(agent_plist_file).exists();
+            log::info!("Agent file {} installed: {}", agent_plist_file, installed);
+            if installed {
+                log::info!("launch server");
+                bootstrap_user_agent(agent_plist_file);
+            }
+            installed
+        }
+    }
+}
+
 pub fn install_service() -> bool {
-    is_installed_daemon(false)
+    if is_installed_daemon(false) {
+        return true;
+    }
+    let Some((install_script_body, daemon_plist_body, agent_plist_body)) = load_install_templates()
+    else {
+        return false;
+    };
+    let agent_plist_file = agent_plist_path();
+    run_install_daemon(
+        &agent_plist_file,
+        &install_script_body,
+        &daemon_plist_body,
+        &agent_plist_body,
+    )
 }
 
 // Remember to check if `update_daemon_agent()` need to be changed if changing `is_installed_daemon()`.
 // No need to merge the existing dup code, because the code in these two functions are too critical.
 // New code should be written in a common function.
 pub fn is_installed_daemon(prompt: bool) -> bool {
-    let daemon = format!("{}_service.plist", crate::get_full_name());
-    let agent = format!("{}_server.plist", crate::get_full_name());
-    let agent_plist_file = format!("/Library/LaunchAgents/{}", agent);
+    let daemon_plist_file = daemon_plist_path();
+    let agent_plist_file = agent_plist_path();
     if !prompt {
         // in macos 13, there is new way to check if they are running or enabled, https://developer.apple.com/documentation/servicemanagement/updating-helper-executables-from-earlier-versions-of-macos#Respond-to-changes-in-System-Settings
-        if !std::path::Path::new(&format!("/Library/LaunchDaemons/{}", daemon)).exists() {
+        if !std::path::Path::new(&daemon_plist_file).exists() {
             return false;
         }
         if !std::path::Path::new(&agent_plist_file).exists() {
@@ -261,51 +373,18 @@ pub fn is_installed_daemon(prompt: bool) -> bool {
         return true;
     }
 
-    let Some(install_script) = PRIVILEGES_SCRIPTS_DIR.get_file("install.scpt") else {
-        return false;
-    };
-    let Some(install_script_body) = install_script.contents_utf8().map(correct_app_name) else {
-        return false;
-    };
-
-    let Some(daemon_plist) = PRIVILEGES_SCRIPTS_DIR.get_file("daemon.plist") else {
-        return false;
-    };
-    let Some(daemon_plist_body) = daemon_plist.contents_utf8().map(correct_app_name) else {
-        return false;
-    };
-
-    let Some(agent_plist) = PRIVILEGES_SCRIPTS_DIR.get_file("agent.plist") else {
-        return false;
-    };
-    let Some(agent_plist_body) = agent_plist.contents_utf8().map(correct_app_name) else {
+    let Some((install_script_body, daemon_plist_body, agent_plist_body)) = load_install_templates()
+    else {
         return false;
     };
 
     std::thread::spawn(move || {
-        match std::process::Command::new("osascript")
-            .arg("-e")
-            .arg(install_script_body)
-            .arg(daemon_plist_body)
-            .arg(agent_plist_body)
-            .arg(&get_active_username())
-            .status()
-        {
-            Err(e) => {
-                log::error!("run osascript failed: {}", e);
-            }
-            _ => {
-                let installed = std::path::Path::new(&agent_plist_file).exists();
-                log::info!("Agent file {} installed: {}", agent_plist_file, installed);
-                if installed {
-                    log::info!("launch server");
-                    std::process::Command::new("launchctl")
-                        .args(&["load", "-w", &agent_plist_file])
-                        .status()
-                        .ok();
-                }
-            }
-        }
+        run_install_daemon(
+            &agent_plist_file,
+            &install_script_body,
+            &daemon_plist_body,
+            &agent_plist_body,
+        );
     });
     false
 }
@@ -390,11 +469,15 @@ fn update_daemon_agent(agent_plist_file: String, update_source: UpdateSource) ->
 
 fn correct_app_name(s: &str) -> String {
     let mut s = s.to_owned();
-    if let Some(bundleid) = get_bundle_id() {
-        s = s.replace("com.carriez.rustdesk", &bundleid);
-    }
-    s = s.replace("rustdesk", &crate::get_app_name().to_lowercase());
-    s = s.replace("RustDesk", &crate::get_app_name());
+    let app_name = crate::get_app_name();
+    let bundleid = get_bundle_id()
+        .filter(|id| !id.is_empty())
+        .unwrap_or_else(|| format!("{}.{}", MACOS_LAUNCHD_ORG, app_name));
+    s = s.replace("com.carriez.RustDesk_service", &daemon_label());
+    s = s.replace("com.carriez.RustDesk_server", &agent_label());
+    s = s.replace("com.carriez.rustdesk", &bundleid);
+    s = s.replace("rustdesk", &app_name.to_lowercase());
+    s = s.replace("RustDesk", &app_name);
     s
 }
 
@@ -421,14 +504,8 @@ fn write_plist_atomically(path: &str, body: &str) -> ResultType<()> {
 }
 
 pub fn write_plists() -> ResultType<()> {
-    let daemon_plist_path = format!(
-        "/Library/LaunchDaemons/com.carriez.{}_service.plist",
-        crate::get_app_name()
-    );
-    let agent_plist_path = format!(
-        "/Library/LaunchAgents/com.carriez.{}_server.plist",
-        crate::get_app_name()
-    );
+    let daemon_plist_path = daemon_plist_path();
+    let agent_plist_path = agent_plist_path();
     let Some(daemon_plist) = PRIVILEGES_SCRIPTS_DIR.get_file("daemon.plist") else {
         bail!("daemon.plist not found in embedded resources");
     };
@@ -470,8 +547,7 @@ pub fn uninstall_service(show_new_window: bool, sync: bool) -> bool {
                 log::error!("run osascript failed: {}", e);
             }
             _ => {
-                let agent = format!("{}_server.plist", crate::get_full_name());
-                let agent_plist_file = format!("/Library/LaunchAgents/{}", agent);
+                let agent_plist_file = agent_plist_path();
                 let uninstalled = !std::path::Path::new(&agent_plist_file).exists();
                 log::info!(
                     "Agent file {} uninstalled: {}",
@@ -485,10 +561,7 @@ pub fn uninstall_service(show_new_window: bool, sync: bool) -> bool {
                         std::thread::sleep(std::time::Duration::from_millis(300));
                     }
                     crate::ipc::set_option("stop-service", "Y");
-                    std::process::Command::new("launchctl")
-                        .args(&["remove", &format!("{}_server", crate::get_full_name())])
-                        .status()
-                        .ok();
+                    bootout_user_agent();
                     if show_new_window {
                         std::process::Command::new("open")
                             .arg("-n")
@@ -1000,8 +1073,7 @@ fn update_me_from_source(update_source: UpdateSource) -> ResultType<()> {
 
     // Include launchd jobs in the transaction only while the installed service is enabled.
     if is_installed_daemon && !is_service_stopped {
-        let agent = format!("{}_server.plist", crate::get_full_name());
-        let agent_plist_file = format!("/Library/LaunchAgents/{}", agent);
+        let agent_plist_file = agent_plist_path();
         update_daemon_agent(agent_plist_file, update_source)?;
     } else {
         let (update_source_path, expected_sha256) = update_source.into_script_args();
@@ -1250,8 +1322,8 @@ pub fn update_from_dmg_as_root(dmg_path: &str, expected_version: &str) -> Result
         use std::os::unix::fs::PermissionsExt;
         std::fs::set_permissions(&tmp_dir, std::fs::Permissions::from_mode(0o700))?;
     }
-    let agent_plist = format!("/Library/LaunchAgents/com.carriez.{}_server.plist", app_name);
-    let daemon_plist = format!("/Library/LaunchDaemons/com.carriez.{}_service.plist", app_name);
+    let agent_plist = agent_plist_path();
+    let daemon_plist = daemon_plist_path();
 
     log::info!("[root-update] Starting silent root update from {}", dmg_path);
     // Check sessions before extracting to avoid unnecessary work
@@ -1383,8 +1455,8 @@ pub fn update_from_dmg_as_root(dmg_path: &str, expected_version: &str) -> Result
     // Write a shell script that runs detached after this function returns.
     // We cannot directly replace /Applications/RustDesk.app while it is running,
     // so we spawn a script that waits, kills processes, copies, and restarts.
-    let daemon_label = format!("com.carriez.{}_service", app_name);
-    let agent_label = format!("com.carriez.{}_server", app_name);
+    let daemon_label = daemon_label();
+    let agent_label = agent_label();
     let script_path = format!("{}/rustdesk_update.sh", tmp_dir);
     let script = format!(
         r#"#!/bin/sh
@@ -2266,5 +2338,69 @@ mod update_tests {
         }
 
         std::fs::remove_dir_all(test_dir).unwrap();
+    }
+
+    #[test]
+    fn launchd_plists_and_scripts_use_isolated_rustdesklan_labels() {
+        crate::common::init_lan_app_name();
+        assert_eq!(daemon_label(), "com.rustdesk.RustDeskLAN_service");
+        assert_eq!(agent_label(), "com.rustdesk.RustDeskLAN_server");
+        assert_eq!(
+            daemon_plist_path(),
+            "/Library/LaunchDaemons/com.rustdesk.RustDeskLAN_service.plist"
+        );
+        assert_eq!(
+            agent_plist_path(),
+            "/Library/LaunchAgents/com.rustdesk.RustDeskLAN_server.plist"
+        );
+
+        let agent = correct_app_name(
+            PRIVILEGES_SCRIPTS_DIR
+                .get_file("agent.plist")
+                .unwrap()
+                .contents_utf8()
+                .unwrap(),
+        );
+        assert!(agent.contains("<string>com.rustdesk.RustDeskLAN_server</string>"));
+        assert!(agent.contains("/Applications/RustDeskLAN.app/Contents/MacOS/RustDeskLAN"));
+        assert!(!agent.contains("com.carriez.RustDesk_server"));
+
+        let daemon = correct_app_name(
+            PRIVILEGES_SCRIPTS_DIR
+                .get_file("daemon.plist")
+                .unwrap()
+                .contents_utf8()
+                .unwrap(),
+        );
+        assert!(daemon.contains("<string>com.rustdesk.RustDeskLAN_service</string>"));
+        assert!(daemon.contains("/Applications/RustDeskLAN.app/Contents/MacOS/service"));
+        assert!(daemon.contains("/var/log/rustdesklan_service.err"));
+        assert!(!daemon.contains("com.carriez.RustDesk_service"));
+
+        let install = correct_app_name(
+            PRIVILEGES_SCRIPTS_DIR
+                .get_file("install.scpt")
+                .unwrap()
+                .contents_utf8()
+                .unwrap(),
+        );
+        assert!(install.contains("/Library/LaunchDaemons/com.rustdesk.RustDeskLAN_service.plist"));
+        assert!(install.contains("/Library/LaunchAgents/com.rustdesk.RustDeskLAN_server.plist"));
+        assert!(install.contains("mkdir -p /var/root/Library/Preferences/com.carriez.RustDeskLAN/"));
+        assert!(!install.contains("com.carriez.RustDesk_service"));
+        assert!(!install.contains("com.carriez.RustDesk_server"));
+
+        let uninstall = correct_app_name(
+            PRIVILEGES_SCRIPTS_DIR
+                .get_file("uninstall.scpt")
+                .unwrap()
+                .contents_utf8()
+                .unwrap(),
+        );
+        assert!(
+            uninstall.contains("/Library/LaunchDaemons/com.rustdesk.RustDeskLAN_service.plist")
+        );
+        assert!(uninstall.contains("/Library/LaunchAgents/com.rustdesk.RustDeskLAN_server.plist"));
+        assert!(!uninstall.contains("com.carriez.RustDesk_service"));
     }
 }

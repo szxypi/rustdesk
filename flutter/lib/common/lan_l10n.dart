@@ -265,6 +265,39 @@ const Map<String, Map<String, String>> kLanTranslations = {
     'zh-cn': '当前系统服务指向其他路径：{path}',
     'zh-tw': '目前系統服務指向其他路徑：{path}',
   },
+  'Background Service (macOS)': {
+    'en': 'Background Service (macOS)',
+    'zh-cn': '后台常驻服务 (macOS)',
+    'zh-tw': '背景常駐服務 (macOS)',
+  },
+  'Background Service Installed (Auto-start & Menu Bar Tray)': {
+    'en': 'Background Service Installed (Auto-start & Menu Bar Tray)',
+    'zh-cn': '已安装系统后台服务（开机自启与菜单栏常驻）',
+    'zh-tw': '已安裝系統背景服務（開機自啟與選單列常駐）',
+  },
+  'App-Resident Mode (Closing window keeps service running in background)': {
+    'en': 'App-Resident Mode (Closing window keeps service running in background)',
+    'zh-cn': '应用常驻模式（关闭窗口后保持后台服务运行，点击程序坞图标可重新打开）',
+    'zh-tw': '應用常駐模式（關閉視窗後保持背景服務運作，點擊 Dock 圖示可重新開啟）',
+  },
+  'Install Background Service': {
+    'en': 'Install Background Service',
+    'zh-cn': '安装系统后台服务',
+    'zh-tw': '安裝系統背景服務',
+  },
+  'Uninstall Background Service': {
+    'en': 'Uninstall Background Service',
+    'zh-cn': '卸载系统后台服务',
+    'zh-tw': '解除安裝系統背景服務',
+  },
+  'mac_service_desc_tip': {
+    'en':
+        'Closing the window keeps RustDesk LAN running in the background. Installing the isolated RustDeskLAN launchd service also enables automatic background start at boot/login without conflicting with official RustDesk.',
+    'zh-cn':
+        '关闭窗口时 RustDesk LAN 会保持后台常驻运行；安装独立的 RustDeskLAN 系统后台服务还可实现开机/登录自动常驻，且与官方 RustDesk 完全共存互不冲突。',
+    'zh-tw':
+        '關閉視窗時 RustDesk LAN 會保持背景常駐運作；安裝獨立的 RustDeskLAN 系統背景服務還可實現開機/登入自動常駐，且與官方 RustDesk 完全共存互不衝突。',
+  },
   'on_uac_lock_screen_tip': {
     'en':
         'If the remote Windows PC is on the Lock Screen or UAC prompt without System Service enabled, use "Request Elevation" with Administrator credentials, or enable "System Service (Lock Screen & UAC)" in Settings -> General on the remote PC.',

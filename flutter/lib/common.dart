@@ -2914,11 +2914,31 @@ bool isRunningInPortableMode() {
   return bool.hasEnvironment(kEnvPortableExecutable);
 }
 
+bool shouldKeepResidentOnMacOSWindowClose({
+  required bool isMacOSPlatform,
+  required bool isOutgoingOnly,
+}) =>
+    isMacOSPlatform && !isOutgoingOnly;
+
 /// Window status callback
 Future<void> onActiveWindowChanged() async {
   print(
       "[MultiWindowHandler] active window changed: ${rustDeskWinManager.getActiveWindows()}");
   if (rustDeskWinManager.getActiveWindows().isEmpty) {
+    // On macOS, closing the main window hides it into the background instead of
+    // terminating the process so the resident server and menu-bar tray stay live.
+    // Clicking the Dock icon or menu-bar tray reopens the window; Cmd+Q / Tray Quit exits.
+    if (shouldKeepResidentOnMacOSWindowClose(
+      isMacOSPlatform: isMacOS,
+      isOutgoingOnly: bind.isOutgoingOnly(),
+    )) {
+      try {
+        await rustDeskWinManager.closeAllSubWindows();
+      } catch (err) {
+        debugPrintStack(label: "$err");
+      }
+      return;
+    }
     // close all sub windows
     try {
       if (isLinux) {

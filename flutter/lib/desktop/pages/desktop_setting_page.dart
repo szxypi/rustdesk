@@ -437,6 +437,8 @@ class _GeneralState extends State<_General>
         if (!isWeb) service(),
         if (!isWeb && isWindows && !bind.isOutgoingOnly())
           const _WindowsSystemServiceCard(),
+        if (!isWeb && isMacOS && !bind.isOutgoingOnly())
+          const _MacOSBackgroundServiceCard(),
         theme(),
         _Card(title: 'Language', children: [language()]),
         if (!isWeb) hwcodec(),
@@ -1224,6 +1226,143 @@ class _WindowsSystemServiceCardState extends State<_WindowsSystemServiceCard> {
                               'Stopping System Service...'),
                       icon: const Icon(Icons.stop_circle_outlined, size: 16),
                       label: Text(translate('Stop & Uninstall Service')),
+                    ),
+                ],
+              ),
+            ],
+          ),
+        ),
+      ],
+    );
+  }
+}
+
+class _MacOSBackgroundServiceCard extends StatefulWidget {
+  const _MacOSBackgroundServiceCard();
+
+  @override
+  State<_MacOSBackgroundServiceCard> createState() =>
+      _MacOSBackgroundServiceCardState();
+}
+
+class _MacOSBackgroundServiceCardState
+    extends State<_MacOSBackgroundServiceCard> {
+  static const _eventKey = 'macos-service-card';
+
+  bool _installed = false;
+  bool _busy = false;
+
+  @override
+  void initState() {
+    super.initState();
+    _loadStatus();
+    platformFFI.registerEventHandler('macos-service-res', _eventKey,
+        (evt) async {
+      if (!mounted) return;
+      final installed = evt['installed'] == true ||
+          evt['installed']?.toString() == 'true';
+      final ok = evt['success'] == true || evt['success']?.toString() == 'true';
+      setState(() {
+        _busy = false;
+        _installed = installed;
+      });
+      if (ok) {
+        showToast(translate('Successful'));
+      }
+    }, replace: true);
+  }
+
+  @override
+  void dispose() {
+    platformFFI.unregisterEventHandler('macos-service-res', _eventKey);
+    super.dispose();
+  }
+
+  void _loadStatus() {
+    final installed = bind.mainIsInstalledDaemon(prompt: false);
+    if (mounted) {
+      setState(() {
+        _installed = installed;
+      });
+    }
+  }
+
+  void _triggerAction(String key) {
+    if (_busy) return;
+    setState(() {
+      _busy = true;
+    });
+    bind.mainSetCommon(key: key, value: '');
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final dotColor =
+        _installed ? const Color(0xFF10B981) : const Color(0xFF06B6D4);
+    final statusText = _installed
+        ? translate('Background Service Installed (Auto-start & Menu Bar Tray)')
+        : translate(
+            'App-Resident Mode (Closing window keeps service running in background)');
+
+    return _Card(
+      title: 'Background Service (macOS)',
+      children: [
+        Padding(
+          padding: const EdgeInsets.symmetric(
+              horizontal: _kContentHMargin, vertical: 6),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Row(
+                children: [
+                  Container(
+                    width: 8,
+                    height: 8,
+                    decoration: BoxDecoration(
+                      shape: BoxShape.circle,
+                      color: dotColor,
+                    ),
+                  ),
+                  const SizedBox(width: 8),
+                  Expanded(
+                    child: Text(
+                      statusText,
+                      style: const TextStyle(fontSize: _kContentFontSize),
+                    ),
+                  ),
+                  IconButton(
+                    tooltip: translate('Refresh'),
+                    icon: const Icon(Icons.refresh_rounded, size: 18),
+                    onPressed: _busy ? null : _loadStatus,
+                    splashRadius: 16,
+                  ),
+                ],
+              ),
+              const SizedBox(height: 6),
+              Text(
+                translate('mac_service_desc_tip'),
+                style: Theme.of(context).textTheme.bodySmall,
+              ),
+              const SizedBox(height: 10),
+              Wrap(
+                spacing: 10,
+                runSpacing: 8,
+                children: [
+                  if (!_installed)
+                    ElevatedButton.icon(
+                      onPressed: _busy
+                          ? null
+                          : () => _triggerAction('macos-install-daemon'),
+                      icon: const Icon(Icons.play_circle_outline, size: 16),
+                      label: Text(translate('Install Background Service')),
+                    ),
+                  if (_installed)
+                    OutlinedButton.icon(
+                      onPressed: _busy
+                          ? null
+                          : () => _triggerAction('macos-uninstall-daemon'),
+                      icon: const Icon(Icons.stop_circle_outlined, size: 16),
+                      label: Text(translate('Uninstall Background Service')),
                     ),
                 ],
               ),

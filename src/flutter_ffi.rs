@@ -2908,6 +2908,29 @@ pub fn main_set_common(_key: String, _value: String) {
         });
         return;
     }
+    #[cfg(target_os = "macos")]
+    if _key == "macos-install-daemon" || _key == "macos-uninstall-daemon" {
+        let action = _key.clone();
+        std::thread::spawn(move || {
+            let ok = if action == "macos-install-daemon" {
+                crate::platform::macos::is_installed_daemon(true)
+            } else {
+                crate::platform::macos::uninstall_service(false, true)
+            };
+            let installed = crate::platform::macos::is_installed_daemon(false);
+            let data = HashMap::from([
+                ("name", serde_json::json!("macos-service-res")),
+                ("action", serde_json::json!(action)),
+                ("success", serde_json::json!(ok)),
+                ("installed", serde_json::json!(installed)),
+            ]);
+            let _res = flutter::push_global_event(
+                flutter::APP_TYPE_MAIN,
+                serde_json::ser::to_string(&data).unwrap_or("".to_owned()),
+            );
+        });
+        return;
+    }
     #[cfg(target_os = "windows")]
     if _key == "install-printer" && crate::platform::is_win_10_or_greater() {
         std::thread::spawn(move || {
