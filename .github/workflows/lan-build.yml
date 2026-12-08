@@ -122,7 +122,7 @@ jobs:
           if-no-files-found: warn
 
   build-windows-portable:
-    name: Windows x64 Portable (.exe + .zip)
+    name: Windows x64 Portable + Setup Installer (.exe, .zip, setup.exe)
     needs: [generate-bridge]
     runs-on: windows-2022
     steps:
@@ -250,14 +250,14 @@ jobs:
             cp "$runner_res" ./libs/portable/Runner.res
           fi
 
-      - name: Package self-extracting .exe and portable .zip
+      - name: Package self-extracting .exe, portable .zip, and coexisting setup.exe
         shell: bash
         run: |
           set -euo pipefail
           VERSION=$(sed -n 's/^version[[:space:]]*=[[:space:]]*"\([^"]*\)".*/\1/p' Cargo.toml | head -n 1)
           mkdir -p ./dist
           # Rename payload binary to rustdesk-lan.exe so libs/portable extracts to
-          # %LOCALAPPDATA%\rustdesk-lan instead of colliding with an existing %LOCALAPPDATA%\rustdesk.
+          # %LOCALAPPDATA%\rustdesk-lan and the installer deploys C:\Program Files\RustDeskLAN\rustdesk-lan.exe.
           if [ -f ./rustdesk-portable/rustdesk.exe ]; then
             mv ./rustdesk-portable/rustdesk.exe ./rustdesk-portable/rustdesk-lan.exe
           fi
@@ -268,6 +268,12 @@ jobs:
           popd
           cp ./target/release/rustdesk-portable-packer.exe "./dist/rustdesk-lan-${VERSION}-windows-x64-portable.exe"
           powershell.exe -NoProfile -Command "Compress-Archive -Path .\rustdesk-portable\* -DestinationPath .\dist\rustdesk-lan-${VERSION}-windows-x64-portable.zip -Force"
+          # Compile coexisting Windows installer (C:\Program Files\RustDeskLAN\rustdesk-lan.exe + RustDeskLAN service)
+          ISCC="/c/Program Files (x86)/Inno Setup 6/ISCC.exe"
+          if [ ! -x "$ISCC" ]; then
+            choco install innosetup -y --no-progress
+          fi
+          "$ISCC" "/DMyAppVersion=${VERSION}" ./scripts/windows-installer.iss
           (cd ./dist && sha256sum * > SHA256SUMS.txt)
           ls -lh ./dist
 
@@ -427,9 +433,10 @@ jobs:
           python3 ./build.py --flutter --skip-cargo --no-drm
           chmod +x scripts/package-linux-portable.sh
           ./scripts/package-linux-portable.sh --output-dir ./dist
-          for deb in rustdesk-*.deb; do
+          for deb in rustdesk-lan-*.deb rustdesk-*.deb; do
             if [ -f "$deb" ]; then
               cp "$deb" "./dist/${deb%.deb}-x86_64.deb"
+              break
             fi
           done
           (cd ./dist && sha256sum * > SHA256SUMS.txt)

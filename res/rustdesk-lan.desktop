@@ -1,0 +1,19 @@
+[Desktop Entry]
+Name=RustDesk LAN
+GenericName=LAN Remote Desktop
+Comment=LAN-only High-FPS Remote Desktop
+Exec=rustdesk-lan %u
+Icon=rustdesk-lan
+Terminal=false
+Type=Application
+StartupNotify=true
+Categories=Network;RemoteAccess;GTK;
+Keywords=lan;linux;remote-control;p2p;rdp;remote-desktop;vnc;rustdesk;
+Actions=new-window;
+StartupWMClass=rustdesk-lan
+
+X-Desktop-File-Install-Version=0.23
+
+[Desktop Action new-window]
+Name=Open a New Window
+Exec=rustdesk-lan %u

@@ -1,0 +1,11 @@
+[Desktop Entry]
+Name=RustDesk LAN
+NoDisplay=true
+MimeType=x-scheme-handler/rustdesk-lan;
+TryExec=rustdesk-lan
+Exec=rustdesk-lan %u
+Icon=rustdesk-lan
+Terminal=false
+Type=Application
+StartupNotify=false
+StartupWMClass=rustdesk-lan
