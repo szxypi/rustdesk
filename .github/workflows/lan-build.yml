@@ -144,7 +144,7 @@ jobs:
 
       - name: Install Flutter
         id: flutter
-        uses: subosito/flutter-action@2783a3f08e1baf891508463f8c6653c258246225 # v2.12.0
+        uses: subosito/flutter-action@1a449444c387b1966244ae4d4f8c696479add0b2 # v2
         with:
           channel: "stable"
           flutter-version: ${{ env.FLUTTER_VERSION }}
@@ -273,7 +273,7 @@ jobs:
           if [ ! -x "$ISCC" ]; then
             choco install innosetup -y --no-progress
           fi
-          "$ISCC" "/DMyAppVersion=${VERSION}" ./scripts/windows-installer.iss
+          MSYS_NO_PATHCONV=1 "$ISCC" "/DMyAppVersion=${VERSION}" "scripts\\windows-installer.iss"
           (cd ./dist && sha256sum * > SHA256SUMS.txt)
           ls -lh ./dist
 
