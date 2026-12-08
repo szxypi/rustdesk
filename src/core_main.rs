@@ -49,6 +49,8 @@ pub fn core_main() -> Option<CoreMainAction> {
     // must not get past its dispatch. global_init repeats both.
     #[cfg(all(target_os = "linux", feature = "drm"))]
     {
+        crate::common::init_lan_app_name();
+        crate::common::init_portable_config_dir();
         crate::common::init_sodium();
         crate::platform::linux::dispatch_wayland_display_probe();
         crate::load_custom_client();
@@ -99,6 +101,8 @@ pub fn core_main() -> Option<CoreMainAction> {
                 _is_quick_support = true;
             } else if arg == "--no-server" {
                 no_server = true;
+            } else if arg.starts_with(crate::common::PORTABLE_DIR_ARG_PREFIX) {
+                // Already consumed by common::init_portable_config_dir().
             } else {
                 args.push(arg);
             }
@@ -114,7 +118,8 @@ pub fn core_main() -> Option<CoreMainAction> {
         // We can assume that self service running means the server is also running on Windows.
         #[cfg(target_os = "windows")]
         let should_check_start_tray = crate::platform::is_self_service_running()
-            && crate::platform::is_cur_exe_the_installed();
+            && (crate::platform::is_cur_exe_the_installed()
+                || crate::platform::is_cur_exe_the_service());
         if should_check_start_tray && !crate::check_process("--tray", true) {
             #[cfg(target_os = "linux")]
             hbb_common::allow_err!(crate::platform::check_autostart_config());
@@ -172,6 +177,8 @@ pub fn core_main() -> Option<CoreMainAction> {
     #[cfg(windows)]
     {
         _is_quick_support |= !crate::platform::is_installed()
+            && !crate::platform::is_root()
+            && !crate::platform::is_self_service_running()
             && args.is_empty()
             && (is_quick_support_exe(&arg_exe)
                 || config::LocalConfig::get_option("pre-elevate-service") == "Y"
@@ -201,6 +208,8 @@ pub fn core_main() -> Option<CoreMainAction> {
 
     #[cfg(windows)]
     if !crate::platform::is_installed()
+        && !crate::platform::is_root()
+        && !crate::platform::is_self_service_running()
         && args.is_empty()
         && _is_quick_support
         && !_is_elevate
@@ -366,7 +375,8 @@ pub fn core_main() -> Option<CoreMainAction> {
         #[cfg(target_os = "macos")]
         {
             if args[0] == "--update" {
-                return finish_macos_update(crate::manual_update::execute_macos_update(&args));
+                println!("Auto/manual update is disabled in RustDesk LAN.");
+                return None;
             }
         }
         if args[0] == "--remove" {

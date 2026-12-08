@@ -389,6 +389,7 @@ pub struct Connection<'a> {
     read_jobs: Vec<fs::TransferJob>,
     timer: crate::RustDeskInterval,
     file_timer: crate::RustDeskInterval,
+    last_file_log: Instant,
     file_transfer: Option<(String, bool)>,
     view_camera: bool,
     terminal: bool,
@@ -636,6 +637,7 @@ impl Connection<'_> {
             read_jobs: Vec::new(),
             timer: crate::rustdesk_interval(time::interval(SEC30)),
             file_timer: crate::rustdesk_interval(time::interval(SEC30)),
+            last_file_log: Instant::now() - Duration::from_secs(1),
             file_transfer: None,
             view_camera: false,
             terminal: false,
@@ -1123,10 +1125,15 @@ impl Connection<'_> {
                 },
                 _ = conn.file_timer.tick() => {
                     if !conn.read_jobs.is_empty() {
-                        conn.send_to_cm(ipc::Data::FileTransferLog(("transfer".to_string(), fs::serialize_transfer_jobs(&conn.read_jobs))));
+                        const FILE_LOG_IPC_INTERVAL: Duration = Duration::from_millis(100);
+                        if conn.last_file_log.elapsed() >= FILE_LOG_IPC_INTERVAL {
+                            conn.last_file_log = Instant::now();
+                            conn.send_to_cm(ipc::Data::FileTransferLog(("transfer".to_string(), fs::serialize_transfer_jobs(&conn.read_jobs))));
+                        }
                         match fs::handle_read_jobs(&mut conn.read_jobs, conn.stream).await {
                             Ok(log) => {
                                 if !log.is_empty() {
+                                    conn.last_file_log = Instant::now();
                                     conn.send_to_cm(ipc::Data::FileTransferLog(("transfer".to_string(), log)));
                                 }
                             }
@@ -1147,76 +1154,132 @@ impl Connection<'_> {
                         break;
                     }
                 }
-                Some((instant, value)) = rx_video.recv() => {
-                    if !conn.video_ack_required {
-                        if let Some(message::Union::VideoFrame(vf)) = &value.union {
-                            video_service::notify_video_frame_fetched(vf.display as usize, id, Some(instant.into()));
+                Some((instant, value)) = rx_video.recv(), if rx.is_empty() => {
+                    const MAX_VIDEO_BURST: usize = 4;
+                    let mut burst = 0usize;
+                    let mut next_item = Some((instant, value));
+                    let mut send_err: Option<String> = None;
+                    while let Some((inst, val)) = next_item.take() {
+                        if !conn.video_ack_required {
+                            if let Some(message::Union::VideoFrame(vf)) = &val.union {
+                                video_service::notify_video_frame_fetched(vf.display as usize, id, Some(inst.into()));
+                            }
+                        }
+                        if let Err(err) = conn.stream.feed(&val as &Message).await {
+                            send_err = Some(err.to_string());
+                            break;
+                        }
+                        burst += 1;
+                        if burst < MAX_VIDEO_BURST && rx.is_empty() {
+                            if let Ok(item) = rx_video.try_recv() {
+                                next_item = Some(item);
+                            }
                         }
                     }
-                    if let Err(err) = conn.stream.send(&value as &Message).await {
-                        conn.on_close(&err.to_string(), false).await;
+                    if send_err.is_none() {
+                        if let Err(err) = conn.stream.flush().await {
+                            send_err = Some(err.to_string());
+                        }
+                    }
+                    if let Some(err) = send_err {
+                        conn.on_close(&err, false).await;
                         break;
                     }
                 },
                 Some((instant, value)) = rx.recv() => {
-                    let latency = instant.elapsed().as_millis() as i64;
-                    #[allow(unused_mut)]
-                    let mut msg = value;
+                    const MAX_CTRL_BURST: usize = 16;
+                    let mut burst = 0usize;
+                    let mut next_item = Some((instant, value));
+                    let mut should_break = false;
+                    let mut fed_any = false;
+                    while let Some((inst, val)) = next_item.take() {
+                        let latency = inst.elapsed().as_millis() as i64;
+                        #[allow(unused_mut)]
+                        let mut msg = val;
 
-                    if latency > 1000 {
-                        match &msg.union {
-                            Some(message::Union::AudioFrame(_)) => {
-                                // log::info!("audio frame latency {}", instant.elapsed().as_secs_f32());
+                        if latency > 1000 {
+                            if matches!(&msg.union, Some(message::Union::AudioFrame(_))) {
+                                if burst + 1 < MAX_CTRL_BURST {
+                                    if let Ok(item) = rx.try_recv() {
+                                        next_item = Some(item);
+                                        burst += 1;
+                                    }
+                                }
                                 continue;
+                            }
+                        }
+                        let mut handled_special = false;
+                        match &msg.union {
+                            Some(message::Union::Misc(m)) => {
+                                match &m.union {
+                                    Some(misc::Union::StopService(_)) => {
+                                        if fed_any {
+                                            allow_err!(conn.stream.flush().await);
+                                        }
+                                        conn.send_close_reason_no_retry("").await;
+                                        conn.on_close("stop service", false).await;
+                                        should_break = true;
+                                        break;
+                                    }
+                                    _ => {},
+                                }
+                            }
+                            Some(message::Union::PeerInfo(_pi)) => {
+                                conn.refresh_video_display(None);
+                                #[cfg(target_os = "macos")]
+                                conn.retina.set_displays(&_pi.displays);
+                            }
+                            Some(message::Union::CursorPosition(pos)) => {
+                                #[cfg(not(any(target_os = "android", target_os = "ios")))]
+                                {
+                                    if conn.follow_remote_cursor {
+                                        conn.handle_cursor_switch_display(pos.clone()).await;
+                                    }
+                                }
+                                #[cfg(target_os = "macos")]
+                                if let Some(new_msg) = conn.retina.on_cursor_pos(&pos, conn.display_idx) {
+                                    msg = Arc::new(new_msg);
+                                }
+                            }
+                            Some(message::Union::MultiClipboards(_multi_clipboards)) => {
+                                #[cfg(not(target_os = "ios"))]
+                                if let Some(msg_out) = crate::clipboard::get_msg_if_not_support_multi_clip(&conn.lr.version, &conn.lr.my_platform, _multi_clipboards) {
+                                    if let Err(err) = conn.stream.feed(&msg_out).await {
+                                        conn.on_close(&err.to_string(), false).await;
+                                        should_break = true;
+                                        break;
+                                    }
+                                    fed_any = true;
+                                    handled_special = true;
+                                }
                             }
                             _ => {}
                         }
-                    }
-                    match &msg.union {
-                        Some(message::Union::Misc(m)) => {
-                            match &m.union {
-                                Some(misc::Union::StopService(_)) => {
-                                    conn.send_close_reason_no_retry("").await;
-                                    conn.on_close("stop service", false).await;
-                                    break;
-                                }
-                                _ => {},
-                            }
-                        }
-                        Some(message::Union::PeerInfo(_pi)) => {
-                            conn.refresh_video_display(None);
-                            #[cfg(target_os = "macos")]
-                            conn.retina.set_displays(&_pi.displays);
-                        }
-                        Some(message::Union::CursorPosition(pos)) => {
-                            #[cfg(not(any(target_os = "android", target_os = "ios")))]
-                            {
-                                if conn.follow_remote_cursor {
-                                    conn.handle_cursor_switch_display(pos.clone()).await;
-                                }
-                            }
-                            #[cfg(target_os = "macos")]
-                            if let Some(new_msg) = conn.retina.on_cursor_pos(&pos, conn.display_idx) {
-                                msg = Arc::new(new_msg);
-                            }
-                        }
-                        Some(message::Union::MultiClipboards(_multi_clipboards)) => {
-                            #[cfg(not(target_os = "ios"))]
-                            if let Some(msg_out) = crate::clipboard::get_msg_if_not_support_multi_clip(&conn.lr.version, &conn.lr.my_platform, _multi_clipboards) {
-                                if let Err(err) = conn.stream.send(&msg_out).await {
-                                    conn.on_close(&err.to_string(), false).await;
-                                    break;
-                                }
-                                continue;
-                            }
-                        }
-                        _ => {}
-                    }
 
-                    let msg: &Message = &msg;
-                    if let Err(err) = conn.stream.send(msg).await {
-                        conn.on_close(&err.to_string(), false).await;
+                        if !handled_special {
+                            let msg: &Message = &msg;
+                            if let Err(err) = conn.stream.feed(msg).await {
+                                conn.on_close(&err.to_string(), false).await;
+                                should_break = true;
+                                break;
+                            }
+                            fed_any = true;
+                        }
+                        burst += 1;
+                        if burst < MAX_CTRL_BURST {
+                            if let Ok(item) = rx.try_recv() {
+                                next_item = Some(item);
+                            }
+                        }
+                    }
+                    if should_break {
                         break;
+                    }
+                    if fed_any {
+                        if let Err(err) = conn.stream.flush().await {
+                            conn.on_close(&err.to_string(), false).await;
+                            break;
+                        }
                     }
                 },
                 Some(data) = rx_from_authed.recv() => {
@@ -3136,7 +3199,9 @@ impl Connection<'_> {
                 },
             );
 
-            if !crate::common::is_direct_ip_access(&lr.username) && lr.username != Config::get_id()
+            if !crate::common::is_direct_ip_access(&lr.username)
+                && !crate::lan::is_lan_direct_username(&lr.username)
+                && lr.username != Config::get_id()
             {
                 self.send_login_error_before_close(crate::client::LOGIN_MSG_OFFLINE)
                     .await;
@@ -4317,7 +4382,7 @@ impl Connection<'_> {
             return Some("No active console user logged on, please connect and logon first.");
         }
 
-        if crate::platform::is_installed() {
+        if crate::platform::is_installed() || crate::platform::is_root() {
             return self.handle_installed_user();
         }
 
@@ -4860,7 +4925,10 @@ impl Connection<'_> {
             err = "No permission".to_string();
         } else {
             err = "No need to elevate".to_string();
-            if !crate::platform::is_installed() && !portable_client::running() {
+            if !crate::platform::is_installed()
+                && !crate::platform::is_root()
+                && !portable_client::running()
+            {
                 err = portable_client::start_portable_service(para)
                     .err()
                     .map_or("".to_string(), |e| e.to_string());
@@ -5918,7 +5986,11 @@ impl Connection<'_> {
 
     #[cfg(windows)]
     fn portable_check(&mut self) {
-        if self.portable.is_installed || !self.is_remote() || !self.keyboard {
+        if self.portable.is_installed
+            || crate::platform::is_root()
+            || !self.is_remote()
+            || !self.keyboard
+        {
             return;
         }
         let running = portable_client::running();
@@ -5936,30 +6008,30 @@ impl Connection<'_> {
                 msg.set_misc(misc);
                 self.inner.send(msg.into());
             }
-            let uac = crate::video_service::IS_UAC_RUNNING.lock().unwrap().clone();
-            if p.last_uac != uac {
-                p.last_uac = uac;
-                if !uac || !running {
-                    let mut misc = Misc::new();
-                    misc.set_uac(uac);
-                    let mut msg = Message::new();
-                    msg.set_misc(misc);
-                    self.inner.send(msg.into());
-                }
+            let uac = crate::video_service::IS_UAC_RUNNING.lock().unwrap().clone()
+                || crate::platform::is_locked()
+                || crate::platform::is_prelogin();
+            let blocked = uac && !running;
+            if p.last_uac != blocked {
+                p.last_uac = blocked;
+                let mut misc = Misc::new();
+                misc.set_uac(blocked);
+                let mut msg = Message::new();
+                msg.set_misc(misc);
+                self.inner.send(msg.into());
             }
             let foreground_window_elevated = crate::video_service::IS_FOREGROUND_WINDOW_ELEVATED
                 .lock()
                 .unwrap()
                 .clone();
-            if p.last_foreground_window_elevated != foreground_window_elevated {
-                p.last_foreground_window_elevated = foreground_window_elevated;
-                if !foreground_window_elevated || !running {
-                    let mut misc = Misc::new();
-                    misc.set_foreground_window_elevated(foreground_window_elevated);
-                    let mut msg = Message::new();
-                    msg.set_misc(misc);
-                    self.inner.send(msg.into());
-                }
+            let elevated_blocked = foreground_window_elevated && !running;
+            if p.last_foreground_window_elevated != elevated_blocked {
+                p.last_foreground_window_elevated = elevated_blocked;
+                let mut misc = Misc::new();
+                misc.set_foreground_window_elevated(elevated_blocked);
+                let mut msg = Message::new();
+                msg.set_misc(misc);
+                self.inner.send(msg.into());
             }
         }
     }
@@ -6998,7 +7070,7 @@ pub struct PortableState {
 impl Default for PortableState {
     fn default() -> Self {
         Self {
-            is_installed: crate::platform::is_installed(),
+            is_installed: crate::platform::is_installed() || crate::platform::is_root(),
             last_uac: Default::default(),
             last_foreground_window_elevated: Default::default(),
             last_running: Default::default(),

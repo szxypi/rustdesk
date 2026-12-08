@@ -197,7 +197,7 @@ async fn accept_connection_(
     if let Ok((stream, addr)) = timeout(CONNECT_TIMEOUT, listener.accept()).await? {
         // The peer is in: the place goes back before the session runs, as every punch's does.
         drop(slot);
-        stream.set_nodelay(true).ok();
+        crate::lan::configure_lan_tcp_socket(&stream);
         let stream_addr = stream.local_addr()?;
         create_tcp_connection(
             server,
@@ -209,6 +209,102 @@ async fn accept_connection_(
         .await?;
     }
     Ok(())
+}
+
+pub async fn create_direct_lan_connection(
+    server: ServerPtr,
+    stream: Stream,
+    addr: SocketAddr,
+    meta: ConnectionMeta,
+) -> ResultType<()> {
+    let mut stream = stream;
+    let addr = hbb_common::try_into_v4(addr);
+    let id = server.write().unwrap().get_new_id();
+    let Some(unauthorized) = admit_unauthorized(id, addr.ip()) else {
+        bail!("too many unauthenticated connections from {}", addr.ip());
+    };
+    stream.set_max_packet_length(MAX_UNAUTHORIZED_MESSAGE);
+    tokio::select! {
+        handshake = direct_lan_handshake(&mut stream) => handshake?,
+        _ = unauthorized.evicted() => {
+            bail!("evicted to make room for a newer unauthenticated connection");
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        use std::process::Command;
+        if let Ok(task) = Command::new("/usr/bin/caffeinate")
+            .arg("-u")
+            .arg("-t 5")
+            .spawn()
+        {
+            super::CHILD_PROCESS.lock().unwrap().push(task);
+        }
+        log::info!("wake up macos");
+    }
+    Connection::start(
+        addr,
+        stream,
+        id,
+        Arc::downgrade(&server),
+        meta,
+        unauthorized,
+    )
+    .await;
+    Ok(())
+}
+
+/// Ephemeral X25519 + NaCl symmetric key exchange for direct LAN TCP connections.
+pub(crate) async fn direct_lan_handshake(stream: &mut Stream) -> ResultType<()> {
+    let (our_pk_b, our_sk_b) = box_::gen_keypair();
+    let advertised = tcp::KX_VERSION_LATEST;
+    let mut msg_out = Message::new();
+    msg_out.set_public_key(PublicKey {
+        asymmetric_value: Bytes::from(our_pk_b.0.to_vec()),
+        symmetric_value: Bytes::new(),
+        kx_version: advertised,
+        ..Default::default()
+    });
+    timeout(CONNECT_TIMEOUT, stream.send(&msg_out)).await??;
+    match timeout(CONNECT_TIMEOUT, stream.next()).await? {
+        Some(res) => {
+            let bytes = res?;
+            let msg_in = Message::parse_from_bytes(&bytes)
+                .context("LAN handshake failed: invalid message format")?;
+            if let Some(message::Union::PublicKey(pk)) = msg_in.union {
+                if pk.asymmetric_value.len() != box_::PUBLICKEYBYTES {
+                    bail!("LAN handshake failed: invalid client public key length");
+                }
+                if pk.kx_version > advertised {
+                    bail!(
+                        "LAN handshake failed: key exchange version {} not offered, {} was",
+                        pk.kx_version,
+                        advertised
+                    );
+                }
+                let key = tcp::Encrypt::decode(
+                    &pk.symmetric_value,
+                    &pk.asymmetric_value,
+                    &our_sk_b,
+                )?;
+                stream.set_negotiated_key(
+                    key,
+                    false,
+                    &tcp::KxTranscript {
+                        initiator_pk: &pk.asymmetric_value,
+                        responder_pk: &our_pk_b.0,
+                        advertised,
+                        picked: pk.kx_version,
+                    },
+                )?;
+                Ok(())
+            } else {
+                bail!("LAN handshake failed: expected PublicKey response");
+            }
+        }
+        None => bail!("LAN handshake failed: peer closed before key exchange"),
+    }
 }
 
 pub async fn create_tcp_connection(

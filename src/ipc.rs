@@ -930,15 +930,8 @@ async fn handle(data: Data, stream: &mut Connection) {
             }
         }
         Data::OnlineStatus(_) => {
-            let status = crate::lan::get_local_lan_server_status();
-            let x = if !status.error.is_empty() {
-                -1
-            } else if status.running {
-                1
-            } else {
-                0
-            };
-            let confirmed = x == 1;
+            let x = config::get_online_state();
+            let confirmed = Config::get_key_confirmed();
             allow_err!(stream.send(&Data::OnlineStatus(Some((x, confirmed)))).await);
         }
         Data::LanStatus(_) => {
@@ -1030,7 +1023,12 @@ async fn handle(data: Data, stream: &mut Connection) {
                         None
                     };
                 } else if name == "hide_cm" {
-                    value = None;
+                    value = if crate::hbbs_http::sync::is_pro() || crate::common::is_custom_client()
+                    {
+                        Some(hbb_common::password_security::hide_cm().to_string())
+                    } else {
+                        None
+                    };
                 } else if name == "voice-call-input" {
                     value = crate::audio_service::get_voice_call_input_device();
                 } else if name == "unlock-pin" {
@@ -1213,9 +1211,11 @@ async fn handle(data: Data, stream: &mut Connection) {
             crate::rendezvous_mediator::RendezvousMediator::restart();
         }
         #[cfg(feature = "flutter")]
+        #[cfg(not(any(target_os = "android", target_os = "ios")))]
         Data::SwitchSidesRequest(id) => {
             let uuid = uuid::Uuid::new_v4();
             crate::server::insert_switch_sides_uuid(id, uuid.clone());
+            crate::hbbs_http::sync::register_switch_grant(uuid.to_string());
             allow_err!(
                 stream
                     .send(&Data::SwitchSidesRequest(uuid.to_string()))

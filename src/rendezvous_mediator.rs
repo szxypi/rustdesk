@@ -313,34 +313,27 @@ impl RendezvousMediator {
     }
 
     pub async fn start_all() {
-        crate::test_nat_type();
         if config::is_outgoing_only() {
             loop {
                 sleep(1.).await;
             }
         }
-        crate::hbbs_http::sync::start();
-        #[cfg(target_os = "windows")]
-        if crate::platform::is_installed() && crate::is_server() {
-            crate::updater::start_auto_update();
-        }
         check_zombie();
         let server = new_server();
-        if config::option2bool("stop-service", &Config::get_option("stop-service")) {
-            crate::test_rendezvous_server();
-        }
+        // Hybrid LAN-first startup: bind direct LAN TCP (21118 + fallback 21128-21168)
+        // and UDP LAN discovery (21119) immediately before any WAN NAT probe or cloud
+        // rendezvous connect so LAN readiness is instant even offline or in portable mode.
         let server_cloned = server.clone();
         tokio::spawn(async move {
             direct_server(server_cloned).await;
         });
-        #[cfg(target_os = "android")]
-        let start_lan_listening = true;
-        #[cfg(not(any(target_os = "android", target_os = "ios")))]
-        let start_lan_listening = crate::platform::is_installed();
-        if start_lan_listening {
-            std::thread::spawn(move || {
-                allow_err!(super::lan::start_listening());
-            });
+        std::thread::spawn(move || {
+            allow_err!(super::lan::start_listening());
+        });
+        crate::test_nat_type();
+        crate::hbbs_http::sync::start();
+        if config::option2bool("stop-service", &Config::get_option("stop-service")) {
+            crate::test_rendezvous_server();
         }
         scrap::codec::test_av1();
         *LAST_NOT_DEPLOYED_REGISTER.lock().await = None;
@@ -1410,67 +1403,103 @@ fn get_direct_port() -> i32 {
 
 async fn direct_server(server: ServerPtr) {
     let mut listener = None;
-    let mut port = 0;
+    let mut active_port: u16 = 0;
+    let mut active_configured = String::new();
     loop {
-        let disabled = !option2bool(
-            OPTION_DIRECT_SERVER,
-            &Config::get_option(OPTION_DIRECT_SERVER),
-        ) || option2bool("stop-service", &Config::get_option("stop-service"));
+        // Always-on direct LAN server by default unless explicitly set to "N" or service stopped.
+        let disabled = Config::get_option(OPTION_DIRECT_SERVER) == "N"
+            || option2bool("stop-service", &Config::get_option("stop-service"));
+        let configured_opt = Config::get_option("direct-access-port").trim().to_owned();
         if !disabled && listener.is_none() {
-            port = get_direct_port();
-            match hbb_common::tcp::listen_any(port as _).await {
-                Ok(l) => {
-                    listener = Some(l);
-                    log::info!(
-                        "Direct server listening on: {:?}",
-                        listener.as_ref().map(|l| l.local_addr())
-                    );
-                }
-                Err(err) => {
-                    // to-do: pass to ui
-                    log::error!(
-                        "Failed to start direct server on port: {}, error: {}",
-                        port,
-                        err
-                    );
-                    loop {
-                        if port != get_direct_port() {
-                            break;
+            let candidates = crate::lan::direct_listen_candidate_ports(&configured_opt);
+            let mut bound = None;
+            let mut last_err = String::new();
+            for &candidate in &candidates {
+                match hbb_common::tcp::listen_any(candidate as _).await {
+                    Ok(l) => {
+                        if candidate != candidates[0] {
+                            log::warn!(
+                                "Direct LAN TCP port {} unavailable, fell back to port {}",
+                                candidates[0],
+                                candidate
+                            );
                         }
-                        sleep(1.).await;
+                        bound = Some((l, candidate));
+                        break;
                     }
+                    Err(err) => {
+                        log::warn!(
+                            "Failed to bind direct LAN server on TCP port {}: {}",
+                            candidate,
+                            err
+                        );
+                        last_err = err.to_string();
+                    }
+                }
+            }
+            if let Some((l, port)) = bound {
+                listener = Some(l);
+                active_port = port;
+                active_configured = configured_opt.clone();
+                crate::lan::set_direct_server_status(true, port, String::new());
+                log::info!(
+                    "Direct LAN server listening on: {:?} (active port {})",
+                    listener.as_ref().map(|l| l.local_addr()),
+                    port
+                );
+            } else {
+                active_port = 0;
+                crate::lan::set_direct_server_status(
+                    false,
+                    0,
+                    format!(
+                        "Failed to listen on TCP port {:?}: {}",
+                        candidates, last_err
+                    ),
+                );
+                let mut retries = 0;
+                while retries < 3 {
+                    if Config::get_option("direct-access-port").trim() != configured_opt {
+                        break;
+                    }
+                    sleep(1.).await;
+                    retries += 1;
                 }
             }
         }
         if let Some(l) = listener.as_mut() {
-            if disabled || port != get_direct_port() {
-                log::info!("Exit direct access listen");
+            if disabled || configured_opt != active_configured {
+                log::info!("Exit direct access listen on port {}", active_port);
                 listener = None;
+                active_port = 0;
+                crate::lan::set_direct_server_status(false, 0, String::new());
                 continue;
             }
             if let Ok(Ok((stream, addr))) = hbb_common::timeout(1000, l.accept()).await {
-                stream.set_nodelay(true).ok();
-                log::info!("direct access from {}", addr);
+                crate::lan::configure_lan_tcp_socket(&stream);
+                log::info!("direct LAN access from {} on port {}", addr, active_port);
                 let local_addr = stream
                     .local_addr()
                     .unwrap_or(Config::get_any_listen_addr(true));
                 let server = server.clone();
                 tokio::spawn(async move {
                     allow_err!(
-                        crate::server::create_tcp_connection(
+                        crate::server::create_direct_lan_connection(
                             server,
                             hbb_common::Stream::from(stream, local_addr),
                             addr,
-                            false,
-                            ConnectionMeta::default(), // Direct connections don't have server-side user context.
+                            ConnectionMeta::default(),
                         )
                         .await
                     );
                 });
             } else {
-                sleep(0.1).await;
+                sleep(0.05).await;
             }
         } else {
+            if disabled {
+                crate::lan::set_direct_server_status(false, 0, String::new());
+            }
             sleep(1.).await;
         }
     }
@@ -1748,7 +1777,7 @@ async fn accept_punched_connection(
 ) {
     use crate::server::create_tcp_connection;
 
-    stream.set_nodelay(true).ok();
+    crate::lan::configure_lan_tcp_socket(&stream);
     match stream.local_addr() {
         Ok(stream_addr) => {
             let stream = Stream::from(stream, stream_addr);

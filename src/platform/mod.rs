@@ -23,10 +23,19 @@ pub mod linux;
 #[cfg(target_os = "linux")]
 pub mod gtk_sudo;
 
+#[cfg(target_os = "android")]
+pub mod android_log;
+
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
 use base::message_proto::CursorData;
-#[cfg(not(all(target_os = "windows", not(target_pointer_width = "64"))))]
+#[cfg(all(
+    not(all(target_os = "windows", not(target_pointer_width = "64"))),
+    not(any(target_os = "android", target_os = "ios"))
+))]
 use hbb_common::sysinfo::System;
-use hbb_common::{sysinfo::Pid, ResultType};
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+use hbb_common::sysinfo::Pid;
+use hbb_common::ResultType;
 use std::sync::{Arc, Mutex};
 
 // Restrict names because installers interpolate them into privileged scripts and paths.
@@ -55,7 +64,7 @@ fn validate_install_app_name(app_name: &str) -> ResultType<()> {
     Ok(())
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(any(target_os = "macos", target_os = "android", target_os = "ios")))]
 pub const SERVICE_INTERVAL: u64 = 300;
 pub const WINDOWS_LAN_EXE_NAME: &str = "rustdesk-lan.exe";
 
@@ -261,9 +270,11 @@ pub fn is_xfce() -> bool {
 pub fn breakdown_callback() {
     #[cfg(target_os = "linux")]
     crate::input_service::clear_remapped_keycode();
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
     crate::input_service::release_device_modifiers();
 }
 
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
 pub fn change_resolution(name: &str, width: usize, height: usize) -> ResultType<()> {
     let cur_resolution = current_resolution(name)?;
     // For MacOS
@@ -280,12 +291,43 @@ pub fn change_resolution(name: &str, width: usize, height: usize) -> ResultType<
     change_resolution_directly(name, width, height)
 }
 
+// Android
+#[cfg(target_os = "android")]
+pub fn get_active_username() -> String {
+    "android".into()
+}
+
+#[cfg(target_os = "android")]
+pub const PA_SAMPLE_RATE: u32 = 48000;
+
+#[cfg(target_os = "android")]
+#[derive(Default)]
+pub struct WakeLock(Option<android_wakelock::WakeLock>);
+
+#[cfg(target_os = "android")]
+impl WakeLock {
+    pub fn new(tag: &str) -> Self {
+        let tag = format!("{}:{tag}", crate::get_app_name());
+        match android_wakelock::partial(tag) {
+            Ok(lock) => Self(Some(lock)),
+            Err(e) => {
+                hbb_common::log::error!("Failed to get wakelock: {e:?}");
+                Self::default()
+            }
+        }
+    }
+}
+
+#[cfg(not(target_os = "ios"))]
 pub fn get_wakelock(_display: bool) -> WakeLock {
     hbb_common::log::info!("new wakelock, require display on: {_display}");
+    #[cfg(target_os = "android")]
+    return crate::platform::WakeLock::new("server");
     // display: keep screen on
     // idle: keep cpu on
     // sleep: prevent system from sleeping, even manually
-    crate::platform::WakeLock::new(_display, true, false)
+    #[cfg(not(target_os = "android"))]
+    return crate::platform::WakeLock::new(_display, true, false);
 }
 
 #[cfg(any(target_os = "windows", target_os = "linux"))]
@@ -317,10 +359,17 @@ impl Drop for InstallingService {
     }
 }
 
+#[cfg(any(target_os = "android", target_os = "ios"))]
+#[inline]
+pub fn is_prelogin() -> bool {
+    false
+}
+
 // Note: This method is inefficient on Windows. It will get all the processes.
 // It should only be called when performance is not critical.
 // If we wanted to get the command line ourselves, there would be a lot of new code.
 #[allow(dead_code)]
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
 fn get_pids_of_process_with_args<S1: AsRef<str>, S2: AsRef<str>>(
     name: S1,
     args: &[S2],
@@ -353,6 +402,7 @@ fn get_pids_of_process_with_args<S1: AsRef<str>, S2: AsRef<str>>(
 
 // Note: This method is inefficient on Windows. It will get all the processes.
 // It should only be called when performance is not critical.
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
 pub fn get_pids_of_process_with_first_arg<S1: AsRef<str>, S2: AsRef<str>>(
     name: S1,
     arg: S2,

@@ -52,6 +52,8 @@ pub type NotifyMessageBox = fn(String, String, String, String) -> dyn Future<Out
 
 // the executable name of the portable version
 pub const PORTABLE_APPNAME_RUNTIME_ENV_KEY: &str = "RUSTDESK_APPNAME";
+pub const PORTABLE_DIR_ENV_KEY: &str = "RUSTDESK_LAN_PORTABLE_DIR";
+pub const PORTABLE_DIR_ARG_PREFIX: &str = "--portable-dir=";
 
 pub const PLATFORM_WINDOWS: &str = "Windows";
 pub const PLATFORM_LINUX: &str = "Linux";
@@ -128,7 +130,117 @@ pub fn init_sodium() {
     }
 }
 
+pub const LAN_APP_NAME: &str = "RustDeskLAN";
+
+pub fn init_lan_app_name() {
+    let mut app_name = hbb_common::config::APP_NAME.write().unwrap();
+    if app_name.eq("RustDesk") {
+        *app_name = LAN_APP_NAME.to_owned();
+    }
+}
+
+fn is_system_install_dir(dir: &std::path::Path) -> bool {
+    let raw = dir.to_string_lossy().replace('\\', "/").to_ascii_lowercase();
+    let trimmed = raw.trim_end_matches('/');
+    if trimmed.contains("/program files/")
+        || trimmed.ends_with("/program files")
+        || trimmed.contains("/program files (x86)/")
+        || trimmed.ends_with("/program files (x86)")
+        || trimmed.starts_with("c:/windows")
+    {
+        return true;
+    }
+    if trimmed == "/usr"
+        || trimmed.starts_with("/usr/")
+        || trimmed == "/bin"
+        || trimmed.starts_with("/bin/")
+        || trimmed == "/sbin"
+        || trimmed.starts_with("/sbin/")
+        || trimmed == "/opt"
+        || trimmed.starts_with("/opt/")
+        || trimmed == "/applications"
+        || trimmed.starts_with("/applications/")
+    {
+        return true;
+    }
+    false
+}
+
+fn ensure_dir_writable(dir: &std::path::Path) -> bool {
+    if std::fs::create_dir_all(dir).is_err() {
+        return false;
+    }
+    let probe = dir.join(format!(".rustdesk_lan_write_probe_{}", std::process::id()));
+    match std::fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .open(&probe)
+    {
+        Ok(_) => {
+            let _ = std::fs::remove_file(&probe);
+            true
+        }
+        Err(_) => false,
+    }
+}
+
+pub fn portable_dir_from_args<I, S>(args: I) -> Option<String>
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<str>,
+{
+    for arg in args {
+        if let Some(value) = arg.as_ref().strip_prefix(PORTABLE_DIR_ARG_PREFIX) {
+            let trimmed = value.trim().trim_matches('"');
+            if !trimmed.is_empty() {
+                return Some(trimmed.to_owned());
+            }
+        }
+    }
+    None
+}
+
+fn resolve_portable_root_dir(
+    env_portable_dir: Option<&str>,
+    exe_path: Option<&std::path::Path>,
+) -> Option<std::path::PathBuf> {
+    if let Some(env_dir) = env_portable_dir.map(str::trim).filter(|s| !s.is_empty()) {
+        return Some(std::path::PathBuf::from(env_dir));
+    }
+    let exe_dir = exe_path.and_then(|p| p.parent())?;
+    if exe_dir.as_os_str().is_empty() || is_system_install_dir(exe_dir) {
+        return None;
+    }
+    Some(exe_dir.to_path_buf())
+}
+
+pub fn current_portable_root_dir() -> Option<std::path::PathBuf> {
+    let explicit_dir = portable_dir_from_args(std::env::args())
+        .or_else(|| std::env::var(PORTABLE_DIR_ENV_KEY).ok());
+    let exe_path = std::env::current_exe().ok();
+    resolve_portable_root_dir(explicit_dir.as_deref(), exe_path.as_deref())
+}
+
+pub fn init_portable_config_dir() {
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    {
+        let Some(root_dir) = current_portable_root_dir() else {
+            return;
+        };
+        let config_dir = root_dir.join("config");
+        if ensure_dir_writable(&config_dir) {
+            *hbb_common::config::APP_DIR.write().unwrap() =
+                config_dir.to_string_lossy().into_owned();
+            // Propagate to child processes (--server, --cm, --connect, --tray).
+            std::env::set_var(PORTABLE_DIR_ENV_KEY, &root_dir);
+        }
+    }
+}
+
 pub fn global_init() -> bool {
+    init_lan_app_name();
+    init_portable_config_dir();
     init_sodium();
     #[cfg(all(target_os = "linux", feature = "drm"))]
     crate::platform::linux::dispatch_wayland_display_probe();
@@ -1186,49 +1298,9 @@ fn process_software_update_check_response(bytes: Bytes) -> ResultType<()> {
 // Because the url is always `https://api.rustdesk.com/version/latest`.
 #[tokio::main(flavor = "current_thread")]
 pub async fn do_check_software_update() -> hbb_common::ResultType<()> {
-    let (request, url) =
-        hbb_common::version_check_request(hbb_common::VER_TYPE_RUSTDESK_CLIENT.to_string());
-    let proxy_conf = Config::get_socks();
-    let tls_url = get_url_for_tls(&url, &proxy_conf);
-    let tls_type = get_cached_tls_type(tls_url);
-    let is_tls_not_cached = tls_type.is_none();
-    let tls_type = tls_type.unwrap_or(TlsType::Rustls);
-    let client = create_http_client_async(tls_type, false);
-    let latest_release_response: ResultType<_> = match client.post(&url).json(&request).send().await
-    {
-        Ok(resp) => Ok((tls_type, resp)),
-        Err(err) => {
-            if is_tls_not_cached && err.is_request() {
-                let tls_type = TlsType::NativeTls;
-                let client = create_http_client_async(tls_type, false);
-                match client.post(&url).json(&request).send().await {
-                    Ok(resp) => Ok((tls_type, resp)),
-                    Err(err) => Err(err.into()),
-                }
-            } else {
-                Err(err.into())
-            }
-        }
-    };
-    let response_bytes = match latest_release_response {
-        Ok((used_tls_type, response)) => {
-            upsert_tls_cache(tls_url, used_tls_type, false);
-            let status = response.status();
-            if !status.is_success() {
-                Err(anyhow!(
-                    "Software update check failed with HTTP status: {status}"
-                ))
-            } else {
-                response.bytes().await.map_err(|err| err.into())
-            }
-        }
-        Err(err) => Err(err),
-    };
-    let result = response_bytes.and_then(process_software_update_check_response);
-    if result.is_err() {
-        clear_software_update_url();
-    }
-    result
+    // Keep official auto-update nag disabled for RustDesk LAN builds.
+    clear_software_update_url();
+    Ok(())
 }
 
 #[inline]
@@ -1238,7 +1310,8 @@ pub fn get_app_name() -> String {
 
 #[inline]
 pub fn is_rustdesk() -> bool {
-    hbb_common::config::APP_NAME.read().unwrap().eq("RustDesk")
+    let app = hbb_common::config::APP_NAME.read().unwrap();
+    app.eq("RustDesk") || app.eq(LAN_APP_NAME)
 }
 
 #[inline]
@@ -3654,5 +3727,75 @@ mod tests {
         // `decode_id_pk` is the same blob minus the fingerprint, so the field is invisible to
         // non-WebRTC handshakes.
         assert_eq!(decode_id_pk(&signed, &pk).unwrap(), (id, their_pk));
+    }
+
+    #[test]
+    fn test_portable_config_dir_resolution_and_writability() {
+        use std::path::{Path, PathBuf};
+
+        assert_eq!(
+            portable_dir_from_args([
+                "rustdesk-lan.exe",
+                "--service",
+                "--portable-dir=E:\\My Tools\\rustdesk-lan"
+            ]),
+            Some(r"E:\My Tools\rustdesk-lan".to_owned())
+        );
+        assert_eq!(
+            portable_dir_from_args(["rustdesk-lan.exe", "--portable-dir=\"D:\\USB\""]),
+            Some(r"D:\USB".to_owned())
+        );
+        assert_eq!(
+            portable_dir_from_args(["rustdesk-lan.exe", "--portable-dir=   "]),
+            None
+        );
+        assert_eq!(
+            resolve_portable_root_dir(
+                Some("/mnt/usb/rustdesk-lan"),
+                Some(Path::new("/usr/bin/rustdesk"))
+            ),
+            Some(PathBuf::from("/mnt/usb/rustdesk-lan"))
+        );
+        assert_eq!(
+            resolve_portable_root_dir(
+                None,
+                Some(Path::new("/home/user/tools/rustdesk-lan/rustdesk"))
+            ),
+            Some(PathBuf::from("/home/user/tools/rustdesk-lan"))
+        );
+        assert_eq!(
+            resolve_portable_root_dir(None, Some(Path::new("/usr/bin/rustdesk"))),
+            None
+        );
+        assert!(is_system_install_dir(Path::new(r"C:\Program Files\RustDeskLAN")));
+        assert!(!is_system_install_dir(Path::new(r"C:\Tools\rustdesk-lan")));
+
+        let base = std::env::temp_dir().join(format!(
+            "rustdesk_lan_portable_test_{}",
+            std::process::id()
+        ));
+        let writable_cfg = base.join("writable").join("config");
+        assert!(ensure_dir_writable(&writable_cfg));
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn test_hbb_common_app_dir_overrides_config_and_log_paths() {
+        let prev = hbb_common::config::APP_DIR.read().unwrap().clone();
+        let test_dir = std::env::temp_dir().join(format!(
+            "rustdesk_lan_app_dir_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::create_dir_all(&test_dir);
+        *hbb_common::config::APP_DIR.write().unwrap() = test_dir.to_string_lossy().into_owned();
+
+        let cfg_path = Config::path("RustDeskLAN.toml");
+        let log_path = Config::log_path();
+
+        *hbb_common::config::APP_DIR.write().unwrap() = prev;
+        let _ = std::fs::remove_dir_all(&test_dir);
+
+        assert_eq!(cfg_path, test_dir.join("RustDeskLAN.toml"));
+        assert_eq!(log_path, test_dir.join("log"));
     }
 }
