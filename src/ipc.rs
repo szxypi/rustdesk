@@ -384,6 +384,7 @@ pub enum Data {
     SAS,
     UserSid(Option<u32>),
     OnlineStatus(Option<(i64, bool)>),
+    LanStatus(Option<crate::lan::LanServerStatus>),
     Config((String, Option<String>)),
     Options(Option<HashMap<String, String>>),
     NatType(Option<i32>),
@@ -929,15 +930,20 @@ async fn handle(data: Data, stream: &mut Connection) {
             }
         }
         Data::OnlineStatus(_) => {
-            let x = if !crate::lan::get_direct_server_bind_error().is_empty() {
+            let status = crate::lan::get_local_lan_server_status();
+            let x = if !status.error.is_empty() {
                 -1
-            } else if crate::lan::is_direct_server_running() {
+            } else if status.running {
                 1
             } else {
                 0
             };
             let confirmed = x == 1;
             allow_err!(stream.send(&Data::OnlineStatus(Some((x, confirmed)))).await);
+        }
+        Data::LanStatus(_) => {
+            let status = crate::lan::get_local_lan_server_status();
+            allow_err!(stream.send(&Data::LanStatus(Some(status))).await);
         }
         Data::ConfirmedKey(None) => {
             let out = if Config::get_key_confirmed() {
@@ -1024,12 +1030,7 @@ async fn handle(data: Data, stream: &mut Connection) {
                         None
                     };
                 } else if name == "hide_cm" {
-                    value = if crate::hbbs_http::sync::is_pro() || crate::common::is_custom_client()
-                    {
-                        Some(hbb_common::password_security::hide_cm().to_string())
-                    } else {
-                        None
-                    };
+                    value = None;
                 } else if name == "voice-call-input" {
                     value = crate::audio_service::get_voice_call_input_device();
                 } else if name == "unlock-pin" {
@@ -1212,11 +1213,9 @@ async fn handle(data: Data, stream: &mut Connection) {
             crate::rendezvous_mediator::RendezvousMediator::restart();
         }
         #[cfg(feature = "flutter")]
-        #[cfg(not(any(target_os = "android", target_os = "ios")))]
         Data::SwitchSidesRequest(id) => {
             let uuid = uuid::Uuid::new_v4();
             crate::server::insert_switch_sides_uuid(id, uuid.clone());
-            crate::hbbs_http::sync::register_switch_grant(uuid.to_string());
             allow_err!(
                 stream
                     .send(&Data::SwitchSidesRequest(uuid.to_string()))
@@ -1258,18 +1257,13 @@ async fn handle(data: Data, stream: &mut Connection) {
             allow_err!(
                 stream
                     .send(&Data::HasNoActiveConns(Some(
-                        crate::updater::has_no_active_conns()
+                        crate::Connection::alive_conns().is_empty()
                     )))
                     .await
             );
         }
-        #[cfg(all(
-            feature = "flutter",
-            not(any(target_os = "android", target_os = "ios"))
-        ))]
-        Data::ControllingSessionCount(count) => {
-            crate::updater::update_controlling_session_count(count);
-        }
+        #[cfg(feature = "flutter")]
+        Data::ControllingSessionCount(_count) => {}
         #[cfg(target_os = "linux")]
         Data::TerminalSessionCount(_) => {
             let count = crate::terminal_service::get_terminal_session_count(true);
@@ -2265,6 +2259,37 @@ pub async fn get_socks_ws() -> (Option<config::Socks5Server>, String) {
 
 pub fn get_proxy_status() -> bool {
     Config::get_socks().is_some()
+}
+
+pub async fn get_lan_status_async(ms_timeout: u64) -> Option<crate::lan::LanServerStatus> {
+    let mut c = connect(ms_timeout, "").await.ok()?;
+    c.send(&Data::LanStatus(None)).await.ok()?;
+    match c.next_timeout(ms_timeout).await.ok()? {
+        Some(Data::LanStatus(Some(status))) => Some(status),
+        _ => None,
+    }
+}
+
+pub fn get_lan_status() -> Option<crate::lan::LanServerStatus> {
+    const TIMEOUT_MS: u64 = 250;
+    if tokio::runtime::Handle::try_current().is_ok() {
+        std::thread::spawn(|| {
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .ok()
+                .and_then(|rt| rt.block_on(get_lan_status_async(TIMEOUT_MS)))
+        })
+        .join()
+        .ok()
+        .flatten()
+    } else {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .ok()
+            .and_then(|rt| rt.block_on(get_lan_status_async(TIMEOUT_MS)))
+    }
 }
 #[tokio::main(flavor = "current_thread")]
 pub async fn test_rendezvous_server() -> ResultType<()> {

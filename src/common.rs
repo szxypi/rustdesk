@@ -9,12 +9,10 @@ use std::{
 use serde_json::{json, Map, Value};
 
 use base::{config::keys, message_proto::*};
-#[cfg(not(target_os = "ios"))]
 use hbb_common::whoami;
 use hbb_common::{
     allow_err,
     anyhow::{anyhow, Context},
-    async_recursion::async_recursion,
     bail, base64,
     bytes::Bytes,
     config::{self, use_ws, Config, LocalConfig, CONNECT_TIMEOUT, READ_TIMEOUT, RENDEZVOUS_PORT},
@@ -26,7 +24,6 @@ use hbb_common::{
     socket_client,
     sodiumoxide::crypto::{box_, secretbox, sign},
     timeout,
-    tls::{get_cached_tls_accept_invalid_cert, get_cached_tls_type, upsert_tls_cache, TlsType},
     tokio::{
         self,
         net::UdpSocket,
@@ -35,10 +32,7 @@ use hbb_common::{
     ResultType, Stream,
 };
 
-use crate::{
-    hbbs_http::{create_http_client_async, get_url_for_tls},
-    ui_interface::{get_api_server as ui_get_api_server, get_option, set_option},
-};
+use crate::ui_interface::{get_api_server as ui_get_api_server, get_option, set_option};
 
 #[derive(Debug, Eq, PartialEq)]
 pub enum GrabState {
@@ -52,6 +46,8 @@ pub type NotifyMessageBox = fn(String, String, String, String) -> dyn Future<Out
 
 // the executable name of the portable version
 pub const PORTABLE_APPNAME_RUNTIME_ENV_KEY: &str = "RUSTDESK_APPNAME";
+// directory containing the portable executable (config stored under `<dir>/config`)
+pub const PORTABLE_DIR_ENV_KEY: &str = "RUSTDESK_LAN_PORTABLE_DIR";
 
 pub const PLATFORM_WINDOWS: &str = "Windows";
 pub const PLATFORM_LINUX: &str = "Linux";
@@ -128,7 +124,95 @@ pub fn init_sodium() {
     }
 }
 
+pub const LAN_APP_NAME: &str = "RustDeskLAN";
+
+pub fn init_lan_app_name() {
+    let mut app_name = hbb_common::config::APP_NAME.write().unwrap();
+    if app_name.eq("RustDesk") {
+        *app_name = LAN_APP_NAME.to_owned();
+    }
+}
+
+fn is_system_install_dir(dir: &std::path::Path) -> bool {
+    let raw = dir.to_string_lossy().replace('\\', "/").to_ascii_lowercase();
+    let trimmed = raw.trim_end_matches('/');
+    // Windows system install directories
+    if trimmed.contains("/program files/")
+        || trimmed.ends_with("/program files")
+        || trimmed.contains("/program files (x86)/")
+        || trimmed.ends_with("/program files (x86)")
+        || trimmed.starts_with("c:/windows")
+    {
+        return true;
+    }
+    // Unix system install directories
+    if trimmed == "/usr"
+        || trimmed.starts_with("/usr/")
+        || trimmed == "/bin"
+        || trimmed.starts_with("/bin/")
+        || trimmed == "/sbin"
+        || trimmed.starts_with("/sbin/")
+        || trimmed == "/opt"
+        || trimmed.starts_with("/opt/")
+        || trimmed == "/applications"
+        || trimmed.starts_with("/applications/")
+    {
+        return true;
+    }
+    false
+}
+
+fn ensure_dir_writable(dir: &std::path::Path) -> bool {
+    if std::fs::create_dir_all(dir).is_err() {
+        return false;
+    }
+    let probe = dir.join(format!(".rustdesk_lan_write_probe_{}", std::process::id()));
+    match std::fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .open(&probe)
+    {
+        Ok(_) => {
+            let _ = std::fs::remove_file(&probe);
+            true
+        }
+        Err(_) => false,
+    }
+}
+
+fn resolve_portable_root_dir(
+    env_portable_dir: Option<&str>,
+    exe_path: Option<&std::path::Path>,
+) -> Option<std::path::PathBuf> {
+    if let Some(env_dir) = env_portable_dir.map(str::trim).filter(|s| !s.is_empty()) {
+        return Some(std::path::PathBuf::from(env_dir));
+    }
+    let exe_dir = exe_path.and_then(|p| p.parent())?;
+    if exe_dir.as_os_str().is_empty() || is_system_install_dir(exe_dir) {
+        return None;
+    }
+    Some(exe_dir.to_path_buf())
+}
+
+pub fn init_portable_config_dir() {
+    let env_dir = std::env::var(PORTABLE_DIR_ENV_KEY).ok();
+    let exe_path = std::env::current_exe().ok();
+    let Some(root_dir) = resolve_portable_root_dir(env_dir.as_deref(), exe_path.as_deref()) else {
+        return;
+    };
+    let config_dir = root_dir.join("config");
+    if ensure_dir_writable(&config_dir) {
+        *hbb_common::config::APP_DIR.write().unwrap() =
+            config_dir.to_string_lossy().into_owned();
+        // Propagate to child processes (--server, --cm, --connect, --tray).
+        std::env::set_var(PORTABLE_DIR_ENV_KEY, &root_dir);
+    }
+}
+
 pub fn global_init() -> bool {
+    init_lan_app_name();
+    init_portable_config_dir();
     init_sodium();
     #[cfg(all(target_os = "linux", feature = "drm"))]
     crate::platform::linux::dispatch_wayland_display_probe();
@@ -803,16 +887,7 @@ async fn test_nat_type_() -> ResultType<bool> {
 }
 
 pub async fn get_rendezvous_server(ms_timeout: u64) -> (String, Vec<String>, bool) {
-    #[cfg(any(target_os = "android", target_os = "ios"))]
-    let (mut a, mut b) = get_rendezvous_server_(ms_timeout);
-    #[cfg(not(any(target_os = "android", target_os = "ios")))]
     let (mut a, mut b) = get_rendezvous_server_(ms_timeout).await;
-    #[cfg(windows)]
-    if let Ok(lic) = crate::platform::get_license_from_exe_name() {
-        if !lic.host.is_empty() {
-            a = lic.host;
-        }
-    }
     let mut b: Vec<String> = b
         .drain(..)
         .map(|x| socket_client::check_port(x, config::RENDEZVOUS_PORT))
@@ -1197,52 +1272,9 @@ fn process_software_update_check_response(bytes: Bytes) -> ResultType<()> {
 }
 
 // No need to check `danger_accept_invalid_cert` for now.
-// Because the url is always `https://api.rustdesk.com/version/latest`.
 #[tokio::main(flavor = "current_thread")]
 pub async fn do_check_software_update() -> hbb_common::ResultType<()> {
-    let (request, url) =
-        hbb_common::version_check_request(hbb_common::VER_TYPE_RUSTDESK_CLIENT.to_string());
-    let proxy_conf = Config::get_socks();
-    let tls_url = get_url_for_tls(&url, &proxy_conf);
-    let tls_type = get_cached_tls_type(tls_url);
-    let is_tls_not_cached = tls_type.is_none();
-    let tls_type = tls_type.unwrap_or(TlsType::Rustls);
-    let client = create_http_client_async(tls_type, false);
-    let latest_release_response: ResultType<_> = match client.post(&url).json(&request).send().await
-    {
-        Ok(resp) => Ok((tls_type, resp)),
-        Err(err) => {
-            if is_tls_not_cached && err.is_request() {
-                let tls_type = TlsType::NativeTls;
-                let client = create_http_client_async(tls_type, false);
-                match client.post(&url).json(&request).send().await {
-                    Ok(resp) => Ok((tls_type, resp)),
-                    Err(err) => Err(err.into()),
-                }
-            } else {
-                Err(err.into())
-            }
-        }
-    };
-    let response_bytes = match latest_release_response {
-        Ok((used_tls_type, response)) => {
-            upsert_tls_cache(tls_url, used_tls_type, false);
-            let status = response.status();
-            if !status.is_success() {
-                Err(anyhow!(
-                    "Software update check failed with HTTP status: {status}"
-                ))
-            } else {
-                response.bytes().await.map_err(|err| err.into())
-            }
-        }
-        Err(err) => Err(err),
-    };
-    let result = response_bytes.and_then(process_software_update_check_response);
-    if result.is_err() {
-        clear_software_update_url();
-    }
-    result
+    Ok(())
 }
 
 #[inline]
@@ -1252,7 +1284,8 @@ pub fn get_app_name() -> String {
 
 #[inline]
 pub fn is_rustdesk() -> bool {
-    hbb_common::config::APP_NAME.read().unwrap().eq("RustDesk")
+    let name = hbb_common::config::APP_NAME.read().unwrap();
+    name.eq("RustDesk") || name.eq(LAN_APP_NAME)
 }
 
 #[inline]
@@ -1274,12 +1307,6 @@ pub fn is_setup(name: &str) -> bool {
 }
 
 pub fn get_custom_rendezvous_server(custom: String) -> String {
-    #[cfg(windows)]
-    if let Ok(lic) = crate::platform::windows::get_license_from_exe_name() {
-        if !lic.host.is_empty() {
-            return lic.host.clone();
-        }
-    }
     if !custom.is_empty() {
         return custom;
     }
@@ -1308,12 +1335,6 @@ pub fn get_api_server(api: String, custom: String) -> String {
 }
 
 fn get_api_server_(api: String, custom: String) -> String {
-    #[cfg(windows)]
-    if let Ok(lic) = crate::platform::windows::get_license_from_exe_name() {
-        if !lic.api.is_empty() {
-            return lic.api.clone();
-        }
-    }
     if !api.is_empty() {
         return api.to_owned();
     }
@@ -1623,248 +1644,16 @@ fn parse_json_header_entries(header: &str) -> ResultType<Vec<HeaderEntry>> {
     }
 }
 
-/// Returns (status_code, body_text). Separating status so the wrapper can decide on fallback.
-async fn post_request_http(url: &str, body: &str, header: &str) -> ResultType<(u16, String)> {
-    let proxy_conf = Config::get_socks();
-    let tls_url = get_url_for_tls(url, &proxy_conf);
-    let tls_type = get_cached_tls_type(tls_url);
-    let danger_accept_invalid_cert = get_cached_tls_accept_invalid_cert(tls_url);
-    let response = post_request_(
-        url,
-        tls_url,
-        body.to_owned(),
-        header,
-        tls_type,
-        danger_accept_invalid_cert,
-        danger_accept_invalid_cert,
-    )
-    .await?;
-    let status = response.status().as_u16();
-    let text = response.text().await?;
-    Ok((status, text))
+pub async fn post_request(_url: String, _body: String, _header: &str) -> ResultType<String> {
+    bail!("Outbound HTTP is disabled in LAN-only mode")
 }
 
-/// Try `http_fn` first; on connection failure or 5xx, fall back to `tcp_fn`
-/// if the URL is eligible. 4xx responses are returned as-is.
-async fn with_tcp_proxy_fallback<HttpFut, TcpFut>(
-    url: &str,
-    method: &str,
-    http_fn: HttpFut,
-    tcp_fn: TcpFut,
-) -> ResultType<String>
-where
-    HttpFut: Future<Output = ResultType<(u16, String)>>,
-    TcpFut: Future<Output = ResultType<String>>,
-{
-    if should_use_raw_tcp_for_api(url) {
-        return tcp_fn.await;
-    }
-
-    let http_result = http_fn.await;
-    let should_fallback = match &http_result {
-        Err(_) => true,
-        Ok((status, _)) => *status >= 500,
-    };
-
-    if should_fallback && can_fallback_to_raw_tcp(url) {
-        api_log!(
-            warn,
-            url,
-            API_LOG_INTERVAL,
-            "HTTP {} to {} failed or 5xx (result: {:?}), trying TCP proxy fallback",
-            method,
-            tcp_proxy_log_target(url),
-            http_result
-                .as_ref()
-                .map(|(s, _)| *s)
-                .map_err(|e| e.to_string()),
-        );
-        match tcp_fn.await {
-            Ok(resp) => return Ok(resp),
-            Err(tcp_err) => {
-                api_log!(
-                    warn,
-                    url,
-                    API_LOG_INTERVAL,
-                    "TCP proxy fallback also failed: {:?}",
-                    tcp_err
-                );
-            }
-        }
-    }
-
-    http_result.map(|(_status, text)| text)
-}
-
-/// POST request with raw TCP proxy support.
-/// - If `USE_RAW_TCP_FOR_API` is "Y" and WS is off, goes directly through TCP proxy.
-/// - Otherwise tries HTTP first; on connection failure or 5xx status,
-///   falls back to TCP proxy if WS is off.
-/// - 4xx responses are returned as-is (server is reachable, business logic error).
-/// - If fallback also fails, returns the original HTTP result (text or error).
-pub async fn post_request(url: String, body: String, header: &str) -> ResultType<String> {
-    with_tcp_proxy_fallback(
-        &url,
-        "POST",
-        post_request_http(&url, &body, header),
-        post_request_via_tcp_proxy(&url, &body, header),
-    )
-    .await
-}
-
-/// POST request via TCP proxy, preserving the HTTP status code.
-async fn post_request_via_tcp_proxy_status(
-    url: &str,
-    body: &str,
-    header: &str,
-) -> ResultType<(u16, String)> {
-    let headers = parse_simple_header(header);
-    let resp = tcp_proxy_request("POST", url, body.as_bytes(), headers).await?;
-    if !resp.error.is_empty() {
-        bail!("TCP proxy error: {}", resp.error);
-    }
-    Ok((
-        resp.status as u16,
-        String::from_utf8_lossy(&resp.body).to_string(),
-    ))
-}
-
-/// Like `post_request`, but returns the HTTP status code so callers can tell
-/// a server-side failure from success. Same fallback rules: on connection
-/// failure or 5xx, retry once through the raw TCP proxy when eligible.
 pub async fn post_request_with_status(
-    url: String,
-    body: String,
-    header: &str,
+    _url: String,
+    _body: String,
+    _header: &str,
 ) -> ResultType<(u16, String)> {
-    if should_use_raw_tcp_for_api(&url) {
-        return post_request_via_tcp_proxy_status(&url, &body, header).await;
-    }
-    let http_result = post_request_http(&url, &body, header).await;
-    let should_fallback = match &http_result {
-        Err(_) => true,
-        Ok((status, _)) => *status >= 500,
-    };
-    if should_fallback && can_fallback_to_raw_tcp(&url) {
-        api_log!(
-            warn,
-            &url,
-            API_LOG_INTERVAL,
-            "HTTP POST to {} failed or 5xx (result: {:?}), trying TCP proxy fallback",
-            tcp_proxy_log_target(&url),
-            http_result
-                .as_ref()
-                .map(|(s, _)| *s)
-                .map_err(|e| e.to_string()),
-        );
-        match post_request_via_tcp_proxy_status(&url, &body, header).await {
-            Ok(resp) => return Ok(resp),
-            Err(tcp_err) => {
-                api_log!(
-                    warn,
-                    &url,
-                    API_LOG_INTERVAL,
-                    "TCP proxy fallback also failed: {:?}",
-                    tcp_err
-                );
-            }
-        }
-    }
-    http_result
-}
-
-#[async_recursion]
-async fn post_request_(
-    url: &str,
-    tls_url: &str,
-    body: String,
-    header: &str,
-    tls_type: Option<TlsType>,
-    danger_accept_invalid_cert: Option<bool>,
-    original_danger_accept_invalid_cert: Option<bool>,
-) -> ResultType<reqwest::Response> {
-    let mut req = create_http_client_async(
-        tls_type.unwrap_or(TlsType::Rustls),
-        danger_accept_invalid_cert.unwrap_or(false),
-    )
-    .post(url);
-    if !header.is_empty() {
-        let tmp: Vec<&str> = header.split(": ").collect();
-        if tmp.len() == 2 {
-            req = req.header(tmp[0], tmp[1]);
-        }
-    }
-    req = req.header("Content-Type", "application/json");
-    let to = std::time::Duration::from_secs(12);
-    if tls_type.is_some() && danger_accept_invalid_cert.is_some() {
-        // This branch is used to reduce a `clone()` when both `tls_type` and
-        // `danger_accept_invalid_cert` are cached.
-        match req.body(body.clone()).timeout(to).send().await {
-            Ok(resp) => {
-                upsert_tls_cache(
-                    tls_url,
-                    tls_type.unwrap_or(TlsType::Rustls),
-                    danger_accept_invalid_cert.unwrap_or(false),
-                );
-                Ok(resp)
-            }
-            Err(e) => Err(anyhow!("{:?}", e)),
-        }
-    } else {
-        match req.body(body.clone()).timeout(to).send().await {
-            Ok(resp) => {
-                upsert_tls_cache(
-                    tls_url,
-                    tls_type.unwrap_or(TlsType::Rustls),
-                    danger_accept_invalid_cert.unwrap_or(false),
-                );
-                Ok(resp)
-            }
-            Err(e) => {
-                if (tls_type.is_none() || danger_accept_invalid_cert.is_none()) && e.is_request() {
-                    if danger_accept_invalid_cert.is_none() {
-                        api_log!(
-                            warn,
-                            url,
-                            API_LOG_INTERVAL,
-                            "HTTP request failed: {:?}, try again, danger accept invalid cert",
-                            e
-                        );
-                        post_request_(
-                            url,
-                            tls_url,
-                            body,
-                            header,
-                            tls_type,
-                            Some(true),
-                            original_danger_accept_invalid_cert,
-                        )
-                        .await
-                    } else {
-                        api_log!(
-                            warn,
-                            url,
-                            API_LOG_INTERVAL,
-                            "HTTP request failed: {:?}, try again with native-tls",
-                            e
-                        );
-                        post_request_(
-                            url,
-                            tls_url,
-                            body,
-                            header,
-                            Some(TlsType::NativeTls),
-                            original_danger_accept_invalid_cert,
-                            original_danger_accept_invalid_cert,
-                        )
-                        .await
-                    }
-                } else {
-                    Err(anyhow!("{:?}", e))
-                }
-            }
-        }
-    }
+    bail!("Outbound HTTP is disabled in LAN-only mode")
 }
 
 #[tokio::main(flavor = "current_thread")]
@@ -1872,184 +1661,14 @@ pub async fn post_request_sync(url: String, body: String, header: &str) -> Resul
     post_request(url, body, header).await
 }
 
-#[async_recursion]
-async fn get_http_response_async(
-    url: &str,
-    tls_url: &str,
-    method: &str,
-    body: Option<String>,
-    header: &str,
-    tls_type: Option<TlsType>,
-    danger_accept_invalid_cert: Option<bool>,
-    original_danger_accept_invalid_cert: Option<bool>,
-) -> ResultType<reqwest::Response> {
-    let http_client = create_http_client_async(
-        tls_type.unwrap_or(TlsType::Rustls),
-        danger_accept_invalid_cert.unwrap_or(false),
-    );
-    let normalized_method = method.to_ascii_lowercase();
-    let mut http_client = match normalized_method.as_str() {
-        "get" => http_client.get(url),
-        "post" => http_client.post(url),
-        "put" => http_client.put(url),
-        "delete" => http_client.delete(url),
-        _ => return Err(anyhow!("The HTTP request method is not supported!")),
-    };
-    for entry in parse_json_header_entries(header)? {
-        http_client = http_client.header(entry.name, entry.value);
-    }
-
-    if tls_type.is_some() && danger_accept_invalid_cert.is_some() {
-        if let Some(b) = body {
-            http_client = http_client.body(b);
-        }
-        match http_client
-            .timeout(std::time::Duration::from_secs(12))
-            .send()
-            .await
-        {
-            Ok(resp) => {
-                upsert_tls_cache(
-                    tls_url,
-                    tls_type.unwrap_or(TlsType::Rustls),
-                    danger_accept_invalid_cert.unwrap_or(false),
-                );
-                Ok(resp)
-            }
-            Err(e) => Err(anyhow!("{:?}", e)),
-        }
-    } else {
-        if let Some(b) = body.clone() {
-            http_client = http_client.body(b);
-        }
-
-        match http_client
-            .timeout(std::time::Duration::from_secs(12))
-            .send()
-            .await
-        {
-            Ok(resp) => {
-                upsert_tls_cache(
-                    tls_url,
-                    tls_type.unwrap_or(TlsType::Rustls),
-                    danger_accept_invalid_cert.unwrap_or(false),
-                );
-                Ok(resp)
-            }
-            Err(e) => {
-                if (tls_type.is_none() || danger_accept_invalid_cert.is_none()) && e.is_request() {
-                    if danger_accept_invalid_cert.is_none() {
-                        log::warn!(
-                            "HTTP request failed: {:?}, try again, danger accept invalid cert",
-                            e
-                        );
-                        get_http_response_async(
-                            url,
-                            tls_url,
-                            method,
-                            body,
-                            header,
-                            tls_type,
-                            Some(true),
-                            original_danger_accept_invalid_cert,
-                        )
-                        .await
-                    } else {
-                        log::warn!("HTTP request failed: {:?}, try again with native-tls", e);
-                        get_http_response_async(
-                            url,
-                            tls_url,
-                            method,
-                            body,
-                            header,
-                            Some(TlsType::NativeTls),
-                            original_danger_accept_invalid_cert,
-                            original_danger_accept_invalid_cert,
-                        )
-                        .await
-                    }
-                } else {
-                    Err(anyhow!("{:?}", e))
-                }
-            }
-        }
-    }
-}
-
-/// Returns (status_code, json_string) so the caller can inspect the status
-/// without re-parsing the serialized JSON.
-async fn http_request_http(
-    url: &str,
-    method: &str,
-    body: Option<String>,
-    header: &str,
-) -> ResultType<(u16, String)> {
-    let proxy_conf = Config::get_socks();
-    let tls_url = get_url_for_tls(url, &proxy_conf);
-    let tls_type = get_cached_tls_type(tls_url);
-    let danger_accept_invalid_cert = get_cached_tls_accept_invalid_cert(tls_url);
-    let response = get_http_response_async(
-        url,
-        tls_url,
-        method,
-        body,
-        header,
-        tls_type,
-        danger_accept_invalid_cert,
-        danger_accept_invalid_cert,
-    )
-    .await?;
-    // Serialize response headers
-    let mut response_headers = Map::new();
-    for (key, value) in response.headers() {
-        response_headers.insert(key.to_string(), json!(value.to_str().unwrap_or("")));
-    }
-
-    let status_code = response.status().as_u16();
-    let response_body = response.text().await?;
-
-    // Construct the JSON object
-    let mut result = Map::new();
-    result.insert("status_code".to_string(), json!(status_code));
-    result.insert("headers".to_string(), Value::Object(response_headers));
-    result.insert("body".to_string(), json!(response_body));
-
-    // Convert map to JSON string
-    let json_str = serde_json::to_string(&result)
-        .map_err(|e| anyhow!("Failed to serialize response: {}", e))?;
-    Ok((status_code, json_str))
-}
-
-/// HTTP request with raw TCP proxy support.
 #[tokio::main(flavor = "current_thread")]
 pub async fn http_request_sync(
-    url: String,
-    method: String,
-    body: Option<String>,
-    header: String,
+    _url: String,
+    _method: String,
+    _body: Option<String>,
+    _header: String,
 ) -> ResultType<String> {
-    with_tcp_proxy_fallback(
-        &url,
-        &method,
-        http_request_http(&url, &method, body.clone(), &header),
-        http_request_via_tcp_proxy(&url, &method, body.as_deref(), &header),
-    )
-    .await
-}
-
-/// General HTTP request via TCP proxy. Header is a JSON string (used by http_request_sync).
-/// Returns a JSON string with status_code, headers, body (same format as http_request_sync).
-async fn http_request_via_tcp_proxy(
-    url: &str,
-    method: &str,
-    body: Option<&str>,
-    header: &str,
-) -> ResultType<String> {
-    let headers = parse_json_header_entries(header)?;
-    let body_bytes = body.unwrap_or("").as_bytes();
-
-    let resp = tcp_proxy_request(method, url, body_bytes, headers).await?;
-    http_proxy_response_to_json(resp)
+    bail!("Outbound HTTP is disabled in LAN-only mode")
 }
 
 #[inline]
@@ -2179,15 +1798,6 @@ pub fn decode64<T: AsRef<[u8]>>(input: T) -> Result<Vec<u8>, base64::DecodeError
 }
 
 pub async fn get_key(sync: bool) -> String {
-    #[cfg(windows)]
-    if let Ok(lic) = crate::platform::windows::get_license_from_exe_name() {
-        if !lic.key.is_empty() {
-            return lic.key;
-        }
-    }
-    #[cfg(target_os = "ios")]
-    let mut key = Config::get_option("key");
-    #[cfg(not(target_os = "ios"))]
     let mut key = if sync {
         Config::get_option("key")
     } else {
@@ -2730,7 +2340,7 @@ pub fn get_builtin_option(key: &str) -> String {
 
 #[inline]
 pub fn is_custom_client() -> bool {
-    get_app_name() != "RustDesk"
+    !is_rustdesk()
 }
 
 pub fn verify_login(_raw: &str, _id: &str) -> bool {
@@ -2776,28 +2386,8 @@ pub fn get_kcp_cc_enabled() -> bool {
     config::option2bool(k, &Config::get_option(k))
 }
 
-// this crate https://github.com/yoshd/stun-client supports nat type
-async fn stun_ipv6_test(stun_server: String) -> ResultType<(SocketAddr, String)> {
-    use stunclient::StunClient;
-    let local_addr = SocketAddr::from(([0u16; 8], 0)); // [::]:0
-    let socket = UdpSocket::bind(&local_addr).await?;
-    // Resolve via tokio so DNS never blocks the async runtime worker.
-    let Some(stun_addr) = tokio::net::lookup_host(&stun_server)
-        .await?
-        .find(|x| x.is_ipv6())
-    else {
-        bail!(
-            "Failed to resolve STUN ipv6 server address: {}",
-            stun_server
-        );
-    };
-    let client = StunClient::new(stun_addr);
-    let addr = client.query_external_address_async(&socket).await?;
-    Ok(if addr.ip().is_ipv6() {
-        (addr, stun_server)
-    } else {
-        bail!("STUN server returned non-IPv6 address: {}", addr)
-    })
+async fn stun_ipv6_test(_stun_server: String) -> ResultType<(SocketAddr, String)> {
+    bail!("External STUN probe is disabled in LAN-only mode")
 }
 
 /// A global address to ask the kernel for a route to; libwebrtc's QueryDefaultLocalAddress asks
@@ -3668,5 +3258,83 @@ mod tests {
         // `decode_id_pk` is the same blob minus the fingerprint, so the field is invisible to
         // non-WebRTC handshakes.
         assert_eq!(decode_id_pk(&signed, &pk).unwrap(), (id, their_pk));
+    }
+
+    #[test]
+    fn test_portable_config_dir_resolution_and_writability() {
+        use std::path::{Path, PathBuf};
+
+        // Explicit env var wins over executable path (e.g. Windows self-extracting USB exe).
+        assert_eq!(
+            resolve_portable_root_dir(
+                Some("/mnt/usb/rustdesk-lan"),
+                Some(Path::new("/usr/bin/rustdesk"))
+            ),
+            Some(PathBuf::from("/mnt/usb/rustdesk-lan"))
+        );
+
+        // Executable-adjacent portable folder works outside system install paths.
+        assert_eq!(
+            resolve_portable_root_dir(None, Some(Path::new("/home/user/tools/rustdesk-lan/rustdesk"))),
+            Some(PathBuf::from("/home/user/tools/rustdesk-lan"))
+        );
+        #[cfg(windows)]
+        assert_eq!(
+            resolve_portable_root_dir(None, Some(Path::new(r"E:\Tools\rustdesk-lan\rustdesk-lan.exe"))),
+            Some(PathBuf::from(r"E:\Tools\rustdesk-lan"))
+        );
+
+        // System install directories do not trigger portable config override.
+        assert_eq!(
+            resolve_portable_root_dir(None, Some(Path::new("/usr/bin/rustdesk"))),
+            None
+        );
+        assert_eq!(
+            resolve_portable_root_dir(None, Some(Path::new("/opt/rustdesk/rustdesk"))),
+            None
+        );
+        assert!(is_system_install_dir(Path::new(r"C:\Program Files\RustDeskLAN")));
+        assert!(is_system_install_dir(Path::new(r"C:\Program Files (x86)\RustDesk")));
+        assert!(!is_system_install_dir(Path::new(r"C:\Tools\rustdesk-lan")));
+
+        // Writability check succeeds on temp dir and fails cleanly on read-only dir.
+        let base = std::env::temp_dir().join(format!(
+            "rustdesk_lan_portable_test_{}",
+            std::process::id()
+        ));
+        let writable_cfg = base.join("writable").join("config");
+        assert!(ensure_dir_writable(&writable_cfg));
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let ro_parent = base.join("readonly");
+            std::fs::create_dir_all(&ro_parent).unwrap();
+            std::fs::set_permissions(&ro_parent, std::fs::Permissions::from_mode(0o555)).unwrap();
+            let ro_cfg = ro_parent.join("config");
+            assert!(!ensure_dir_writable(&ro_cfg));
+            let _ = std::fs::set_permissions(&ro_parent, std::fs::Permissions::from_mode(0o755));
+        }
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn test_hbb_common_app_dir_overrides_config_and_log_paths() {
+        let prev = hbb_common::config::APP_DIR.read().unwrap().clone();
+        let test_dir = std::env::temp_dir().join(format!(
+            "rustdesk_lan_app_dir_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::create_dir_all(&test_dir);
+        *hbb_common::config::APP_DIR.write().unwrap() = test_dir.to_string_lossy().into_owned();
+
+        let cfg_path = Config::path("RustDeskLAN.toml");
+        let log_path = Config::log_path();
+
+        *hbb_common::config::APP_DIR.write().unwrap() = prev;
+        let _ = std::fs::remove_dir_all(&test_dir);
+
+        assert_eq!(cfg_path, test_dir.join("RustDeskLAN.toml"));
+        assert_eq!(log_path, test_dir.join("log"));
     }
 }

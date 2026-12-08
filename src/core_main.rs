@@ -28,20 +28,11 @@ pub enum CoreMainAction {
     ExitFailure(hbb_common::anyhow::Error),
 }
 
-#[cfg(target_os = "macos")]
-fn finish_macos_update(result: hbb_common::ResultType<()>) -> Option<CoreMainAction> {
-    match result {
-        Ok(()) => None,
-        Err(err) => Some(CoreMainAction::ExitFailure(err)),
-    }
-}
-
 /// shared by flutter and sciter main function
 ///
 /// [Note]
 /// If it returns [`None`], then the process will terminate, and flutter gui will not be started.
 /// If it returns [`Some`], the action determines whether to start the UI or report failure.
-#[cfg(not(any(target_os = "android", target_os = "ios")))]
 pub fn core_main() -> Option<CoreMainAction> {
     // Before global_init: with drm its is_x11() can read Config (allow-drm-capture), and Config
     // loads from a path named after the custom client's app name. global_init's first two steps
@@ -49,6 +40,8 @@ pub fn core_main() -> Option<CoreMainAction> {
     // must not get past its dispatch. global_init repeats both.
     #[cfg(all(target_os = "linux", feature = "drm"))]
     {
+        crate::common::init_lan_app_name();
+        crate::common::init_portable_config_dir();
         crate::common::init_sodium();
         crate::platform::linux::dispatch_wayland_display_probe();
         crate::load_custom_client();
@@ -366,7 +359,8 @@ pub fn core_main() -> Option<CoreMainAction> {
         #[cfg(target_os = "macos")]
         {
             if args[0] == "--update" {
-                return finish_macos_update(crate::manual_update::execute_macos_update(&args));
+                println!("Auto/manual update is disabled in LAN-only mode.");
+                return None;
             }
         }
         if args[0] == "--remove" {

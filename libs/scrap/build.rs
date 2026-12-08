@@ -204,10 +204,8 @@ fn ffmpeg() {
             v.push("z");
         }
         v
-    } else if target_os == "macos" || target_os == "ios" {
+    } else if target_os == "macos" {
         ["c++", "m"].to_vec()
-    } else if target_os == "android" {
-        ["z", "m", "android", "atomic"].to_vec()
     } else {
         panic!("unsupported os");
     };
@@ -216,7 +214,7 @@ fn ffmpeg() {
         .map(|lib| println!("cargo:rustc-link-lib={}", lib))
         .count();
 
-    if target_os == "macos" || target_os == "ios" {
+    if target_os == "macos" {
         println!("cargo:rustc-link-lib=framework=CoreFoundation");
         println!("cargo:rustc-link-lib=framework=CoreVideo");
         println!("cargo:rustc-link-lib=framework=CoreMedia");
@@ -231,7 +229,7 @@ fn main() {
     println!("cargo:rustc-check-cfg=cfg(dxgi,quartz,x11)");
 
     // there is problem with cfg(target_os) in build.rs, so use our workaround
-    let target_os = std::env::var("CARGO_CFG_TARGET_OS").unwrap();
+    let _target_os = std::env::var("CARGO_CFG_TARGET_OS").unwrap();
 
     // note: all link symbol names in x86 (32-bit) are prefixed wth "_".
     // run "rustup show" to show current default toolchain, if it is stable-x86-pc-windows-msvc,
@@ -250,11 +248,7 @@ fn main() {
     gen_vcpkg_package("libyuv", "yuv_ffi.h", "yuv_ffi.rs", ".*");
     // ffmpeg();
 
-    if target_os == "ios" {
-        // nothing
-    } else if target_os == "android" {
-        println!("cargo:rustc-cfg=android");
-    } else if cfg!(windows) {
+    if cfg!(windows) {
         // The first choice is Windows because DXGI is amazing.
         println!("cargo:rustc-cfg=dxgi");
     } else if cfg!(target_os = "macos") {

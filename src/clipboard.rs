@@ -869,56 +869,9 @@ mod rgba_tests {
     }
 }
 
-#[cfg(target_os = "android")]
-pub fn handle_msg_clipboard(mut cb: Clipboard) {
-    use hbb_common::protobuf::Message;
-
-    if cb.compress {
-        cb.content = bytes::Bytes::from(hbb_common::compress::decompress(&cb.content));
-    }
-    let multi_clips = MultiClipboards {
-        clipboards: vec![cb],
-        ..Default::default()
-    };
-    if let Ok(bytes) = multi_clips.write_to_bytes() {
-        let _ = scrap::android::ffi::call_clipboard_manager_update_clipboard(&bytes);
-    }
-}
-
-#[cfg(target_os = "android")]
-pub fn handle_msg_multi_clipboards(mut mcb: MultiClipboards) {
-    use hbb_common::protobuf::Message;
-
-    for cb in mcb.clipboards.iter_mut() {
-        if cb.compress {
-            cb.content = bytes::Bytes::from(hbb_common::compress::decompress(&cb.content));
-        }
-    }
-    if let Ok(bytes) = mcb.write_to_bytes() {
-        let _ = scrap::android::ffi::call_clipboard_manager_update_clipboard(&bytes);
-    }
-}
-
-#[cfg(target_os = "android")]
-pub fn get_clipboards_msg(client: bool) -> Option<Message> {
-    let mut clipboards = scrap::android::ffi::get_clipboards(client)?;
-    let mut msg = Message::new();
-    for c in &mut clipboards.clipboards {
-        let compressed = hbb_common::compress::compress(&c.content);
-        let compress = compressed.len() < c.content.len();
-        if compress {
-            c.content = compressed.into();
-        }
-        c.compress = compress;
-    }
-    msg.set_multi_clipboards(clipboards);
-    Some(msg)
-}
-
 // We need this mod to notify multiple subscribers when the clipboard changes.
 // Because only one clipboard master(listener) can trigger the clipboard change event multiple listeners are created on Linux(x11).
 // https://github.com/rustdesk-org/clipboard-master/blob/4fb62e5b62fb6350d82b571ec7ba94b3cd466695/src/master/x11.rs#L226
-#[cfg(not(target_os = "android"))]
 pub mod clipboard_listener {
     use clipboard_master::{CallbackResult, ClipboardHandler, Master, Shutdown};
     #[cfg(target_os = "linux")]

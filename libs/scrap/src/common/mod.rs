@@ -30,10 +30,7 @@ cfg_if! {
     } else if #[cfg(dxgi)] {
         mod dxgi;
         pub use self::dxgi::*;
-    } else if #[cfg(target_os = "android")] {
-        mod android;
-        pub use self::android::*;
-    }else {
+    } else {
         //TODO: Fallback implementation.
     }
 }
@@ -42,8 +39,6 @@ pub mod codec;
 pub mod convert;
 #[cfg(feature = "hwcodec")]
 pub mod hwcodec;
-#[cfg(feature = "mediacodec")]
-pub mod mediacodec;
 pub mod vpxcodec;
 #[cfg(feature = "vram")]
 pub mod vram;
@@ -52,7 +47,6 @@ pub const STRIDE_ALIGN: usize = 64; // commonly used in libvpx vpx_img_alloc cal
 pub const HW_STRIDE_ALIGN: usize = 0; // recommended by av_frame_get_buffer
 
 pub mod aom;
-#[cfg(not(any(target_os = "ios")))]
 pub mod camera;
 pub mod record;
 mod vpx;
@@ -129,8 +123,6 @@ pub fn would_block_if_equal(old: &mut Vec<u8>, b: &[u8]) -> std::io::Result<()> 
 }
 
 pub trait TraitCapturer {
-    // We doesn't support
-    #[cfg(not(any(target_os = "ios")))]
     fn frame<'a>(&'a mut self, timeout: std::time::Duration) -> std::io::Result<Frame<'a>>;
 
     #[cfg(windows)]
@@ -174,13 +166,11 @@ pub trait TraitPixelBuffer {
     fn pixfmt(&self) -> Pixfmt;
 }
 
-#[cfg(not(any(target_os = "ios")))]
 pub enum Frame<'a> {
     PixelBuffer(PixelBuffer<'a>),
     Texture((*mut c_void, usize)),
 }
 
-#[cfg(not(any(target_os = "ios")))]
 impl Frame<'_> {
     pub fn valid<'a>(&'a self) -> bool {
         match self {
@@ -538,14 +528,4 @@ pub trait GoogleImage {
             (y, u, v)
         }
     }
-}
-
-#[cfg(target_os = "android")]
-pub fn screen_size() -> (u16, u16, u16) {
-    SCREEN_SIZE.lock().unwrap().clone()
-}
-
-#[cfg(target_os = "android")]
-pub fn is_start() -> Option<bool> {
-    android::is_start()
 }

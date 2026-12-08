@@ -519,7 +519,7 @@ fn repeats_leave_normal_failure_tracking_and_switching_intact() {
         1,
         1,
     );
-    let normal_limit = if cfg!(target_os = "android") { 9 } else { 3 };
+    let normal_limit = 3;
     let mut outcomes = vec![Error, Error, Frame];
     outcomes.extend(vec![Error; normal_limit - 1]);
     let (mut encoder, state) = encoder(&outcomes);

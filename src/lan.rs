@@ -1,4 +1,3 @@
-#[cfg(not(target_os = "ios"))]
 use hbb_common::whoami;
 use hbb_common::{
     allow_err,
@@ -14,13 +13,14 @@ use hbb_common::{
     },
     ResultType,
 };
+use serde_derive::{Deserialize, Serialize};
 use socket2::{Domain, Protocol, SockAddr, SockRef, Socket, TcpKeepalive, Type};
 
 use std::{
     collections::{HashMap, HashSet},
     net::{IpAddr, Ipv4Addr, SocketAddr, ToSocketAddrs, UdpSocket},
     sync::{
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU16, Ordering},
         RwLock,
     },
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
@@ -30,6 +30,9 @@ type Message = RendezvousMessage;
 
 /// Default LAN direct TCP listen/connect port (`RENDEZVOUS_PORT + 2 = 21118`).
 pub const DEFAULT_DIRECT_PORT: u16 = (RENDEZVOUS_PORT + 2) as u16;
+
+/// Candidate fallback ports tried automatically when default port `21118` is occupied.
+pub const FALLBACK_DIRECT_PORTS: &[u16] = &[21118, 21128, 21138, 21148, 21158, 21168];
 
 /// Target send/receive socket buffer size for high-throughput 2K/4K LAN streams.
 pub const LAN_TCP_SOCK_BUF_BYTES: usize = 4 * 1024 * 1024;
@@ -41,12 +44,26 @@ pub const LAN_CONNECT_TIMEOUT_MS: u64 = 5_000;
 /// Maximum idle wait after last UDP discovery reply (milliseconds).
 const DISCOVERY_IDLE_TIMEOUT_MS: u128 = 2_000;
 
+/// Short TTL for cached IPC LAN status queries in separate UI processes.
+const IPC_LAN_STATUS_CACHE_MS: u128 = 500;
+
 static DIRECT_SERVER_RUNNING: AtomicBool = AtomicBool::new(false);
+static ACTIVE_DIRECT_PORT: AtomicU16 = AtomicU16::new(0);
 
 lazy_static! {
     static ref DIRECT_SERVER_BIND_ERROR: RwLock<String> = RwLock::new(String::new());
     static ref PEER_RUNTIME_META: RwLock<HashMap<String, PeerRuntimeMeta>> =
         RwLock::new(HashMap::new());
+    static ref CACHED_IPC_LAN_STATUS: RwLock<Option<(Instant, LanServerStatus)>> =
+        RwLock::new(None);
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LanServerStatus {
+    pub running: bool,
+    pub port: u16,
+    pub configured_port: u16,
+    pub error: String,
 }
 
 #[derive(Debug, Clone)]
@@ -75,6 +92,15 @@ pub(crate) struct DirectLanTarget {
     pub port: u16,
 }
 
+#[derive(Debug, Clone)]
+struct LanInterfaceCandidate {
+    ip: Ipv4Addr,
+    name: String,
+    friendly_name: Option<String>,
+    description: Option<String>,
+    has_gateway: bool,
+}
+
 fn now_epoch_ms() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -82,8 +108,9 @@ fn now_epoch_ms() -> u64 {
         .unwrap_or(0)
 }
 
-pub(crate) fn set_direct_server_status(running: bool, bind_error: String) {
+pub(crate) fn set_direct_server_status(running: bool, active_port: u16, bind_error: String) {
     DIRECT_SERVER_RUNNING.store(running, Ordering::SeqCst);
+    ACTIVE_DIRECT_PORT.store(if running { active_port } else { 0 }, Ordering::SeqCst);
     if let Ok(mut guard) = DIRECT_SERVER_BIND_ERROR.write() {
         *guard = bind_error;
     }
@@ -100,7 +127,7 @@ pub fn get_direct_server_bind_error() -> String {
         .unwrap_or_default()
 }
 
-pub fn get_direct_listen_port() -> u16 {
+pub fn get_configured_direct_listen_port() -> u16 {
     let port = Config::get_option("direct-access-port")
         .trim()
         .parse::<u16>()
@@ -112,8 +139,142 @@ pub fn get_direct_listen_port() -> u16 {
     }
 }
 
+pub fn get_active_direct_listen_port() -> u16 {
+    let active = ACTIVE_DIRECT_PORT.load(Ordering::SeqCst);
+    if active > 0 {
+        active
+    } else {
+        get_configured_direct_listen_port()
+    }
+}
+
+pub fn get_direct_listen_port() -> u16 {
+    get_active_direct_listen_port()
+}
+
+pub(crate) fn direct_listen_candidate_ports(configured_option: &str) -> Vec<u16> {
+    let parsed = configured_option.trim().parse::<u16>().unwrap_or(0);
+    if parsed == 0 || parsed == DEFAULT_DIRECT_PORT {
+        FALLBACK_DIRECT_PORTS.to_vec()
+    } else {
+        vec![parsed]
+    }
+}
+
+pub fn get_local_lan_server_status() -> LanServerStatus {
+    let running = is_direct_server_running();
+    let configured_port = get_configured_direct_listen_port();
+    let active = ACTIVE_DIRECT_PORT.load(Ordering::SeqCst);
+    let port = if running && active > 0 {
+        active
+    } else if running {
+        configured_port
+    } else {
+        0
+    };
+    LanServerStatus {
+        running,
+        port,
+        configured_port,
+        error: get_direct_server_bind_error(),
+    }
+}
+
+pub fn get_effective_lan_server_status() -> LanServerStatus {
+    let local = get_local_lan_server_status();
+    if local.running || !local.error.is_empty() {
+        return local;
+    }
+    {
+        if let Ok(guard) = CACHED_IPC_LAN_STATUS.read() {
+            if let Some((at, status)) = guard.as_ref() {
+                if at.elapsed().as_millis() < IPC_LAN_STATUS_CACHE_MS {
+                    return status.clone();
+                }
+            }
+        }
+        if let Some(remote) = crate::ipc::get_lan_status() {
+            if let Ok(mut guard) = CACHED_IPC_LAN_STATUS.write() {
+                *guard = Some((Instant::now(), remote.clone()));
+            }
+            return remote;
+        }
+    }
+    local
+}
+
 fn is_usable_lan_ipv4(ip: Ipv4Addr) -> bool {
-    !ip.is_loopback() && !ip.is_unspecified() && !ip.is_link_local() && !ip.is_broadcast() && !ip.is_multicast()
+    !ip.is_loopback()
+        && !ip.is_unspecified()
+        && !ip.is_link_local()
+        && !ip.is_broadcast()
+        && !ip.is_multicast()
+}
+
+fn is_overlay_or_tun_ipv4(ip: Ipv4Addr) -> bool {
+    let octets = ip.octets();
+    // 100.64.0.0/10 (CGNAT / Tailscale / EasyTier overlay)
+    let is_cgnat = octets[0] == 100 && (64..=127).contains(&octets[1]);
+    // 198.18.0.0/15 (RFC 2544 / Clash / Mihomo TUN fake-IP)
+    let is_clash_tun = octets[0] == 198 && (18..=19).contains(&octets[1]);
+    is_cgnat || is_clash_tun
+}
+
+fn is_gateway_dot_one(ip: Ipv4Addr) -> bool {
+    ip.octets()[3] == 1
+}
+
+fn is_virtual_interface_label(label: &str) -> bool {
+    let lower = label.to_ascii_lowercase();
+    const VIRTUAL_KEYWORDS: &[&str] = &[
+        "vethernet",
+        "wsl",
+        "vmware",
+        "vmnet",
+        "virtualbox",
+        "vbox",
+        "docker",
+        "br-",
+        "virbr",
+        "veth",
+        "utun",
+        "tun",
+        "tap",
+        "tailscale",
+        "meta",
+        "clash",
+        "mihomo",
+        "loopback",
+        "hyper-v",
+        "zerotier",
+        "wintun",
+        "wireguard",
+        "npcap",
+        "bluetooth",
+        "hamachi",
+        "radmin",
+        "teredo",
+        "isatap",
+        "podman",
+        "cni",
+        "flannel",
+        "calico",
+        "lxc",
+        "virtual",
+    ];
+    VIRTUAL_KEYWORDS.iter().any(|kw| lower.contains(kw))
+}
+
+fn is_virtual_interface(candidate: &LanInterfaceCandidate) -> bool {
+    is_virtual_interface_label(&candidate.name)
+        || candidate
+            .friendly_name
+            .as_deref()
+            .is_some_and(is_virtual_interface_label)
+        || candidate
+            .description
+            .as_deref()
+            .is_some_and(is_virtual_interface_label)
 }
 
 fn ipv4_lan_rank(ip: Ipv4Addr) -> u8 {
@@ -125,35 +286,122 @@ fn ipv4_lan_rank(ip: Ipv4Addr) -> u8 {
     } else if octets[0] == 172 && (16..=31).contains(&octets[1]) {
         2
     } else if octets[0] == 100 && (64..=127).contains(&octets[1]) {
-        // CGNAT / overlay LAN (Tailscale, EasyTier, etc.)
         3
     } else {
         4
     }
 }
 
+/// Non-sending UDP route probe: asks the OS kernel routing table which local IPv4
+/// handles outbound default-route traffic (sends zero packets on the network).
+fn probe_active_outbound_ipv4() -> Option<Ipv4Addr> {
+    for target in ["223.5.5.5:80", "1.1.1.1:80", "192.168.1.1:80", "10.0.0.1:80"] {
+        if let Ok(sock) = UdpSocket::bind("0.0.0.0:0") {
+            if sock.connect(target).is_ok() {
+                if let Ok(SocketAddr::V4(v4)) = sock.local_addr() {
+                    let ip = *v4.ip();
+                    if is_usable_lan_ipv4(ip) && !is_overlay_or_tun_ipv4(ip) {
+                        return Some(ip);
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+fn rank_and_filter_lan_ips(
+    candidates: &[LanInterfaceCandidate],
+    active_route_ip: Option<Ipv4Addr>,
+) -> Vec<String> {
+    // Deduplicate by IP while keeping the best interface metadata for each IP.
+    let mut by_ip: HashMap<Ipv4Addr, (u8, u8)> = HashMap::new();
+    for c in candidates {
+        if !is_usable_lan_ipv4(c.ip) {
+            continue;
+        }
+        let is_active = active_route_ip == Some(c.ip);
+        let is_virtual = is_virtual_interface(c);
+        let is_overlay = is_overlay_or_tun_ipv4(c.ip);
+        let is_dot_one = is_gateway_dot_one(c.ip);
+
+        let tier = if is_active {
+            0
+        } else if !is_virtual && !is_overlay && !is_dot_one && c.has_gateway {
+            1
+        } else if !is_virtual && !is_overlay && !is_dot_one {
+            2
+        } else if !is_virtual && !is_overlay {
+            3
+        } else {
+            4
+        };
+        let sub_rank = ipv4_lan_rank(c.ip);
+        by_ip
+            .entry(c.ip)
+            .and_modify(|existing| {
+                if (tier, sub_rank) < *existing {
+                    *existing = (tier, sub_rank);
+                }
+            })
+            .or_insert((tier, sub_rank));
+    }
+
+    // Ensure the OS active route IP is included even if default_net omitted it.
+    if let Some(active) = active_route_ip {
+        if is_usable_lan_ipv4(active) && !is_overlay_or_tun_ipv4(active) {
+            by_ip.entry(active).or_insert((0, ipv4_lan_rank(active)));
+        }
+    }
+
+    let mut ranked: Vec<(u8, u8, Ipv4Addr)> = by_ip
+        .into_iter()
+        .map(|(ip, (tier, sub_rank))| (tier, sub_rank, ip))
+        .collect();
+    ranked.sort_by_key(|&(tier, sub_rank, ip)| (tier, sub_rank, ip));
+
+    // When real physical non-`.1` LAN IPs exist (tiers 0..=2), filter out virtual/host-only/`.1` noise.
+    let has_physical = ranked.iter().any(|&(tier, _, _)| tier <= 2);
+    if has_physical {
+        ranked.retain(|&(tier, _, _)| tier <= 2);
+    } else if ranked.iter().any(|&(tier, _, _)| tier <= 3) {
+        ranked.retain(|&(tier, _, _)| tier <= 3);
+    }
+
+    ranked.into_iter().map(|(_, _, ip)| ip.to_string()).collect()
+}
+
+#[cfg(test)]
 fn sort_and_filter_lan_ips(raw: impl IntoIterator<Item = Ipv4Addr>) -> Vec<String> {
-    let mut ips: Vec<Ipv4Addr> = raw.into_iter().filter(|ip| is_usable_lan_ipv4(*ip)).collect();
-    ips.sort_by_key(|ip| (ipv4_lan_rank(*ip), *ip));
-    ips.dedup();
-    ips.into_iter().map(|ip| ip.to_string()).collect()
+    let candidates: Vec<LanInterfaceCandidate> = raw
+        .into_iter()
+        .map(|ip| LanInterfaceCandidate {
+            ip,
+            name: "eth0".to_owned(),
+            friendly_name: None,
+            description: None,
+            has_gateway: false,
+        })
+        .collect();
+    rank_and_filter_lan_ips(&candidates, None)
 }
 
 pub fn get_local_lan_ips() -> Vec<String> {
-    #[cfg(not(target_os = "ios"))]
-    {
-        let mut addrs = Vec::new();
-        for interface in default_net::get_interfaces() {
-            for ipv4 in &interface.ipv4 {
-                addrs.push(ipv4.addr);
-            }
+    let active_route_ip = probe_active_outbound_ipv4();
+    let mut candidates = Vec::new();
+    for interface in default_net::get_interfaces() {
+        let has_gateway = interface.gateway.is_some();
+        for ipv4 in &interface.ipv4 {
+            candidates.push(LanInterfaceCandidate {
+                ip: ipv4.addr,
+                name: interface.name.clone(),
+                friendly_name: interface.friendly_name.clone(),
+                description: interface.description.clone(),
+                has_gateway,
+            });
         }
-        sort_and_filter_lan_ips(addrs)
     }
-    #[cfg(target_os = "ios")]
-    {
-        Vec::new()
-    }
+    rank_and_filter_lan_ips(&candidates, active_route_ip)
 }
 
 pub fn get_primary_lan_ip() -> String {
@@ -169,13 +417,15 @@ fn select_preferred_ip(ip_mac: &HashMap<String, String>) -> (String, String) {
         let rank = ip
             .parse::<Ipv4Addr>()
             .map(|v4| {
-                if is_usable_lan_ipv4(v4) {
+                if is_usable_lan_ipv4(v4) && !is_overlay_or_tun_ipv4(v4) && !is_gateway_dot_one(v4) {
                     ipv4_lan_rank(v4)
+                } else if is_usable_lan_ipv4(v4) {
+                    10 + ipv4_lan_rank(v4)
                 } else {
-                    10
+                    20
                 }
             })
-            .unwrap_or(20);
+            .unwrap_or(25);
         let replace = match &best {
             None => true,
             Some((best_rank, best_ip, _)) => (rank, ip.as_str()) < (*best_rank, best_ip.as_str()),
@@ -188,6 +438,34 @@ fn select_preferred_ip(ip_mac: &HashMap<String, String>) -> (String, String) {
         Some((_, ip, mac)) => (ip, mac),
         None => (String::new(), String::new()),
     }
+}
+
+fn encode_discovery_misc(port: u16) -> String {
+    format!("port={}", port)
+}
+
+fn parse_discovery_port(misc: &str) -> u16 {
+    let trimmed = misc.trim();
+    if trimmed.is_empty() {
+        return DEFAULT_DIRECT_PORT;
+    }
+    if let Ok(v) = serde_json::from_str::<serde_json::Value>(trimmed) {
+        if let Some(p) = v.get("port").and_then(|p| p.as_u64()) {
+            if (1..=65535).contains(&p) {
+                return p as u16;
+            }
+        }
+    }
+    for part in trimmed.split([',', ';', '&', ' ']) {
+        if let Some(val) = part.trim().strip_prefix("port=") {
+            if let Ok(port) = val.trim().parse::<u16>() {
+                if port > 0 {
+                    return port;
+                }
+            }
+        }
+    }
+    DEFAULT_DIRECT_PORT
 }
 
 pub fn get_lan_peer_entries() -> Vec<LanPeerEntry> {
@@ -205,11 +483,7 @@ pub fn get_lan_peer_entries() -> Vec<LanPeerEntry> {
                 .filter(|m| !m.preferred_ip.is_empty() && peer.ip_mac.contains_key(&m.preferred_ip))
                 .map(|m| m.preferred_ip.clone())
                 .unwrap_or(fallback_ip);
-            let mac = peer
-                .ip_mac
-                .get(&ip)
-                .cloned()
-                .unwrap_or(fallback_mac);
+            let mac = peer.ip_mac.get(&ip).cloned().unwrap_or(fallback_mac);
             let port = meta.map(|m| m.port).unwrap_or(DEFAULT_DIRECT_PORT);
             let last_seen_ms = meta.map(|m| m.last_seen_ms).unwrap_or(0);
             LanPeerEntry {
@@ -258,7 +532,11 @@ fn is_valid_lan_hostname(host: &str) -> bool {
     if host.is_empty() || host.len() > 253 {
         return false;
     }
-    if host.starts_with('-') || host.ends_with('-') || host.starts_with('.') || host.ends_with('.') {
+    if host.starts_with('-')
+        || host.ends_with('-')
+        || host.starts_with('.')
+        || host.ends_with('.')
+    {
         return false;
     }
     if host.chars().all(|c| c.is_ascii_digit()) {
@@ -328,15 +606,8 @@ pub(crate) fn resolve_direct_target_with_entries(
         bail!("LAN connection failed: target address is empty.");
     }
 
-    // First check explicit IP / IP:port / [IPv6]:port
-    if hbb_common::is_ip_str(trimmed) {
-        if let Some((host, port)) = parse_host_and_port(trimmed, DEFAULT_DIRECT_PORT) {
-            return Ok(DirectLanTarget { host, port });
-        }
-    }
-
-    // Check explicit host:port (excluding pure numeric IDs)
-    if trimmed.contains(':') {
+    // Explicit `host:port` or `[IPv6]:port` always honors the explicit port.
+    if trimmed.contains(':') && trimmed.parse::<IpAddr>().is_err() {
         if let Some((host, port)) = parse_host_and_port(trimmed, DEFAULT_DIRECT_PORT) {
             return Ok(DirectLanTarget { host, port });
         }
@@ -346,9 +617,16 @@ pub(crate) fn resolve_direct_target_with_entries(
         );
     }
 
-    // Resolve discovered LAN peer by ID or hostname before falling back to OS hostname lookup
+    // Check discovered LAN peers first so a bare IP/hostname/ID picks up advertised fallback ports.
     if let Some((ip, port)) = resolve_peer_in_entries(trimmed, entries) {
         return Ok(DirectLanTarget { host: ip, port });
+    }
+
+    // Bare IPv4 or IPv6
+    if hbb_common::is_ip_str(trimmed) {
+        if let Some((host, port)) = parse_host_and_port(trimmed, DEFAULT_DIRECT_PORT) {
+            return Ok(DirectLanTarget { host, port });
+        }
     }
 
     // Bare LAN hostname (resolved by local DNS / mDNS / NetBIOS)
@@ -410,7 +688,7 @@ pub fn configure_lan_tcp_socket(stream: &tokio::net::TcpStream) {
     let keepalive = TcpKeepalive::new()
         .with_time(Duration::from_secs(10))
         .with_interval(Duration::from_secs(3));
-    #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android"))]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     let keepalive = keepalive.with_retries(3);
     if let Err(err) = sock_ref.set_tcp_keepalive(&keepalive) {
         log::debug!("LAN socket set_tcp_keepalive failed: {}", err);
@@ -428,10 +706,21 @@ fn bind_discovery_listener(port: u16) -> ResultType<UdpSocket> {
     Ok(std_socket)
 }
 
-#[cfg(not(target_os = "ios"))]
 pub(super) fn start_listening() -> ResultType<()> {
     let port = get_broadcast_port();
-    let socket = bind_discovery_listener(port)?;
+    let socket = loop {
+        match bind_discovery_listener(port) {
+            Ok(sock) => break sock,
+            Err(err) => {
+                log::warn!(
+                    "LAN discovery UDP port {} unavailable ({}); retrying in 5s without affecting direct TCP server",
+                    port,
+                    err
+                );
+                std::thread::sleep(Duration::from_secs(5));
+            }
+        }
+    };
     log::info!("lan discovery listener started on udp 0.0.0.0:{}", port);
     loop {
         let mut buf = [0; 2048];
@@ -456,6 +745,7 @@ pub(super) fn start_listening() -> ResultType<()> {
                                 if hostname == "localhost" {
                                     hostname = "unknown".to_owned();
                                 }
+                                let active_port = get_active_direct_listen_port();
                                 let peer = PeerDiscovery {
                                     cmd: "pong".to_owned(),
                                     mac: get_mac(&self_addr),
@@ -463,6 +753,7 @@ pub(super) fn start_listening() -> ResultType<()> {
                                     hostname,
                                     username: crate::platform::get_active_username(),
                                     platform: whoami::platform().to_string(),
+                                    misc: encode_discovery_misc(active_port),
                                     ..Default::default()
                                 };
                                 msg_out.set_peer_discovery(peer);
@@ -511,18 +802,14 @@ fn get_broadcast_port() -> u16 {
     (RENDEZVOUS_PORT + 3) as _
 }
 
-fn get_mac(_ip: &IpAddr) -> String {
-    #[cfg(not(target_os = "ios"))]
-    if let Ok(mac) = get_mac_by_ip(_ip) {
+fn get_mac(ip: &IpAddr) -> String {
+    if let Ok(mac) = get_mac_by_ip(ip) {
         mac.to_string()
     } else {
         "".to_owned()
     }
-    #[cfg(target_os = "ios")]
-    "".to_owned()
 }
 
-#[cfg(not(target_os = "ios"))]
 fn get_mac_by_ip(ip: &IpAddr) -> ResultType<String> {
     for interface in default_net::get_interfaces() {
         match ip {
@@ -601,8 +888,6 @@ fn build_broadcast_targets(interfaces: &[(Ipv4Addr, Ipv4Addr)]) -> Vec<(Ipv4Addr
 
 fn create_broadcast_sockets() -> Vec<(UdpSocket, Vec<Ipv4Addr>)> {
     let mut iface_nets: Vec<(Ipv4Addr, Ipv4Addr)> = Vec::new();
-    // `default_net::get_interfaces()` causes undefined symbols error when `flutter build` on iOS simulator x86_64
-    #[cfg(not(any(target_os = "ios")))]
     for interface in default_net::get_interfaces() {
         for ipv4 in &interface.ipv4 {
             iface_nets.push((ipv4.addr, ipv4.netmask()));
@@ -627,9 +912,6 @@ fn send_query() -> ResultType<Vec<UdpSocket>> {
     }
 
     let mut msg_out = Message::new();
-    #[cfg(any(target_os = "android", target_os = "ios"))]
-    let id = crate::ui_interface::get_id();
-    #[cfg(not(any(target_os = "android", target_os = "ios")))]
     let id = "".to_owned();
     let peer = PeerDiscovery {
         cmd: "ping".to_owned(),
@@ -654,7 +936,7 @@ fn send_query() -> ResultType<Vec<UdpSocket>> {
 fn wait_response(
     socket: UdpSocket,
     timeout: Option<Duration>,
-    tx: UnboundedSender<config::DiscoveryPeer>,
+    tx: UnboundedSender<(config::DiscoveryPeer, u16)>,
 ) -> ResultType<()> {
     let mut last_recv_time = Instant::now();
 
@@ -704,16 +986,20 @@ fn wait_response(
                             };
 
                             if local_mac.is_empty() && p.mac.is_empty() || local_mac != p.mac {
-                                allow_err!(tx.send(config::DiscoveryPeer {
-                                    id: p.id.clone(),
-                                    ip_mac: HashMap::from([
-                                        (addr.ip().to_string(), p.mac.clone(),)
-                                    ]),
-                                    username: p.username.clone(),
-                                    hostname: p.hostname.clone(),
-                                    platform: p.platform.clone(),
-                                    online: true,
-                                }));
+                                let peer_port = parse_discovery_port(&p.misc);
+                                allow_err!(tx.send((
+                                    config::DiscoveryPeer {
+                                        id: p.id.clone(),
+                                        ip_mac: HashMap::from([
+                                            (addr.ip().to_string(), p.mac.clone(),)
+                                        ]),
+                                        username: p.username.clone(),
+                                        hostname: p.hostname.clone(),
+                                        platform: p.platform.clone(),
+                                        online: true,
+                                    },
+                                    peer_port,
+                                )));
                             }
                         }
                     }
@@ -728,7 +1014,9 @@ fn wait_response(
     Ok(())
 }
 
-fn spawn_wait_responses(sockets: Vec<UdpSocket>) -> UnboundedReceiver<config::DiscoveryPeer> {
+fn spawn_wait_responses(
+    sockets: Vec<UdpSocket>,
+) -> UnboundedReceiver<(config::DiscoveryPeer, u16)> {
     let (tx, rx) = unbounded_channel::<_>();
     for socket in sockets {
         let tx_clone = tx.clone();
@@ -743,21 +1031,23 @@ fn spawn_wait_responses(sockets: Vec<UdpSocket>) -> UnboundedReceiver<config::Di
     rx
 }
 
-fn record_peer_runtime_meta(peer: &config::DiscoveryPeer) {
+fn record_peer_runtime_meta(peer: &config::DiscoveryPeer, port: u16) {
     let (preferred_ip, _) = select_preferred_ip(&peer.ip_mac);
     if let Ok(mut meta) = PEER_RUNTIME_META.write() {
         meta.insert(
             peer.id.clone(),
             PeerRuntimeMeta {
                 preferred_ip,
-                port: DEFAULT_DIRECT_PORT,
+                port: if port > 0 { port } else { DEFAULT_DIRECT_PORT },
                 last_seen_ms: now_epoch_ms(),
             },
         );
     }
 }
 
-async fn handle_received_peers(mut rx: UnboundedReceiver<config::DiscoveryPeer>) -> ResultType<()> {
+async fn handle_received_peers(
+    mut rx: UnboundedReceiver<(config::DiscoveryPeer, u16)>,
+) -> ResultType<()> {
     let mut peers = config::LanPeers::load().peers;
     peers.iter_mut().for_each(|peer| {
         peer.online = false;
@@ -768,7 +1058,7 @@ async fn handle_received_peers(mut rx: UnboundedReceiver<config::DiscoveryPeer>)
     loop {
         tokio::select! {
             data = rx.recv() => match data {
-                Some(mut peer) => {
+                Some((mut peer, peer_port)) => {
                     let in_response_set = !response_set.insert(peer.id.clone());
                     if let Some(pos) = peers.iter().position(|x| x.is_same_peer(&peer)) {
                         let peer1 = peers.remove(pos);
@@ -777,7 +1067,7 @@ async fn handle_received_peers(mut rx: UnboundedReceiver<config::DiscoveryPeer>)
                             peer.online = true;
                         }
                     }
-                    record_peer_runtime_meta(&peer);
+                    record_peer_runtime_meta(&peer, peer_port);
                     peers.insert(0, peer);
                     if last_write_time.map(|t| t.elapsed().as_millis() > 300).unwrap_or(true) {
                         config::LanPeers::store(&peers);
@@ -833,31 +1123,45 @@ mod tests {
     #[test]
     fn test_compute_ipv4_broadcast_and_targets() {
         assert_eq!(
-            compute_ipv4_broadcast(Ipv4Addr::new(192, 168, 1, 42), Ipv4Addr::new(255, 255, 255, 0)),
+            compute_ipv4_broadcast(
+                Ipv4Addr::new(192, 168, 1, 42),
+                Ipv4Addr::new(255, 255, 255, 0)
+            ),
             Some(Ipv4Addr::new(192, 168, 1, 255))
         );
         assert_eq!(
             compute_ipv4_broadcast(Ipv4Addr::new(10, 10, 4, 9), Ipv4Addr::new(255, 255, 254, 0)),
             Some(Ipv4Addr::new(10, 10, 5, 255))
         );
-        // Loopback, link-local, and /32 point-to-point masks do not produce subnet broadcasts.
         assert_eq!(
             compute_ipv4_broadcast(Ipv4Addr::LOCALHOST, Ipv4Addr::new(255, 0, 0, 0)),
             None
         );
         assert_eq!(
-            compute_ipv4_broadcast(Ipv4Addr::new(169, 254, 1, 2), Ipv4Addr::new(255, 255, 0, 0)),
+            compute_ipv4_broadcast(
+                Ipv4Addr::new(169, 254, 1, 2),
+                Ipv4Addr::new(255, 255, 0, 0)
+            ),
             None
         );
         assert_eq!(
-            compute_ipv4_broadcast(Ipv4Addr::new(192, 168, 1, 10), Ipv4Addr::new(255, 255, 255, 255)),
+            compute_ipv4_broadcast(
+                Ipv4Addr::new(192, 168, 1, 10),
+                Ipv4Addr::new(255, 255, 255, 255)
+            ),
             None
         );
 
         let targets = build_broadcast_targets(&[
             (Ipv4Addr::LOCALHOST, Ipv4Addr::new(255, 0, 0, 0)),
-            (Ipv4Addr::new(192, 168, 50, 10), Ipv4Addr::new(255, 255, 255, 0)),
-            (Ipv4Addr::new(192, 168, 50, 10), Ipv4Addr::new(255, 255, 255, 0)),
+            (
+                Ipv4Addr::new(192, 168, 50, 10),
+                Ipv4Addr::new(255, 255, 255, 0),
+            ),
+            (
+                Ipv4Addr::new(192, 168, 50, 10),
+                Ipv4Addr::new(255, 255, 255, 0),
+            ),
             (Ipv4Addr::new(10, 0, 2, 15), Ipv4Addr::new(255, 255, 0, 0)),
         ]);
         assert_eq!(targets.len(), 3);
@@ -875,7 +1179,10 @@ mod tests {
                 vec![Ipv4Addr::new(10, 0, 255, 255), Ipv4Addr::BROADCAST]
             )
         );
-        assert_eq!(targets[2], (Ipv4Addr::UNSPECIFIED, vec![Ipv4Addr::BROADCAST]));
+        assert_eq!(
+            targets[2],
+            (Ipv4Addr::UNSPECIFIED, vec![Ipv4Addr::BROADCAST])
+        );
     }
 
     #[test]
@@ -889,10 +1196,130 @@ mod tests {
             Ipv4Addr::new(192, 168, 1, 20),
             Ipv4Addr::new(100, 64, 0, 2),
         ]);
+        // Overlay CGNAT 100.64.0.2 is filtered out when real physical LAN IPs exist.
+        assert_eq!(ips, vec!["192.168.1.20", "10.0.0.8", "172.18.0.5"]);
+    }
+
+    #[test]
+    fn test_rank_and_filter_lan_ips_prefers_active_route_and_filters_virtual_dot_one() {
+        let candidates = vec![
+            LanInterfaceCandidate {
+                ip: Ipv4Addr::new(192, 168, 10, 1),
+                name: "VMware Network Adapter VMnet1".to_owned(),
+                friendly_name: Some("VMnet1".to_owned()),
+                description: Some("VMware Virtual Ethernet Adapter".to_owned()),
+                has_gateway: false,
+            },
+            LanInterfaceCandidate {
+                ip: Ipv4Addr::new(192, 168, 204, 1),
+                name: "vEthernet (WSL)".to_owned(),
+                friendly_name: Some("vEthernet (WSL)".to_owned()),
+                description: Some("Hyper-V Virtual Ethernet Adapter".to_owned()),
+                has_gateway: false,
+            },
+            LanInterfaceCandidate {
+                ip: Ipv4Addr::new(172, 30, 224, 1),
+                name: "eth-bridge".to_owned(),
+                friendly_name: None,
+                description: None,
+                has_gateway: false,
+            },
+            LanInterfaceCandidate {
+                ip: Ipv4Addr::new(198, 18, 0, 1),
+                name: "Meta".to_owned(),
+                friendly_name: Some("Clash".to_owned()),
+                description: None,
+                has_gateway: true,
+            },
+            LanInterfaceCandidate {
+                ip: Ipv4Addr::new(100, 64, 0, 5),
+                name: "Tailscale".to_owned(),
+                friendly_name: Some("Tailscale".to_owned()),
+                description: None,
+                has_gateway: false,
+            },
+            LanInterfaceCandidate {
+                ip: Ipv4Addr::new(192, 168, 82, 12),
+                name: "Ethernet".to_owned(),
+                friendly_name: Some("Ethernet".to_owned()),
+                description: Some("Intel(R) Ethernet Controller".to_owned()),
+                has_gateway: true,
+            },
+            LanInterfaceCandidate {
+                ip: Ipv4Addr::new(10, 20, 30, 40),
+                name: "Wi-Fi".to_owned(),
+                friendly_name: Some("Wi-Fi".to_owned()),
+                description: Some("Intel(R) Wi-Fi 6E".to_owned()),
+                has_gateway: false,
+            },
+        ];
+
+        // Active route is 192.168.82.12: it must rank #1, Wi-Fi #2, all virtual/.1/TUN filtered out.
+        let ips = rank_and_filter_lan_ips(&candidates, Some(Ipv4Addr::new(192, 168, 82, 12)));
+        assert_eq!(ips, vec!["192.168.82.12", "10.20.30.40"]);
+
+        // Even without active_route_ip probe, physical gateway NIC ranks #1 and virtual/.1 are excluded.
+        let ips_no_probe = rank_and_filter_lan_ips(&candidates, None);
+        assert_eq!(ips_no_probe, vec!["192.168.82.12", "10.20.30.40"]);
+
+        // If the active route IP happens to be Wi-Fi 10.20.30.40, it beats Ethernet 192.168.82.12.
+        let ips_wifi_active =
+            rank_and_filter_lan_ips(&candidates, Some(Ipv4Addr::new(10, 20, 30, 40)));
+        assert_eq!(ips_wifi_active, vec!["10.20.30.40", "192.168.82.12"]);
+    }
+
+    #[test]
+    fn test_rank_and_filter_lan_ips_fallback_when_only_virtual_or_dot_one() {
+        let only_dot_one = vec![LanInterfaceCandidate {
+            ip: Ipv4Addr::new(192, 168, 5, 1),
+            name: "eth0".to_owned(),
+            friendly_name: None,
+            description: None,
+            has_gateway: false,
+        }];
         assert_eq!(
-            ips,
-            vec!["192.168.1.20", "10.0.0.8", "172.18.0.5", "100.64.0.2"]
+            rank_and_filter_lan_ips(&only_dot_one, None),
+            vec!["192.168.5.1"]
         );
+
+        let only_virtual = vec![LanInterfaceCandidate {
+            ip: Ipv4Addr::new(100, 64, 0, 9),
+            name: "Tailscale".to_owned(),
+            friendly_name: None,
+            description: None,
+            has_gateway: false,
+        }];
+        assert_eq!(
+            rank_and_filter_lan_ips(&only_virtual, None),
+            vec!["100.64.0.9"]
+        );
+    }
+
+    #[test]
+    fn test_direct_listen_candidate_ports_default_and_custom() {
+        assert_eq!(
+            direct_listen_candidate_ports(""),
+            FALLBACK_DIRECT_PORTS.to_vec()
+        );
+        assert_eq!(
+            direct_listen_candidate_ports("0"),
+            FALLBACK_DIRECT_PORTS.to_vec()
+        );
+        assert_eq!(
+            direct_listen_candidate_ports("21118"),
+            FALLBACK_DIRECT_PORTS.to_vec()
+        );
+        assert_eq!(direct_listen_candidate_ports("21150"), vec![21150]);
+    }
+
+    #[test]
+    fn test_discovery_misc_port_roundtrip() {
+        let encoded = encode_discovery_misc(21128);
+        assert_eq!(encoded, "port=21128");
+        assert_eq!(parse_discovery_port(&encoded), 21128);
+        assert_eq!(parse_discovery_port(r#"{"port":21138}"#), 21138);
+        assert_eq!(parse_discovery_port(""), DEFAULT_DIRECT_PORT);
+        assert_eq!(parse_discovery_port("port=0"), DEFAULT_DIRECT_PORT);
     }
 
     #[test]
@@ -930,6 +1357,14 @@ mod tests {
         );
         assert_eq!(
             resolve_direct_target_with_entries("987654321", &entries).unwrap(),
+            DirectLanTarget {
+                host: "10.0.0.12".to_owned(),
+                port: 21120,
+            }
+        );
+        // Bare discovered IP picks up its advertised fallback port automatically.
+        assert_eq!(
+            resolve_direct_target_with_entries("10.0.0.12", &entries).unwrap(),
             DirectLanTarget {
                 host: "10.0.0.12".to_owned(),
                 port: 21120,
