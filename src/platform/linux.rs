@@ -395,8 +395,44 @@ pub struct xcb_xfixes_get_cursor_image {
     pub pixels: *const c_long,
 }
 
+/// Whether this process serves a dedicated X11 display rather than seat0's greeter.
+fn process_serves_isolated_x11(
+    forced_display: Option<&str>,
+    current_user: &str,
+    display: Option<&str>,
+    wayland_display: Option<&str>,
+    runtime_dir: Option<&Path>,
+) -> bool {
+    if let Some(forced) = forced_display.map(str::trim).filter(|s| !s.is_empty()) {
+        return forced.eq_ignore_ascii_case(DISPLAY_SERVER_X11);
+    }
+    if current_user.is_empty() || current_user == "root" || is_gdm_user(current_user) {
+        return false;
+    }
+    display_server_from_process_env(None, display, wayland_display, runtime_dir).as_deref()
+        == Some(DISPLAY_SERVER_X11)
+}
+
+fn current_process_serves_isolated_x11() -> bool {
+    let forced = std::env::var("RUSTDESK_FORCED_DISPLAY_SERVER").ok();
+    let current_user = crate::username();
+    let display = std::env::var("DISPLAY").ok();
+    let wayland_display = std::env::var("WAYLAND_DISPLAY").ok();
+    let runtime_dir = current_runtime_dir();
+    process_serves_isolated_x11(
+        forced.as_deref(),
+        &current_user,
+        display.as_deref(),
+        wayland_display.as_deref(),
+        Some(runtime_dir.as_path()),
+    )
+}
+
 #[inline]
 pub fn is_login_screen_wayland() -> bool {
+    if current_process_serves_isolated_x11() {
+        return false;
+    }
     let values = get_values_of_seat0_with_gdm_wayland(&[0, 2, 1]);
     #[cfg(feature = "drm")]
     if drm_capture_enabled() && is_wayland_tty_greeter(&values[0], &values[2]) {
@@ -503,6 +539,84 @@ mod tty_greeter_tests {
         let _listener = std::os::unix::net::UnixListener::bind(dir.join("wayland-1")).unwrap();
         assert!(dir_has_wayland_socket(&dir));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn isolated_x11_process_skips_seat0_wayland_greeter_gate() {
+        let base = std::env::temp_dir().join(format!(
+            "rustdesk-isolated-x11-test-{}",
+            std::process::id()
+        ));
+        let empty_runtime = base.join("empty");
+        let wayland_runtime = base.join("with_wayland");
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&empty_runtime).unwrap();
+        std::fs::create_dir_all(&wayland_runtime).unwrap();
+        std::fs::write(wayland_runtime.join("wayland-0"), b"").unwrap();
+
+        // Explicit X11 override wins regardless of user or Wayland env.
+        assert!(process_serves_isolated_x11(
+            Some("x11"),
+            "root",
+            None,
+            Some("wayland-0"),
+            Some(&wayland_runtime)
+        ));
+        assert!(process_serves_isolated_x11(
+            Some(" X11 "),
+            "gdm-greeter",
+            None,
+            None,
+            Some(&empty_runtime)
+        ));
+        // Explicit Wayland override does not bypass the greeter check.
+        assert!(!process_serves_isolated_x11(
+            Some("wayland"),
+            "szxylee",
+            Some(":10"),
+            None,
+            Some(&empty_runtime)
+        ));
+        // Regular user on an Xvfb/X11 display without a Wayland socket serves isolated X11.
+        assert!(process_serves_isolated_x11(
+            None,
+            "szxylee",
+            Some(":10"),
+            None,
+            Some(&empty_runtime)
+        ));
+        // Root and greeter accounts still defer to seat0 detection unless forced.
+        assert!(!process_serves_isolated_x11(
+            None,
+            "root",
+            Some(":10"),
+            None,
+            Some(&empty_runtime)
+        ));
+        assert!(!process_serves_isolated_x11(
+            None,
+            "gdm-greeter",
+            Some(":0"),
+            None,
+            Some(&empty_runtime)
+        ));
+        // Wayland user session (WAYLAND_DISPLAY or wayland-* socket present) does not bypass.
+        assert!(!process_serves_isolated_x11(
+            None,
+            "szxylee",
+            Some(":0"),
+            Some("wayland-0"),
+            Some(&empty_runtime)
+        ));
+        assert!(!process_serves_isolated_x11(
+            None,
+            "szxylee",
+            Some(":0"),
+            None,
+            Some(&wayland_runtime)
+        ));
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }
 
@@ -1714,7 +1828,18 @@ pub fn is_prelogin() -> bool {
     if is_flatpak() {
         return false;
     }
+    let current_user = crate::username();
+    if !current_user.is_empty()
+        && current_user != "root"
+        && !is_gdm_user(&current_user)
+        && current_process_serves_isolated_x11()
+    {
+        return false;
+    }
     let name = get_active_username();
+    if name.is_empty() {
+        return false;
+    }
     if let Ok(res) = run_cmds(&format!("getent passwd {}", name)) {
         return res.lines().any(|entry| {
             let shell = entry.trim().rsplit(':').next().unwrap_or_default();

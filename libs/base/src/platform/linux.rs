@@ -94,7 +94,14 @@ fn has_wayland_socket_in_dir(dir: &std::path::Path) -> bool {
     })
 }
 
-fn display_server_from_process_env(
+pub fn current_runtime_dir() -> PathBuf {
+    std::env::var_os("XDG_RUNTIME_DIR")
+        .filter(|dir| !dir.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(format!("/run/user/{}", get_current_uid())))
+}
+
+pub fn display_server_from_process_env(
     forced_display: Option<&str>,
     display: Option<&str>,
     wayland_display: Option<&str>,
@@ -116,6 +123,19 @@ fn display_server_from_process_env(
     None
 }
 
+pub fn get_display_server_from_env() -> Option<String> {
+    let forced = std::env::var("RUSTDESK_FORCED_DISPLAY_SERVER").ok();
+    let display = std::env::var("DISPLAY").ok();
+    let wayland_display = std::env::var("WAYLAND_DISPLAY").ok();
+    let runtime_dir = current_runtime_dir();
+    display_server_from_process_env(
+        forced.as_deref(),
+        display.as_deref(),
+        wayland_display.as_deref(),
+        Some(runtime_dir.as_path()),
+    )
+}
+
 #[inline]
 pub fn is_desktop_wayland() -> bool {
     get_display_server() == DISPLAY_SERVER_WAYLAND
@@ -130,16 +150,7 @@ pub fn is_x11_or_headless() -> bool {
 const INVALID_SESSION: &str = "4294967295";
 
 pub fn get_display_server() -> String {
-    let forced = std::env::var("RUSTDESK_FORCED_DISPLAY_SERVER").ok();
-    let display = std::env::var("DISPLAY").ok();
-    let wayland_display = std::env::var("WAYLAND_DISPLAY").ok();
-    let runtime_dir = std::env::var_os("XDG_RUNTIME_DIR").map(std::path::PathBuf::from);
-    if let Some(detected) = display_server_from_process_env(
-        forced.as_deref(),
-        display.as_deref(),
-        wayland_display.as_deref(),
-        runtime_dir.as_deref(),
-    ) {
+    if let Some(detected) = get_display_server_from_env() {
         return detected;
     }
 
