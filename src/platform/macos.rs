@@ -488,15 +488,21 @@ fn update_daemon_agent(agent_plist_file: String, update_source: UpdateSource) ->
 }
 
 fn correct_app_name_for(s: &str, app_name: &str) -> String {
-    let mut s = s.to_owned();
     let bundleid = get_bundle_id()
         .filter(|id| !id.is_empty())
         .unwrap_or_else(|| format!("{}.{}", MACOS_LAUNCHD_ORG, app_name));
-    s = s.replace("com.carriez.RustDesk_service", &daemon_label_for(app_name));
-    s = s.replace("com.carriez.RustDesk_server", &agent_label_for(app_name));
-    s = s.replace("com.carriez.rustdesk", &bundleid);
+    const DAEMON_LABEL_TOKEN: &str = "\0RD_DAEMON_LABEL\0";
+    const AGENT_LABEL_TOKEN: &str = "\0RD_AGENT_LABEL\0";
+    const BUNDLE_ID_TOKEN: &str = "\0RD_BUNDLE_ID\0";
+    let mut s = s.to_owned();
+    s = s.replace("com.carriez.RustDesk_service", DAEMON_LABEL_TOKEN);
+    s = s.replace("com.carriez.RustDesk_server", AGENT_LABEL_TOKEN);
+    s = s.replace("com.carriez.rustdesk", BUNDLE_ID_TOKEN);
     s = s.replace("rustdesk", &app_name.to_lowercase());
     s = s.replace("RustDesk", app_name);
+    s = s.replace(DAEMON_LABEL_TOKEN, &daemon_label_for(app_name));
+    s = s.replace(AGENT_LABEL_TOKEN, &agent_label_for(app_name));
+    s = s.replace(BUNDLE_ID_TOKEN, &bundleid);
     s
 }
 
