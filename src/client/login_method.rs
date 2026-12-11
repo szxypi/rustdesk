@@ -59,6 +59,7 @@ mod tests {
 
     #[test]
     fn session_creation_initializes_login_method() {
+        crate::trusted_devices::tests::initialize_config();
         let remote_id = hbb_common::config::LocalConfig::get_remote_id();
         for method in ["", "request-approval"] {
             let session_id = uuid::Uuid::new_v4();
@@ -204,6 +205,7 @@ mod tests {
 
     #[test]
     fn request_approval_does_not_save_personal_ab_password() {
+        crate::trusted_devices::tests::initialize_config();
         for request_approval in [false, true] {
             let mut lc = client::LoginConfigHandler::default();
             lc.id = format!("request-approval-ab-password-test-{}", uuid::Uuid::new_v4());
@@ -228,6 +230,7 @@ mod tests {
 
     #[tokio::test]
     async fn request_approval_preserves_saved_password() {
+        crate::trusted_devices::tests::initialize_config();
         let (mut stream, mut peer) = connection().await;
         let id = format!("skip-saved-password-test-{}", uuid::Uuid::new_v4());
         let mut config = PeerConfig::default();

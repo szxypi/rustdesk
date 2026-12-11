@@ -2141,20 +2141,15 @@ const WIN_VK_PROCESSKEY: u32 = 0xE5;
 #[cfg(any(target_os = "windows", test))]
 #[inline]
 fn resolve_win_raw_key(platform_code: u32, position_code: KeyCode) -> (rdev::Key, u32) {
-    if platform_code == WIN_VK_PROCESSKEY && position_code > 0 {
-        let key = rdev::key_from_code(position_code);
+    let scancode = position_code as u32;
+    if platform_code == WIN_VK_PROCESSKEY && scancode > 0 {
+        let key = rdev::win_key_from_scancode(scancode);
         if !matches!(key, rdev::Key::Unknown(_)) {
-            #[cfg(target_os = "windows")]
             let resolved_vk = rdev::win_code_from_key(key).unwrap_or(platform_code);
-            #[cfg(not(target_os = "windows"))]
-            let resolved_vk = position_code as u32;
             return (key, resolved_vk);
         }
     }
-    #[cfg(target_os = "windows")]
-    let key = rdev::get_win_key(platform_code, position_code);
-    #[cfg(not(target_os = "windows"))]
-    let key = rdev::key_from_code(position_code);
+    let key = rdev::get_win_key(platform_code, scancode);
     (key, platform_code)
 }
 

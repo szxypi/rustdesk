@@ -241,24 +241,44 @@ fn unsafe_is_can_screen_recording(prompt: bool) -> bool {
 
 const MACOS_LAUNCHD_ORG: &str = "com.rustdesk";
 
+fn launchd_label_prefix_for(app_name: &str) -> String {
+    format!("{}.{}", MACOS_LAUNCHD_ORG, app_name)
+}
+
 fn launchd_label_prefix() -> String {
-    format!("{}.{}", MACOS_LAUNCHD_ORG, crate::get_app_name())
+    launchd_label_prefix_for(&crate::get_app_name())
+}
+
+fn daemon_label_for(app_name: &str) -> String {
+    format!("{}_service", launchd_label_prefix_for(app_name))
 }
 
 fn daemon_label() -> String {
-    format!("{}_service", launchd_label_prefix())
+    daemon_label_for(&crate::get_app_name())
+}
+
+fn agent_label_for(app_name: &str) -> String {
+    format!("{}_server", launchd_label_prefix_for(app_name))
 }
 
 fn agent_label() -> String {
-    format!("{}_server", launchd_label_prefix())
+    agent_label_for(&crate::get_app_name())
+}
+
+fn daemon_plist_path_for(app_name: &str) -> String {
+    format!("/Library/LaunchDaemons/{}.plist", daemon_label_for(app_name))
 }
 
 fn daemon_plist_path() -> String {
-    format!("/Library/LaunchDaemons/{}.plist", daemon_label())
+    daemon_plist_path_for(&crate::get_app_name())
+}
+
+fn agent_plist_path_for(app_name: &str) -> String {
+    format!("/Library/LaunchAgents/{}.plist", agent_label_for(app_name))
 }
 
 fn agent_plist_path() -> String {
-    format!("/Library/LaunchAgents/{}.plist", agent_label())
+    agent_plist_path_for(&crate::get_app_name())
 }
 
 fn bootstrap_user_agent(agent_plist_file: &str) {
@@ -467,18 +487,21 @@ fn update_daemon_agent(agent_plist_file: String, update_source: UpdateSource) ->
     func()
 }
 
-fn correct_app_name(s: &str) -> String {
+fn correct_app_name_for(s: &str, app_name: &str) -> String {
     let mut s = s.to_owned();
-    let app_name = crate::get_app_name();
     let bundleid = get_bundle_id()
         .filter(|id| !id.is_empty())
         .unwrap_or_else(|| format!("{}.{}", MACOS_LAUNCHD_ORG, app_name));
-    s = s.replace("com.carriez.RustDesk_service", &daemon_label());
-    s = s.replace("com.carriez.RustDesk_server", &agent_label());
+    s = s.replace("com.carriez.RustDesk_service", &daemon_label_for(app_name));
+    s = s.replace("com.carriez.RustDesk_server", &agent_label_for(app_name));
     s = s.replace("com.carriez.rustdesk", &bundleid);
     s = s.replace("rustdesk", &app_name.to_lowercase());
-    s = s.replace("RustDesk", &app_name);
+    s = s.replace("RustDesk", app_name);
     s
+}
+
+fn correct_app_name(s: &str) -> String {
+    correct_app_name_for(s, &crate::get_app_name())
 }
 
 fn write_plist_atomically(path: &str, body: &str) -> ResultType<()> {
@@ -2342,47 +2365,53 @@ mod update_tests {
 
     #[test]
     fn launchd_plists_and_scripts_use_isolated_rustdesklan_labels() {
-        crate::common::init_lan_app_name();
-        assert_eq!(daemon_label(), "com.rustdesk.RustDeskLAN_service");
-        assert_eq!(agent_label(), "com.rustdesk.RustDeskLAN_server");
+        let app_name = crate::common::LAN_APP_NAME;
         assert_eq!(
-            daemon_plist_path(),
+            daemon_label_for(app_name),
+            "com.rustdesk.RustDeskLAN_service"
+        );
+        assert_eq!(agent_label_for(app_name), "com.rustdesk.RustDeskLAN_server");
+        assert_eq!(
+            daemon_plist_path_for(app_name),
             "/Library/LaunchDaemons/com.rustdesk.RustDeskLAN_service.plist"
         );
         assert_eq!(
-            agent_plist_path(),
+            agent_plist_path_for(app_name),
             "/Library/LaunchAgents/com.rustdesk.RustDeskLAN_server.plist"
         );
 
-        let agent = correct_app_name(
+        let agent = correct_app_name_for(
             PRIVILEGES_SCRIPTS_DIR
                 .get_file("agent.plist")
                 .unwrap()
                 .contents_utf8()
                 .unwrap(),
+            app_name,
         );
         assert!(agent.contains("<string>com.rustdesk.RustDeskLAN_server</string>"));
         assert!(agent.contains("/Applications/RustDeskLAN.app/Contents/MacOS/RustDeskLAN"));
         assert!(!agent.contains("com.carriez.RustDesk_server"));
 
-        let daemon = correct_app_name(
+        let daemon = correct_app_name_for(
             PRIVILEGES_SCRIPTS_DIR
                 .get_file("daemon.plist")
                 .unwrap()
                 .contents_utf8()
                 .unwrap(),
+            app_name,
         );
         assert!(daemon.contains("<string>com.rustdesk.RustDeskLAN_service</string>"));
         assert!(daemon.contains("/Applications/RustDeskLAN.app/Contents/MacOS/service"));
         assert!(daemon.contains("/var/log/rustdesklan_service.err"));
         assert!(!daemon.contains("com.carriez.RustDesk_service"));
 
-        let install = correct_app_name(
+        let install = correct_app_name_for(
             PRIVILEGES_SCRIPTS_DIR
                 .get_file("install.scpt")
                 .unwrap()
                 .contents_utf8()
                 .unwrap(),
+            app_name,
         );
         assert!(install.contains("/Library/LaunchDaemons/com.rustdesk.RustDeskLAN_service.plist"));
         assert!(install.contains("/Library/LaunchAgents/com.rustdesk.RustDeskLAN_server.plist"));
@@ -2390,12 +2419,13 @@ mod update_tests {
         assert!(!install.contains("com.carriez.RustDesk_service"));
         assert!(!install.contains("com.carriez.RustDesk_server"));
 
-        let uninstall = correct_app_name(
+        let uninstall = correct_app_name_for(
             PRIVILEGES_SCRIPTS_DIR
                 .get_file("uninstall.scpt")
                 .unwrap()
                 .contents_utf8()
                 .unwrap(),
+            app_name,
         );
         assert!(
             uninstall.contains("/Library/LaunchDaemons/com.rustdesk.RustDeskLAN_service.plist")

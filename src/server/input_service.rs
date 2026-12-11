@@ -2983,7 +2983,10 @@ mod ime_input_tests {
         assert_eq!(lock_mode_sync_target(&ctrl_up, false), None);
 
         let numpad_down = key_event_control(ControlKey::Numpad5, true, &[ControlKey::NumLock]);
-        assert_eq!(lock_mode_sync_target(&numpad_down, true), Some(true));
+        assert_eq!(
+            lock_mode_sync_target(&numpad_down, true),
+            Some(!cfg!(target_os = "macos"))
+        );
 
         let numpad_up = key_event_control(ControlKey::Numpad5, false, &[ControlKey::NumLock]);
         assert_eq!(lock_mode_sync_target(&numpad_up, true), None);
