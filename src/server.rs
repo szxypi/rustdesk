@@ -778,6 +778,13 @@ pub async fn start_server(is_server: bool, no_server: bool) {
                         }
                         log::error!("ipc is occupied by another process, try kill it");
                         std::thread::spawn(stop_main_window_process).join().ok();
+                        #[cfg(target_os = "macos")]
+                        for _ in 0..10 {
+                            std::thread::sleep(std::time::Duration::from_millis(200));
+                            if crate::ipc::start("").is_ok() {
+                                return;
+                            }
+                        }
                     }
                     std::process::exit(-1);
                 }
