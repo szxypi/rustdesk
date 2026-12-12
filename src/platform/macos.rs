@@ -2375,6 +2375,10 @@ fn find_stale_lsregister_paths(dump: &str, bundle_id: &str, current_bundle: &Pat
     stale
 }
 
+fn is_adhoc_codesign_output(stderr: &str) -> bool {
+    stderr.lines().any(|line| line.trim() == "Signature=adhoc")
+}
+
 fn is_adhoc_signed(bundle_path: &Path) -> bool {
     let Ok(output) = Command::new("/usr/bin/codesign")
         .args(["-dv"])
@@ -2383,8 +2387,7 @@ fn is_adhoc_signed(bundle_path: &Path) -> bool {
     else {
         return false;
     };
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    stderr.contains("Signature=adhoc") || stderr.contains("TeamIdentifier=not set")
+    is_adhoc_codesign_output(&String::from_utf8_lossy(&output.stderr))
 }
 
 pub fn refresh_bundle_registration_if_needed() {
@@ -2738,5 +2741,18 @@ identifier:                 com.carriez.rustdesk
             ),
             vec!["/tmp/RustDeskLAN.app.bak-20261212"]
         );
+    }
+
+    #[test]
+    fn distinguishes_adhoc_from_self_signed_codesign_output() {
+        assert!(is_adhoc_codesign_output(
+            "Signature=adhoc\nTeamIdentifier=not set\n"
+        ));
+        assert!(!is_adhoc_codesign_output(
+            "Authority=RustDesk LAN Code Signing\nTeamIdentifier=not set\n"
+        ));
+        assert!(!is_adhoc_codesign_output(
+            "Authority=Developer ID Application: Example\nTeamIdentifier=ABCDE12345\n"
+        ));
     }
 }

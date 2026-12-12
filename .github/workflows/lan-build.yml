@@ -591,7 +591,10 @@ jobs:
           FEATURES=$(python3 ./build.py --flutter --hwcodec --unix-file-copy-paste ${{ matrix.job.extra-build-args }} --print-features)
           cargo test --locked --release --lib --features "$FEATURES"
 
-      - name: Ad-hoc codesign and package .dmg + .pkg + portable .zip
+      - name: Codesign and package .dmg + .pkg + portable .zip
+        env:
+          MACOS_CODESIGN_P12_BASE64: ${{ secrets.MACOS_CODESIGN_P12_BASE64 }}
+          MACOS_CODESIGN_P12_PASSWORD: ${{ secrets.MACOS_CODESIGN_P12_PASSWORD }}
         run: |
           set -euo pipefail
           VERSION=$(sed -n 's/^version[[:space:]]*=[[:space:]]*"\([^"]*\)".*/\1/p' Cargo.toml | head -n 1)
@@ -611,9 +614,46 @@ jobs:
           fi
           APP_BASENAME="$(basename "$APP_PATH")"
           echo "Packaging macOS app bundle: ${APP_PATH}"
-          # Ad-hoc sign so Apple Silicon & Gatekeeper-allowed Macs launch cleanly without Apple cert secrets.
-          codesign --force --deep --sign - "${APP_PATH}"
+          if [ -n "${MACOS_CODESIGN_P12_BASE64:-}" ] && [ -n "${MACOS_CODESIGN_P12_PASSWORD:-}" ]; then
+            SIGN_DIR="$(mktemp -d)"
+            SIGN_P12="${SIGN_DIR}/codesign.p12"
+            SIGN_KEYCHAIN="${SIGN_DIR}/rustdesk-codesign.keychain-db"
+            KC_PASS="$(python3 -c 'import secrets; print(secrets.token_hex(24))')"
+            ORIG_KCS=()
+            while IFS= read -r kc; do
+              [ -n "$kc" ] && ORIG_KCS+=("$kc")
+            done < <(security list-keychains -d user | sed -e 's/^[[:space:]]*"//' -e 's/"[[:space:]]*$//')
+            cleanup_codesign() {
+              if [ "${#ORIG_KCS[@]}" -gt 0 ]; then
+                security list-keychains -d user -s "${ORIG_KCS[@]}" >/dev/null 2>&1 || true
+              fi
+              security delete-keychain "${SIGN_KEYCHAIN}" >/dev/null 2>&1 || true
+              rm -rf "${SIGN_DIR}"
+            }
+            trap cleanup_codesign EXIT
+
+            printf '%s' "${MACOS_CODESIGN_P12_BASE64}" | base64 --decode > "${SIGN_P12}"
+            security create-keychain -p "${KC_PASS}" "${SIGN_KEYCHAIN}"
+            security set-keychain-settings -lut 21600 "${SIGN_KEYCHAIN}"
+            security unlock-keychain -p "${KC_PASS}" "${SIGN_KEYCHAIN}"
+            security import "${SIGN_P12}" -k "${SIGN_KEYCHAIN}" -P "${MACOS_CODESIGN_P12_PASSWORD}" -T /usr/bin/codesign
+            security set-key-partition-list -S apple-tool:,apple: -s -k "${KC_PASS}" "${SIGN_KEYCHAIN}" >/dev/null
+            security list-keychains -d user -s "${SIGN_KEYCHAIN}" "${ORIG_KCS[@]}"
+            CERT_SHA1="$(security find-certificate -Z "${SIGN_KEYCHAIN}" | awk '/^SHA-1 hash:/ {print $3; exit}')"
+            if [ -z "${CERT_SHA1}" ]; then
+              echo "Error: failed to resolve certificate SHA-1 from imported .p12" >&2
+              exit 1
+            fi
+            echo "Signing with fixed certificate SHA-1: ${CERT_SHA1}"
+            codesign --keychain "${SIGN_KEYCHAIN}" --force --deep --timestamp=none --sign "${CERT_SHA1}" "${APP_PATH}"
+            cleanup_codesign
+            trap - EXIT
+          else
+            # Fallback to ad-hoc signing when certificate secrets are unavailable (e.g. forks).
+            codesign --force --deep --sign - "${APP_PATH}"
+          fi
           codesign --verify --deep --strict --verbose=2 "${APP_PATH}"
+          codesign -d -r- "${APP_PATH}" 2>&1 || true
 
           mkdir -p ./dist
           DMG_OUT="./dist/rustdesk-lan-${VERSION}-macos-${ARCH}.dmg"
