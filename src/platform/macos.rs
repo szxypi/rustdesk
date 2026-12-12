@@ -2295,6 +2295,214 @@ pub(crate) fn get_bundle_id() -> Option<String> {
     }
 }
 
+const LSREGISTER_PATH: &str =
+    "/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister";
+
+pub fn should_refresh_bundle_registration(args: &[String]) -> bool {
+    args.is_empty()
+        || matches!(
+            args.first().map(String::as_str),
+            Some("--server" | "--tray")
+        )
+}
+
+fn resolve_app_bundle_path(exe: &Path) -> Option<PathBuf> {
+    let macos_dir = exe.parent()?;
+    if macos_dir.file_name().and_then(|n| n.to_str()) != Some("MacOS") {
+        return None;
+    }
+    let contents_dir = macos_dir.parent()?;
+    if contents_dir.file_name().and_then(|n| n.to_str()) != Some("Contents") {
+        return None;
+    }
+    let bundle_dir = contents_dir.parent()?;
+    if bundle_dir.extension().and_then(|e| e.to_str()) != Some("app") {
+        return None;
+    }
+    if bundle_dir.starts_with("/Volumes") {
+        return None;
+    }
+    Some(bundle_dir.to_path_buf())
+}
+
+fn strip_lsregister_handle(value: &str) -> &str {
+    let trimmed = value.trim();
+    if let Some(idx) = trimmed.rfind(" (0x") {
+        let suffix = &trimmed[idx + 4..];
+        if let Some(hex) = suffix.strip_suffix(')') {
+            if !hex.is_empty() && hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+                return trimmed[..idx].trim_end();
+            }
+        }
+    }
+    trimmed
+}
+
+fn find_stale_lsregister_paths(dump: &str, bundle_id: &str, current_bundle: &Path) -> Vec<String> {
+    let mut stale = Vec::new();
+    let mut block_path: Option<String> = None;
+    let mut block_id: Option<String> = None;
+
+    let flush_block =
+        |path: &mut Option<String>, id: &mut Option<String>, out: &mut Vec<String>| {
+            if let (Some(p), Some(i)) = (path.take(), id.take()) {
+                if i == bundle_id
+                    && !p.is_empty()
+                    && Path::new(&p) != current_bundle
+                    && !out.contains(&p)
+                {
+                    out.push(p);
+                }
+            }
+        };
+
+    for line in dump.lines() {
+        let trimmed = line.trim_start();
+        if trimmed.starts_with("----") {
+            flush_block(&mut block_path, &mut block_id, &mut stale);
+            continue;
+        }
+        if let Some(rest) = trimmed.strip_prefix("path:") {
+            let p = strip_lsregister_handle(rest);
+            if !p.is_empty() {
+                block_path = Some(p.to_string());
+            }
+        } else if let Some(rest) = trimmed.strip_prefix("identifier:") {
+            block_id = Some(rest.trim().to_string());
+        }
+    }
+    flush_block(&mut block_path, &mut block_id, &mut stale);
+    stale
+}
+
+fn is_adhoc_signed(bundle_path: &Path) -> bool {
+    let Ok(output) = Command::new("/usr/bin/codesign")
+        .args(["-dv"])
+        .arg(bundle_path)
+        .output()
+    else {
+        return false;
+    };
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    stderr.contains("Signature=adhoc") || stderr.contains("TeamIdentifier=not set")
+}
+
+pub fn refresh_bundle_registration_if_needed() {
+    use std::os::unix::fs::MetadataExt;
+
+    if unsafe { hbb_common::libc::geteuid() } == 0 {
+        return;
+    }
+    let Ok(exe) = std::env::current_exe() else {
+        return;
+    };
+    let Some(bundle_path) = resolve_app_bundle_path(&exe) else {
+        return;
+    };
+    let Some(bundle_id) = get_bundle_id().filter(|id| !id.is_empty()) else {
+        return;
+    };
+    let Ok(meta) = std::fs::metadata(&exe) else {
+        return;
+    };
+    let fingerprint = format!(
+        "{}|{}|{}|{}:{}",
+        bundle_path.display(),
+        meta.ino(),
+        meta.len(),
+        meta.mtime(),
+        meta.mtime_nsec()
+    );
+    let Some(home) = std::env::var_os("HOME") else {
+        return;
+    };
+    let state_dir = PathBuf::from(home).join("Library/Caches").join(&bundle_id);
+    let state_file = state_dir.join("bundle-registration");
+    let previous = std::fs::read_to_string(&state_file)
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    if previous.as_deref() == Some(fingerprint.as_str()) {
+        return;
+    }
+
+    let _ = Command::new("/usr/bin/xattr")
+        .args(["-r", "-d", "com.apple.quarantine"])
+        .arg(&bundle_path)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status();
+
+    if Path::new(LSREGISTER_PATH).exists() {
+        if let Ok(output) = Command::new(LSREGISTER_PATH).arg("-dump").output() {
+            if output.status.success() {
+                let dump = String::from_utf8_lossy(&output.stdout);
+                for stale in find_stale_lsregister_paths(&dump, &bundle_id, &bundle_path) {
+                    let _ = Command::new(LSREGISTER_PATH)
+                        .args(["-u", &stale])
+                        .stdin(Stdio::null())
+                        .stdout(Stdio::null())
+                        .stderr(Stdio::null())
+                        .status();
+                }
+            }
+        }
+        match Command::new(LSREGISTER_PATH)
+            .arg("-f")
+            .arg(&bundle_path)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+        {
+            Ok(status) => log::info!(
+                "Refreshed LaunchServices registration for {} ({})",
+                bundle_path.display(),
+                status
+            ),
+            Err(err) => log::warn!(
+                "Failed to refresh LaunchServices registration for {}: {}",
+                bundle_path.display(),
+                err
+            ),
+        }
+    }
+
+    if previous.is_some()
+        && is_adhoc_signed(&bundle_path)
+        && (!is_process_trusted(false) || !is_can_screen_recording(false))
+    {
+        match Command::new("/usr/bin/tccutil")
+            .args(["reset", "All", &bundle_id])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+        {
+            Ok(status) => log::info!(
+                "Reset stale TCC entries for ad-hoc bundle {} ({})",
+                bundle_id,
+                status
+            ),
+            Err(err) => log::warn!(
+                "Failed to reset stale TCC entries for {}: {}",
+                bundle_id,
+                err
+            ),
+        }
+    }
+
+    if std::fs::create_dir_all(&state_dir).is_ok() {
+        let tmp_file = state_dir.join(format!("bundle-registration.tmp.{}", std::process::id()));
+        if std::fs::write(&tmp_file, &fingerprint).is_ok() {
+            if std::fs::rename(&tmp_file, &state_file).is_err() {
+                let _ = std::fs::remove_file(&tmp_file);
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod network_error_tests {
     use super::is_host_unreachable_error;
@@ -2482,6 +2690,53 @@ mod update_tests {
         assert_eq!(
             build_caffeinate_args(false, POST_AUTH_WAKE_TIMEOUT_SECS),
             vec!["-u", "-t", "5"]
+        );
+    }
+
+    #[test]
+    fn resolves_only_non_volume_app_bundle_paths() {
+        assert_eq!(
+            resolve_app_bundle_path(Path::new(
+                "/Applications/RustDeskLAN.app/Contents/MacOS/RustDeskLAN"
+            )),
+            Some(PathBuf::from("/Applications/RustDeskLAN.app"))
+        );
+        assert_eq!(
+            resolve_app_bundle_path(Path::new(
+                "/Volumes/RustDesk LAN/RustDeskLAN.app/Contents/MacOS/RustDeskLAN"
+            )),
+            None
+        );
+        assert_eq!(
+            resolve_app_bundle_path(Path::new("/usr/local/bin/rustdesk")),
+            None
+        );
+    }
+
+    #[test]
+    fn finds_only_stale_lsregister_paths_for_bundle_id() {
+        let dump = "\
+--------------------------------------------------------------------------------
+bundle id:                  RustDeskLAN (0x54bb4)
+path:                       /Applications/RustDeskLAN.app (0x7f9cc)
+identifier:                 com.rustdesk.RustDeskLAN
+--------------------------------------------------------------------------------
+bundle id:                  RustDeskLAN (0x12340)
+path:                       /tmp/RustDeskLAN.app.bak-20261212 (0x12344)
+identifier:                 com.rustdesk.RustDeskLAN
+--------------------------------------------------------------------------------
+bundle id:                  RustDesk (0x78be0)
+path:                       /Volumes/rustdesk-1.5.3/RustDesk.app (0x78be4)
+identifier:                 com.carriez.rustdesk
+--------------------------------------------------------------------------------
+";
+        assert_eq!(
+            find_stale_lsregister_paths(
+                dump,
+                "com.rustdesk.RustDeskLAN",
+                Path::new("/Applications/RustDeskLAN.app")
+            ),
+            vec!["/tmp/RustDeskLAN.app.bak-20261212"]
         );
     }
 }

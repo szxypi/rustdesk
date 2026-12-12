@@ -591,7 +591,7 @@ jobs:
           FEATURES=$(python3 ./build.py --flutter --hwcodec --unix-file-copy-paste ${{ matrix.job.extra-build-args }} --print-features)
           cargo test --locked --release --lib --features "$FEATURES"
 
-      - name: Ad-hoc codesign and package .dmg + portable .zip
+      - name: Ad-hoc codesign and package .dmg + .pkg + portable .zip
         run: |
           set -euo pipefail
           VERSION=$(sed -n 's/^version[[:space:]]*=[[:space:]]*"\([^"]*\)".*/\1/p' Cargo.toml | head -n 1)
@@ -617,10 +617,106 @@ jobs:
 
           mkdir -p ./dist
           DMG_OUT="./dist/rustdesk-lan-${VERSION}-macos-${ARCH}.dmg"
+          PKG_OUT="./dist/rustdesk-lan-${VERSION}-macos-${ARCH}.pkg"
           ZIP_OUT="./dist/rustdesk-lan-${VERSION}-macos-${ARCH}-portable.zip"
 
           # Create portable .zip preserving macOS symlinks & bundle structure.
           ditto -c -k --sequesterRsrc --keepParent "${APP_PATH}" "${ZIP_OUT}"
+
+          # Create non-relocatable .pkg installer that refreshes LaunchServices and restarts LaunchAgent on overwrite.
+          BUNDLE_ID="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "${APP_PATH}/Contents/Info.plist")"
+          PKG_STAGE="$(mktemp -d)"
+          PKG_APPS="${PKG_STAGE}/apps"
+          PKG_SCRIPTS="${PKG_STAGE}/scripts"
+          PKG_COMPONENT_PLIST="${PKG_STAGE}/component.plist"
+          mkdir -p "${PKG_APPS}" "${PKG_SCRIPTS}"
+          ditto "${APP_PATH}" "${PKG_APPS}/${APP_BASENAME}"
+          pkgbuild --analyze --root "${PKG_APPS}" "${PKG_COMPONENT_PLIST}"
+          python3 - "${PKG_COMPONENT_PLIST}" <<'PY'
+          import plistlib, sys
+          path = sys.argv[1]
+          with open(path, "rb") as f:
+              data = plistlib.load(f)
+          for item in data:
+              if isinstance(item, dict):
+                  item["BundleIsRelocatable"] = False
+          with open(path, "wb") as f:
+              plistlib.dump(data, f)
+          PY
+
+          cat > "${PKG_SCRIPTS}/preinstall" <<EOF
+          #!/bin/sh
+          set -eu
+          APP_DST="/Applications/${APP_BASENAME}"
+          LSREGISTER="/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister"
+          CONSOLE_USER="\$(stat -f '%Su' /dev/console 2>/dev/null || true)"
+          if [ -n "\${CONSOLE_USER}" ] && [ "\${CONSOLE_USER}" != "root" ] && [ "\${CONSOLE_USER}" != "loginwindow" ]; then
+            CONSOLE_UID="\$(id -u "\${CONSOLE_USER}" 2>/dev/null || true)"
+            if [ -n "\${CONSOLE_UID}" ]; then
+              launchctl bootout "gui/\${CONSOLE_UID}/com.rustdesk.RustDeskLAN.server" 2>/dev/null || true
+            fi
+          fi
+          pkill -f "\${APP_DST}/Contents/MacOS/" 2>/dev/null || true
+          if [ -x "\${LSREGISTER}" ] && [ -e "\${APP_DST}" ]; then
+            "\${LSREGISTER}" -u "\${APP_DST}" >/dev/null 2>&1 || true
+          fi
+          EOF
+          chmod 755 "${PKG_SCRIPTS}/preinstall"
+
+          cat > "${PKG_SCRIPTS}/postinstall" <<EOF
+          #!/bin/sh
+          set -eu
+          APP_DST="/Applications/${APP_BASENAME}"
+          BUNDLE_ID="${BUNDLE_ID}"
+          LSREGISTER="/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister"
+          if [ -e "\${APP_DST}" ]; then
+            xattr -r -d com.apple.quarantine "\${APP_DST}" 2>/dev/null || true
+          fi
+          if [ -x "\${LSREGISTER}" ]; then
+            "\${LSREGISTER}" -dump 2>/dev/null | awk -v bid="\${BUNDLE_ID}" -v keep="\${APP_DST}" '
+              /^----/ {
+                if (id == bid && path != "" && path != keep) print path;
+                path = ""; id = ""; next;
+              }
+              /^[[:space:]]*path:[[:space:]]*/ {
+                line = \$0;
+                sub(/^[[:space:]]*path:[[:space:]]*/, "", line);
+                sub(/[[:space:]]+\\(0x[0-9a-fA-F]+\\)[[:space:]]*\$/, "", line);
+                path = line;
+              }
+              /^[[:space:]]*identifier:[[:space:]]*/ {
+                line = \$0;
+                sub(/^[[:space:]]*identifier:[[:space:]]*/, "", line);
+                id = line;
+              }
+              END {
+                if (id == bid && path != "" && path != keep) print path;
+              }
+            ' | while IFS= read -r stale; do
+              [ -n "\${stale}" ] && "\${LSREGISTER}" -u "\${stale}" >/dev/null 2>&1 || true
+            done
+            [ -e "\${APP_DST}" ] && "\${LSREGISTER}" -f "\${APP_DST}" >/dev/null 2>&1 || true
+          fi
+          CONSOLE_USER="\$(stat -f '%Su' /dev/console 2>/dev/null || true)"
+          if [ -n "\${CONSOLE_USER}" ] && [ "\${CONSOLE_USER}" != "root" ] && [ "\${CONSOLE_USER}" != "loginwindow" ]; then
+            CONSOLE_UID="\$(id -u "\${CONSOLE_USER}" 2>/dev/null || true)"
+            USER_PLIST="/Users/\${CONSOLE_USER}/Library/LaunchAgents/com.rustdesk.RustDeskLAN.server.plist"
+            if [ -n "\${CONSOLE_UID}" ] && [ -f "\${USER_PLIST}" ]; then
+              launchctl bootstrap "gui/\${CONSOLE_UID}" "\${USER_PLIST}" 2>/dev/null || launchctl kickstart -k "gui/\${CONSOLE_UID}/com.rustdesk.RustDeskLAN.server" 2>/dev/null || true
+            fi
+          fi
+          EOF
+          chmod 755 "${PKG_SCRIPTS}/postinstall"
+
+          pkgbuild \
+            --root "${PKG_APPS}" \
+            --component-plist "${PKG_COMPONENT_PLIST}" \
+            --scripts "${PKG_SCRIPTS}" \
+            --identifier "${BUNDLE_ID}.pkg" \
+            --version "${VERSION}" \
+            --install-location "/Applications" \
+            "${PKG_OUT}"
+          rm -rf "${PKG_STAGE}"
 
           # Create drag-and-drop .dmg (prefer create-dmg, fall back cleanly to hdiutil if Finder/AppleScript flakes).
           CREATE_DMG="$(command -v create-dmg || true)"

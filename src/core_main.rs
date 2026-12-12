@@ -387,6 +387,8 @@ pub fn core_main() -> Option<CoreMainAction> {
                 return None;
             }
         } else if args[0] == "--tray" {
+            #[cfg(target_os = "macos")]
+            crate::platform::refresh_bundle_registration_if_needed();
             if !crate::check_process("--tray", true) {
                 crate::tray::start_tray();
             }
@@ -404,6 +406,8 @@ pub fn core_main() -> Option<CoreMainAction> {
             crate::start_os_service();
             return None;
         } else if args[0] == "--server" {
+            #[cfg(target_os = "macos")]
+            crate::platform::refresh_bundle_registration_if_needed();
             log::info!("start --server with user {}", crate::username());
             #[cfg(target_os = "linux")]
             {
@@ -743,6 +747,10 @@ pub fn core_main() -> Option<CoreMainAction> {
         }
     }
     //_async_logger_holder.map(|x| x.flush());
+    #[cfg(target_os = "macos")]
+    if crate::platform::should_refresh_bundle_registration(&args) {
+        crate::platform::refresh_bundle_registration_if_needed();
+    }
     #[cfg(feature = "flutter")]
     return Some(CoreMainAction::StartUi(flutter_args));
     #[cfg(not(feature = "flutter"))]
