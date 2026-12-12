@@ -299,15 +299,22 @@ async fn start_query_session_count(sender: std::sync::mpsc::Sender<Data>) {
 }
 
 fn load_icon_from_asset() -> Option<image::DynamicImage> {
+    load_icon_from_asset_for_platform(cfg!(target_os = "macos"))
+}
+
+fn load_icon_from_asset_for_platform(is_macos: bool) -> Option<image::DynamicImage> {
+    if is_macos {
+        // macOS renders the tray icon as a template mask (`with_icon_as_template(true)`),
+        // so loading the opaque app icon at `assets/icon.png` produces a solid square.
+        return None;
+    }
     let Some(path) = std::env::current_exe().map_or(None, |x| x.parent().map(|x| x.to_path_buf()))
     else {
         return None;
     };
-    #[cfg(target_os = "macos")]
-    let path = path.join("../Frameworks/App.framework/Resources/flutter_assets/assets/icon.png");
     #[cfg(windows)]
     let path = path.join(r"data\flutter_assets\assets\icon.png");
-    #[cfg(target_os = "linux")]
+    #[cfg(not(windows))]
     let path = path.join(r"data/flutter_assets/assets/icon.png");
     if path.exists() {
         if let Ok(image) = image::open(path) {
@@ -315,4 +322,20 @@ fn load_icon_from_asset() -> Option<image::DynamicImage> {
         }
     }
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn macos_tray_skips_opaque_app_asset_and_uses_transparent_template() {
+        assert!(load_icon_from_asset_for_platform(true).is_none());
+        let icon = image::load_from_memory(include_bytes!("../res/mac-tray-dark-x2.png"))
+            .expect("embedded macOS template tray icon should decode")
+            .into_rgba8();
+        let has_transparent = icon.pixels().any(|p| p[3] == 0);
+        let has_opaque = icon.pixels().any(|p| p[3] == 255);
+        assert!(has_transparent && has_opaque);
+    }
 }
