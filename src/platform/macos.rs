@@ -2216,25 +2216,58 @@ pub fn elevate(args: Vec<&str>, prompt: &str) -> ResultType<bool> {
     }
 }
 
+const PRE_AUTH_WAKE_TIMEOUT_SECS: u64 = 60;
+const POST_AUTH_WAKE_TIMEOUT_SECS: u64 = 5;
+
+fn build_caffeinate_args(keep_display_awake: bool, timeout_secs: u64) -> Vec<String> {
+    let mut args = vec!["-u".to_string()];
+    if keep_display_awake {
+        args.push("-d".to_string());
+    }
+    args.push("-t".to_string());
+    args.push(timeout_secs.to_string());
+    args
+}
+
+fn spawn_display_wake(keep_display_awake: bool, timeout_secs: u64) {
+    let args = build_caffeinate_args(keep_display_awake, timeout_secs);
+    if let Ok(task) = Command::new("/usr/bin/caffeinate").args(&args).spawn() {
+        crate::server::CHILD_PROCESS.lock().unwrap().push(task);
+    }
+}
+
+pub fn wake_up_display() {
+    spawn_display_wake(true, PRE_AUTH_WAKE_TIMEOUT_SECS);
+    log::info!("wake up macos");
+}
+
 pub struct WakeLock(Option<keepawake::AwakeHandle>);
 
 impl WakeLock {
     pub fn new(display: bool, idle: bool, sleep: bool) -> Self {
-        WakeLock(
+        let lock = WakeLock(
             keepawake::Builder::new()
                 .display(display)
                 .idle(idle)
                 .sleep(sleep)
                 .create()
                 .ok(),
-        )
+        );
+        if display {
+            // Re-declare user activity after PreventUserIdleDisplaySleep is active so a display
+            // already dimming or asleep from the pre-auth wait wakes and stays on.
+            spawn_display_wake(false, POST_AUTH_WAKE_TIMEOUT_SECS);
+        }
+        lock
     }
 
     pub fn set_display(&mut self, display: bool) -> ResultType<()> {
-        self.0
-            .as_mut()
-            .map(|h| h.set_display(display))
-            .ok_or(anyhow!("no AwakeHandle"))?
+        let handle = self.0.as_mut().ok_or(anyhow!("no AwakeHandle"))?;
+        handle.set_display(display)?;
+        if display {
+            spawn_display_wake(false, POST_AUTH_WAKE_TIMEOUT_SECS);
+        }
+        Ok(())
     }
 }
 
@@ -2438,5 +2471,17 @@ mod update_tests {
         );
         assert!(uninstall.contains("/Library/LaunchAgents/com.rustdesk.RustDeskLAN_server.plist"));
         assert!(!uninstall.contains("com.carriez.RustDesk_service"));
+    }
+
+    #[test]
+    fn caffeinate_wake_args_split_timeout_and_hold_display_before_auth() {
+        assert_eq!(
+            build_caffeinate_args(true, PRE_AUTH_WAKE_TIMEOUT_SECS),
+            vec!["-u", "-d", "-t", "60"]
+        );
+        assert_eq!(
+            build_caffeinate_args(false, POST_AUTH_WAKE_TIMEOUT_SECS),
+            vec!["-u", "-t", "5"]
+        );
     }
 }
