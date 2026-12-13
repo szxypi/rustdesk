@@ -358,6 +358,7 @@ class MacOSWindowCloseCoordinator {
     required Future<bool> Function() checkFullscreen,
     required Future<void> Function() exitFullscreen,
     required Future<void> Function() closeWindow,
+    bool Function()? isPendingFullscreenExit,
     bool Function()? shouldAbort,
     VoidCallback? onBeforeExitFullscreen,
     Duration pollInterval = const Duration(milliseconds: 50),
@@ -376,9 +377,14 @@ class MacOSWindowCloseCoordinator {
         return;
       }
 
-      if (await checkFullscreen()) {
+      final needsExit = await checkFullscreen();
+      final shouldWaitForLeave =
+          needsExit || (isPendingFullscreenExit?.call() ?? false);
+      if (shouldWaitForLeave) {
         onBeforeExitFullscreen?.call();
-        await exitFullscreen();
+        if (needsExit) {
+          await exitFullscreen();
+        }
 
         final completer = Completer<void>();
         _leaveFullscreenCompleter = completer;
@@ -395,19 +401,19 @@ class MacOSWindowCloseCoordinator {
           if (shouldAbort?.call() ?? false) {
             return;
           }
-          if (!await checkFullscreen()) {
+          // Wait for didExitFullScreen rather than breaking on checkFullscreen(),
+          // because AppKit clears styleMask(.fullScreen) mid-animation and will
+          // re-order the window onscreen in didExitFullScreen if orderOut runs early.
+          if (completer.isCompleted) {
             break;
           }
-          if (tick == retryTick) {
+          if (tick == retryTick && await checkFullscreen()) {
             await exitFullscreen();
           }
-          final waitFuture = completer.isCompleted
-              ? Future.delayed(pollInterval)
-              : Future.any([
-                  completer.future,
-                  Future.delayed(pollInterval),
-                ]);
-          await waitFuture;
+          await Future.any([
+            completer.future,
+            Future.delayed(pollInterval),
+          ]);
         }
         _leaveFullscreenCompleter = null;
 
@@ -446,6 +452,7 @@ class _DesktopTabState extends State<DesktopTab>
     with MultiWindowListener, WindowListener {
   final MacOSWindowCloseCoordinator _macOSCloseCoordinator =
       MacOSWindowCloseCoordinator();
+  bool _isFullScreenNative = false;
   bool _isClosingNonMacOS = false;
 
   bool get showLogo => widget.showLogo;
@@ -604,9 +611,24 @@ class _DesktopTabState extends State<DesktopTab>
   }
 
   @override
+  void onWindowEnterFullScreen() {
+    _isFullScreenNative = true;
+    super.onWindowEnterFullScreen();
+  }
+
+  @override
   void onWindowLeaveFullScreen() {
+    _isFullScreenNative = false;
     super.onWindowLeaveFullScreen();
     _macOSCloseCoordinator.notifyLeaveFullScreen();
+    if (isMacOS &&
+        !isMainWindow &&
+        mounted &&
+        controller.state.value.tabs.isEmpty &&
+        !_macOSCloseCoordinator.isClosing &&
+        kWindowId != null) {
+      unawaited(closeEmptySubWindowMacOS(controller, kWindowId!));
+    }
   }
 
   Future<void> _closeFromController() =>
@@ -639,6 +661,7 @@ class _DesktopTabState extends State<DesktopTab>
           confirmClose: () async => true,
           checkFullscreen: () => windowManager.isFullScreen(),
           exitFullscreen: () => windowManager.setFullScreen(false),
+          isPendingFullscreenExit: () => _isFullScreenNative,
           shouldAbort: () => !mounted,
           closeWindow: () async {
             if (rustDeskWinManager.getActiveWindows().contains(kMainWindowId)) {
@@ -666,6 +689,7 @@ class _DesktopTabState extends State<DesktopTab>
           },
           checkFullscreen: () => wc.isFullScreen(),
           exitFullscreen: () => wc.setFullscreen(false),
+          isPendingFullscreenExit: () => _isFullScreenNative,
           onBeforeExitFullscreen: () {
             if (stateGlobal.fullscreen.isTrue) {
               stateGlobal.setFullscreen(false, procWnd: false);

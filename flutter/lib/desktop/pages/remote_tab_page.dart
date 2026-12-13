@@ -449,6 +449,9 @@ class _ConnectionTabPageState extends State<ConnectionTabPage> {
         await setNewConnectWindowFrame(windowId(), id!, prePeerCount,
             WindowType.RemoteDesktop, display, screenRect);
         Future.delayed(Duration(milliseconds: isWindows ? 100 : 0), () async {
+          if (!mounted || tabController.state.value.tabs.isEmpty) {
+            return;
+          }
           await windowOnTop(windowId());
         });
       });

@@ -412,6 +412,9 @@ class _ViewCameraTabPageState extends State<ViewCameraTabPage> {
         await setNewConnectWindowFrame(windowId(), id!, prePeerCount,
             WindowType.ViewCamera, display, screenRect);
         Future.delayed(Duration(milliseconds: isWindows ? 100 : 0), () async {
+          if (!mounted || tabController.state.value.tabs.isEmpty) {
+            return;
+          }
           await windowOnTop(windowId());
         });
       });

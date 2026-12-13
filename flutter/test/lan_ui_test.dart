@@ -535,6 +535,58 @@ void main() {
       expect(closeCalls, 1);
       expect(coordinator.isClosing, isFalse);
 
+      // 1b. AppKit drops styleMask(.fullScreen) mid-animation before
+      //     windowDidExitFullScreen fires; coordinator must still wait for
+      //     notifyLeaveFullScreen() rather than hiding early.
+      fullscreen = true;
+      exitCalls = 0;
+      closeCalls = 0;
+      final midTransitionClose = coordinator.run(
+        beforeClose: () async {},
+        confirmClose: () async => true,
+        checkFullscreen: () async => fullscreen,
+        exitFullscreen: () async {
+          exitCalls++;
+          fullscreen = false;
+        },
+        closeWindow: () async => closeCalls++,
+        pollInterval: const Duration(milliseconds: 5),
+        retryExitAfter: const Duration(milliseconds: 20),
+        maxWait: const Duration(milliseconds: 200),
+        postExitDelay: const Duration(milliseconds: 5),
+      );
+      await Future<void>.delayed(const Duration(milliseconds: 35));
+      expect(exitCalls, 1);
+      expect(closeCalls, 0);
+      coordinator.notifyLeaveFullScreen();
+      await midTransitionClose;
+      expect(closeCalls, 1);
+
+      // 1c. If user already triggered fullscreen exit (styleMask is false,
+      //     didExitFullScreen still pending), wait without re-toggling.
+      var pendingLeave = true;
+      exitCalls = 0;
+      closeCalls = 0;
+      final pendingLeaveClose = coordinator.run(
+        beforeClose: () async {},
+        confirmClose: () async => true,
+        checkFullscreen: () async => false,
+        exitFullscreen: () async => exitCalls++,
+        isPendingFullscreenExit: () => pendingLeave,
+        closeWindow: () async => closeCalls++,
+        pollInterval: const Duration(milliseconds: 5),
+        retryExitAfter: const Duration(milliseconds: 20),
+        maxWait: const Duration(milliseconds: 200),
+        postExitDelay: const Duration(milliseconds: 5),
+      );
+      await Future<void>.delayed(const Duration(milliseconds: 30));
+      expect(exitCalls, 0);
+      expect(closeCalls, 0);
+      pendingLeave = false;
+      coordinator.notifyLeaveFullScreen();
+      await pendingLeaveClose;
+      expect(closeCalls, 1);
+
       // 2. If a new tab opens before hide runs, close aborts without hiding.
       var abortedCloseCalls = 0;
       var hasNewTab = false;

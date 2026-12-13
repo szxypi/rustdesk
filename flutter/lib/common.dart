@@ -2237,6 +2237,9 @@ Future<bool> restoreWindowPosition(WindowType type,
         await restoreFrame();
         // An duration is needed to avoid the window being restored after maximized.
         Future.delayed(Duration(milliseconds: 300), () async {
+          if (!await _canEnterSubWindowFullscreen(windowId)) {
+            return;
+          }
           await wc.maximize();
         });
       } else {
