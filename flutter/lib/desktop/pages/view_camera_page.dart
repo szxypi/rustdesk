@@ -205,7 +205,7 @@ class _ViewCameraPageState extends State<ViewCameraPage>
   void onWindowEnterFullScreen() {
     super.onWindowEnterFullScreen();
     if (isMacOS) {
-      stateGlobal.setFullscreen(true);
+      stateGlobal.setFullscreen(true, procWnd: false);
     }
   }
 
@@ -213,7 +213,7 @@ class _ViewCameraPageState extends State<ViewCameraPage>
   void onWindowLeaveFullScreen() {
     super.onWindowLeaveFullScreen();
     if (isMacOS) {
-      stateGlobal.setFullscreen(false);
+      stateGlobal.setFullscreen(false, procWnd: false);
     }
   }
 

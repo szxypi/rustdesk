@@ -9,6 +9,7 @@ import 'package:flutter_hbb/desktop/widgets/tabbar_widget.dart';
 import 'package:flutter_hbb/models/input_model.dart';
 import 'package:flutter_hbb/models/peer_model.dart';
 import 'package:flutter_hbb/models/ui_option_cache.dart';
+import 'package:flutter_hbb/utils/multi_window_manager.dart';
 import 'package:flutter_test/flutter_test.dart';
 
 void main() {
@@ -622,6 +623,82 @@ void main() {
       expect(handlerCalled, 1);
       tabController.detachWindowCloseHandler(handler);
       expect(await tabController.requestWindowClose(), isFalse);
+
+      // 4. Sub-window steady-state fullscreen closes directly without running
+      //    toggleFullScreen(false) animation.
+      exitCalls = 0;
+      closeCalls = 0;
+      await coordinator.run(
+        beforeClose: () async {},
+        confirmClose: () async => true,
+        checkFullscreen: () async => true,
+        exitFullscreen: () async => exitCalls++,
+        destroyDirectly: true,
+        isEnteringFullscreen: () => false,
+        isPendingFullscreenExit: () => false,
+        closeWindow: () async => closeCalls++,
+        postExitDelay: const Duration(milliseconds: 5),
+      );
+      expect(exitCalls, 0);
+      expect(closeCalls, 1);
+
+      // 5. Sub-window mid-enter-fullscreen waits for didEnterFullScreen before closing.
+      exitCalls = 0;
+      closeCalls = 0;
+      final midEnterClose = coordinator.run(
+        beforeClose: () async {},
+        confirmClose: () async => true,
+        checkFullscreen: () async => true,
+        exitFullscreen: () async => exitCalls++,
+        destroyDirectly: true,
+        isEnteringFullscreen: () => true,
+        isPendingFullscreenExit: () => false,
+        closeWindow: () async => closeCalls++,
+        pollInterval: const Duration(milliseconds: 5),
+        maxWait: const Duration(milliseconds: 200),
+        postExitDelay: const Duration(milliseconds: 5),
+      );
+      await Future<void>.delayed(const Duration(milliseconds: 25));
+      expect(closeCalls, 0);
+      coordinator.notifyEnterFullScreen();
+      await midEnterClose;
+      expect(exitCalls, 0);
+      expect(closeCalls, 1);
+
+      // 6. Sub-window mid-exit-fullscreen waits for didExitFullScreen before closing.
+      exitCalls = 0;
+      closeCalls = 0;
+      final midExitDestroy = coordinator.run(
+        beforeClose: () async {},
+        confirmClose: () async => true,
+        checkFullscreen: () async => false,
+        exitFullscreen: () async => exitCalls++,
+        destroyDirectly: true,
+        isEnteringFullscreen: () => false,
+        isPendingFullscreenExit: () => true,
+        closeWindow: () async => closeCalls++,
+        pollInterval: const Duration(milliseconds: 5),
+        maxWait: const Duration(milliseconds: 200),
+        postExitDelay: const Duration(milliseconds: 5),
+      );
+      await Future<void>.delayed(const Duration(milliseconds: 25));
+      expect(closeCalls, 0);
+      coordinator.notifyLeaveFullScreen();
+      await midExitDestroy;
+      expect(exitCalls, 0);
+      expect(closeCalls, 1);
+
+      // 7. RustDeskMultiWindowManager.destroySubWindow removes the window from
+      //    tracking lists and invokes native close.
+      await rustDeskWinManager.registerActiveWindow(42);
+      await rustDeskWinManager.unregisterActiveWindow(42);
+      int? closedId;
+      await rustDeskWinManager.destroySubWindow(
+        42,
+        closeWindow: (id) async => closedId = id,
+      );
+      expect(closedId, 42);
+      expect(rustDeskWinManager.getActiveWindows().contains(42), isFalse);
     });
   });
 }

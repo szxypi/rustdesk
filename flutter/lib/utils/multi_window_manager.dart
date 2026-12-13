@@ -552,6 +552,37 @@ class RustDeskMultiWindowManager {
     await _notifyActiveWindow();
   }
 
+  /// Close and remove a sub-window from tracking so macOS tears down its
+  /// native NSWindow and fullscreen Space cleanly instead of hiding a black
+  /// empty canvas.
+  Future<void> destroySubWindow(
+    int windowId, {
+    @visibleForTesting Future<void> Function(int windowId)? closeWindow,
+  }) async {
+    if (windowId == kMainWindowId) {
+      return;
+    }
+    _activeWindows.remove(windowId);
+    _inactiveWindows.remove(windowId);
+    for (final type in WindowType.values) {
+      if (type != WindowType.Main) {
+        _findWindowsByType(type).remove(windowId);
+      }
+    }
+    try {
+      if (closeWindow != null) {
+        await closeWindow(windowId);
+      } else {
+        final wc = WindowController.fromWindowId(windowId);
+        await wc.setPreventClose(false);
+        await wc.close();
+      }
+    } catch (e) {
+      debugPrint('Failed to destroy sub-window $windowId: $e');
+    }
+    await _notifyActiveWindow();
+  }
+
   void registerActiveWindowListener(AsyncCallback callback) {
     _windowActiveCallbacks.add(callback);
   }

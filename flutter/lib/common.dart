@@ -1890,6 +1890,14 @@ Future<void> saveWindowPosition(WindowType type,
       }
       break;
   }
+  if (isMacOS &&
+      !isFullscreen &&
+      !isMaximized &&
+      sz != null &&
+      (sz!.width < 100 || sz!.height < 100)) {
+    debugPrint("Invalid macOS frame size: $sz, ignore saving position");
+    return;
+  }
   if (isWindows && position != null) {
     const kMinOffset = -10000;
     const kMaxOffset = 10000;

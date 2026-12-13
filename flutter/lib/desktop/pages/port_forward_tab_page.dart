@@ -141,7 +141,11 @@ class _PortForwardTabPageState extends State<PortForwardTabPage> {
 
   void onRemoveId(String id) {
     if (tabController.state.value.tabs.isEmpty) {
-      WindowController.fromWindowId(windowId()).close();
+      if (isMacOS) {
+        closeEmptySubWindowMacOS(tabController, windowId());
+      } else {
+        WindowController.fromWindowId(windowId()).close();
+      }
     }
   }
 
