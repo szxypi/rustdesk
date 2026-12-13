@@ -211,7 +211,15 @@ impl TransferJob {
         (*confirmed == file_num).then_some(*offset)
     }
 
+    pub async fn flush_download(&mut self) -> ResultType<()> {
+        if let Some(DataStream::FileStream(stream)) = self.data_stream.as_mut() {
+            stream.flush().await?;
+        }
+        Ok(())
+    }
+
     async fn start_download_file(&mut self, file_num: i32) -> ResultType<()> {
+        self.flush_download().await?;
         let result = self.finish_download();
         self.data_stream.take();
         result?;
@@ -298,8 +306,21 @@ impl TransferJob {
             bail!("download file stream is missing");
         };
         stream.write_all(&data).await?;
-        stream.flush().await?;
-        self.finished_size += data.len() as u64;
+        let file_size = self
+            .files
+            .get(self.file_num as usize)
+            .map(|entry| entry.size)
+            .unwrap_or(0);
+        let new_finished = self.finished_size + data.len() as u64;
+        // Skip per-block flush stalls during multi-block streaming; flush only on tail/small blocks
+        // or when file size is unknown (unit tests) so drop/finish_download remain immediately consistent.
+        if data.len() < super::FILE_TRANSFER_BLOCK_SIZE
+            || file_size == 0
+            || new_finished >= file_size
+        {
+            stream.flush().await?;
+        }
+        self.finished_size = new_finished;
         self.transferred += block.data.len() as u64;
         Ok(())
     }

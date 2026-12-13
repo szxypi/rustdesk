@@ -396,22 +396,32 @@ impl Encoder {
     }
 
     pub fn use_i444(config: &EncoderCfg) -> bool {
-        let decodings = PEER_DECODINGS.lock().unwrap().clone();
-        let prefer_i444 = decodings
-            .iter()
-            .all(|d| d.1.prefer_chroma == Chroma::I444.into());
-        let i444_useable = match config {
+        let is_vp9 = match config {
             EncoderCfg::VPX(vpx) => match vpx.codec {
-                VpxVideoCodecId::VP8 => false,
-                VpxVideoCodecId::VP9 => decodings.iter().all(|d| d.1.i444.vp9),
+                VpxVideoCodecId::VP8 => return false,
+                VpxVideoCodecId::VP9 => true,
             },
-            EncoderCfg::AOM(_) => decodings.iter().all(|d| d.1.i444.av1),
+            EncoderCfg::AOM(_) => false,
             #[cfg(feature = "hwcodec")]
-            EncoderCfg::HWRAM(_) => false,
+            EncoderCfg::HWRAM(_) => return false,
             #[cfg(feature = "vram")]
-            EncoderCfg::VRAM(_) => false,
+            EncoderCfg::VRAM(_) => return false,
         };
-        prefer_i444 && i444_useable && !decodings.is_empty()
+        let decodings = PEER_DECODINGS.lock().unwrap();
+        if decodings.is_empty() {
+            return false;
+        }
+        let prefer_i444 = decodings
+            .values()
+            .all(|d| d.prefer_chroma == Chroma::I444.into());
+        if !prefer_i444 {
+            return false;
+        }
+        if is_vp9 {
+            decodings.values().all(|d| d.i444.vp9)
+        } else {
+            decodings.values().all(|d| d.i444.av1)
+        }
     }
 }
 
@@ -717,9 +727,11 @@ impl Decoder {
                 last_frame = frame;
             }
         }
-        for frame in decoder.flush()? {
-            drop(last_frame);
-            last_frame = frame;
+        if last_frame.is_null() {
+            for frame in decoder.flush()? {
+                drop(last_frame);
+                last_frame = frame;
+            }
         }
         if last_frame.is_null() {
             Ok(false)
@@ -744,9 +756,11 @@ impl Decoder {
                 last_frame = frame;
             }
         }
-        for frame in decoder.flush()? {
-            drop(last_frame);
-            last_frame = frame;
+        if last_frame.is_null() {
+            for frame in decoder.flush()? {
+                drop(last_frame);
+                last_frame = frame;
+            }
         }
         if last_frame.is_null() {
             Ok(false)

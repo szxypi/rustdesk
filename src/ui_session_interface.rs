@@ -1966,6 +1966,9 @@ impl<T: InvokeUiSession> Interface for Session<T> {
     }
 
     fn swap_modifier_mouse(&self, msg: &mut base::protos::message::MouseEvent) {
+        if msg.modifiers.is_empty() {
+            return;
+        }
         let allow_swap_key = self.get_toggle_option("allow_swap_key".to_string());
         if allow_swap_key {
             msg.modifiers = msg

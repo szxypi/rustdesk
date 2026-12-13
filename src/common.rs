@@ -2549,7 +2549,8 @@ pub struct ThrottledInterval {
 }
 
 impl ThrottledInterval {
-    pub fn new(i: Interval) -> ThrottledInterval {
+    pub fn new(mut i: Interval) -> ThrottledInterval {
+        i.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         let period = i.period();
         ThrottledInterval {
             interval: i,

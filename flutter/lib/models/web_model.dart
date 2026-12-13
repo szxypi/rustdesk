@@ -127,6 +127,10 @@ class PlatformFFI {
     throw UnimplementedError();
   }
 
+  bool sendMouseFast(
+      SessionID sessionId, int mask, int x, int y, int modifiers) =>
+      false;
+
   Uint8List? getRgba(SessionID sessionId, int display, int bufSize) {
     throw UnimplementedError();
   }

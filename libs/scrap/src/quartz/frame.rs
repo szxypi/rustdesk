@@ -5,7 +5,7 @@ use super::ffi::*;
 pub struct Frame {
     surface: IOSurfaceRef,
     inner: &'static [u8],
-    bgra: Vec<u8>,
+    bgra: &'static [u8],
     bgra_stride: usize,
 }
 
@@ -24,7 +24,7 @@ impl Frame {
         Frame {
             surface,
             inner,
-            bgra: Vec::new(),
+            bgra: &[],
             bgra_stride: 0,
         }
     }
@@ -40,14 +40,22 @@ impl Frame {
 
     pub fn surface_to_bgra<'a>(&'a mut self, h: usize) {
         unsafe {
-            let plane0 = IOSurfaceGetBaseAddressOfPlane(self.surface, 0);
-            self.bgra_stride = IOSurfaceGetBytesPerRowOfPlane(self.surface, 0);
-            self.bgra.resize(self.bgra_stride * h, 0);
-            std::ptr::copy_nonoverlapping(
-                plane0 as _,
-                self.bgra.as_mut_ptr(),
-                self.bgra_stride * h,
-            );
+            let plane0 = IOSurfaceGetBaseAddressOfPlane(self.surface, 0) as *const u8;
+            let stride = IOSurfaceGetBytesPerRowOfPlane(self.surface, 0);
+            if !plane0.is_null() && stride > 0 {
+                let base = self.inner.as_ptr() as usize;
+                let end = base.saturating_add(self.inner.len());
+                let p0 = plane0 as usize;
+                if p0 >= base && p0 < end {
+                    let avail = end - p0;
+                    let len = stride.saturating_mul(h).min(avail);
+                    self.bgra_stride = stride;
+                    self.bgra = slice::from_raw_parts(plane0, len);
+                    return;
+                }
+            }
+            self.bgra_stride = stride;
+            self.bgra = self.inner;
         }
     }
 }
@@ -55,7 +63,7 @@ impl Frame {
 impl ops::Deref for Frame {
     type Target = [u8];
     fn deref<'a>(&'a self) -> &'a [u8] {
-        &self.bgra
+        self.bgra
     }
 }
 

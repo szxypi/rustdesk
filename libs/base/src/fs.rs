@@ -882,7 +882,7 @@ impl TransferJob {
                 if file_num != self.file_num as usize || self.data_stream.is_none() {
                     self.modify_time();
                     if let Some(DataStream::FileStream(file)) = self.data_stream.as_mut() {
-                        file.sync_all().await?;
+                        file.flush().await?;
                     }
                     self.file_num = block.file_num;
                     let entry = &self.files[file_num];

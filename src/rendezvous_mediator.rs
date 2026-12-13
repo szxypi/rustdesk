@@ -1475,26 +1475,31 @@ async fn direct_server(server: ServerPtr) {
                 crate::lan::set_direct_server_status(false, 0, String::new());
                 continue;
             }
-            if let Ok(Ok((stream, addr))) = hbb_common::timeout(1000, l.accept()).await {
-                crate::lan::configure_lan_tcp_socket(&stream);
-                log::info!("direct LAN access from {} on port {}", addr, active_port);
-                let local_addr = stream
-                    .local_addr()
-                    .unwrap_or(Config::get_any_listen_addr(true));
-                let server = server.clone();
-                tokio::spawn(async move {
-                    allow_err!(
-                        crate::server::create_direct_lan_connection(
-                            server,
-                            hbb_common::Stream::from(stream, local_addr),
-                            addr,
-                            ConnectionMeta::default(),
-                        )
-                        .await
-                    );
-                });
-            } else {
-                sleep(0.05).await;
+            match hbb_common::timeout(1000, l.accept()).await {
+                Ok(Ok((stream, addr))) => {
+                    crate::lan::configure_lan_tcp_socket(&stream);
+                    log::info!("direct LAN access from {} on port {}", addr, active_port);
+                    let local_addr = stream
+                        .local_addr()
+                        .unwrap_or(Config::get_any_listen_addr(true));
+                    let server = server.clone();
+                    tokio::spawn(async move {
+                        allow_err!(
+                            crate::server::create_direct_lan_connection(
+                                server,
+                                hbb_common::Stream::from(stream, local_addr),
+                                addr,
+                                ConnectionMeta::default(),
+                            )
+                            .await
+                        );
+                    });
+                }
+                Ok(Err(err)) => {
+                    log::debug!("direct LAN accept error: {}", err);
+                    sleep(0.05).await;
+                }
+                Err(_) => {}
             }
         } else {
             if disabled {

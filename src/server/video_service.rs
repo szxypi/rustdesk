@@ -52,7 +52,10 @@ use std::{
     collections::HashSet,
     io::ErrorKind::WouldBlock,
     ops::{Deref, DerefMut},
-    sync::Condvar,
+    sync::{
+        atomic::{AtomicUsize, Ordering},
+        Condvar,
+    },
     time::{self, Duration, Instant},
 };
 
@@ -240,6 +243,8 @@ lazy_static::lazy_static! {
     static ref SCREENSHOTS: Mutex<HashMap<(VideoSource, usize), Screenshot>> = Default::default();
 }
 
+static PENDING_SCREENSHOTS: AtomicUsize = AtomicUsize::new(0);
+
 struct Screenshot {
     sid: String,
     tx: Sender,
@@ -389,9 +394,9 @@ struct FramePacer {
 
 impl FramePacer {
     #[cfg(windows)]
-    const SPIN_TAIL: Duration = Duration::from_micros(1500);
+    const SPIN_TAIL: Duration = Duration::from_micros(300);
     #[cfg(not(windows))]
-    const SPIN_TAIL: Duration = Duration::from_micros(800);
+    const SPIN_TAIL: Duration = Duration::from_micros(200);
 
     fn new(now: Instant) -> Self {
         Self { next_deadline: now }
@@ -924,6 +929,9 @@ fn run(vs: VideoService) -> ResultType<()> {
     );
     let (mut second_instant, mut send_counter) = (Instant::now(), 0);
     let mut send_conn_ids: HashSet<i32> = HashSet::new();
+    let service_name = sp.name();
+    #[cfg(windows)]
+    let mut last_desktop_check = Instant::now();
     while sp.ok() {
         #[cfg(windows)]
         check_uac_switch(c.privacy_mode_id, c._capturer_privacy_mode_id)?;
@@ -934,7 +942,7 @@ fn run(vs: VideoService) -> ResultType<()> {
             client_record,
             &mut send_counter,
             &mut second_instant,
-            &sp.name(),
+            &service_name,
         )?;
         // On macOS, a refresh here would destroy a hardware encoder that has been fed a frame but
         // not yet produced its first packet, restarting the warm-up forever. Defer until it has;
@@ -975,7 +983,8 @@ fn run(vs: VideoService) -> ResultType<()> {
             check_privacy_mode_changed(&sp, display_idx, &c)?;
         }
         #[cfg(windows)]
-        {
+        if last_desktop_check.elapsed() >= Duration::from_millis(200) {
+            last_desktop_check = Instant::now();
             if crate::platform::windows::desktop_changed()
                 && !crate::portable_service::client::running()
             {
@@ -998,9 +1007,18 @@ fn run(vs: VideoService) -> ResultType<()> {
             Ok(frame) => {
                 repeat_encode_counter = 0;
                 if frame.valid() {
-                    let screenshot_key = (vs.source, display_idx);
-                    let screenshot = SCREENSHOTS.lock().unwrap().remove(&screenshot_key);
+                    let screenshot = if PENDING_SCREENSHOTS.load(Ordering::Relaxed) > 0 {
+                        let screenshot_key = (vs.source, display_idx);
+                        let removed = SCREENSHOTS.lock().unwrap().remove(&screenshot_key);
+                        if removed.is_some() {
+                            PENDING_SCREENSHOTS.fetch_sub(1, Ordering::Relaxed);
+                        }
+                        removed
+                    } else {
+                        None
+                    };
                     if let Some(mut screenshot) = screenshot {
+                        let screenshot_key = (vs.source, display_idx);
                         let restore_vram = screenshot.restore_vram;
                         let (msg, w, h, data) = match &frame {
                             scrap::Frame::PixelBuffer(f) => match get_rgba_from_pixelbuf(f) {
@@ -1028,10 +1046,14 @@ fn run(vs: VideoService) -> ResultType<()> {
                                     #[cfg(all(windows, feature = "vram"))]
                                     VRamEncoder::set_not_use(sp.name(), true);
                                     screenshot.restore_vram = true;
-                                    SCREENSHOTS
+                                    if SCREENSHOTS
                                         .lock()
                                         .unwrap()
-                                        .insert(screenshot_key, screenshot);
+                                        .insert(screenshot_key, screenshot)
+                                        .is_none()
+                                    {
+                                        PENDING_SCREENSHOTS.fetch_add(1, Ordering::Relaxed);
+                                    }
                                     _raii.try_vram = false;
                                     bail!("SWITCH");
                                 }
@@ -1054,6 +1076,7 @@ fn run(vs: VideoService) -> ResultType<()> {
                         ms,
                         &mut encoder,
                         recorder.clone(),
+                        record_incoming,
                         &mut encode_fail_counter,
                         &mut first_frame,
                         &mut encoder_warmed_up,
@@ -1129,6 +1152,7 @@ fn run(vs: VideoService) -> ResultType<()> {
                             ms,
                             &mut encoder,
                             recorder.clone(),
+                            record_incoming,
                             &mut encode_fail_counter,
                             &mut first_frame,
                             &mut encoder_warmed_up,
@@ -1446,7 +1470,7 @@ fn check_privacy_mode_changed(
                 back_notification::PrivacyModeState::PrvOnByOther,
                 "".to_owned(),
             );
-            sp.send_to_others(msg_out, privacy_mode_id_2);
+            sp.send_to_others_ref(msg_out, privacy_mode_id_2);
         }
         log::info!("switch due to privacy mode changed");
         try_broadcast_display_changed(&sp, display_idx, ci, true).ok();
@@ -1483,6 +1507,7 @@ fn handle_one_frame(
         ms,
         encoder,
         recorder,
+        true,
         encode_fail_counter,
         first_frame,
         encoder_warmed_up,
@@ -1504,6 +1529,7 @@ fn handle_one_frame_into(
     ms: i64,
     encoder: &mut Encoder,
     recorder: Arc<Mutex<Option<Recorder>>>,
+    record_incoming: bool,
     encode_fail_counter: &mut usize,
     first_frame: &mut bool,
     encoder_warmed_up: &mut bool,
@@ -1531,11 +1557,13 @@ fn handle_one_frame_into(
             vf.display = display as _;
             let mut msg = Message::new();
             msg.set_video_frame(vf);
-            recorder
-                .lock()
-                .unwrap()
-                .as_mut()
-                .map(|r| r.write_message(&msg, width, height));
+            if record_incoming {
+                recorder
+                    .lock()
+                    .unwrap()
+                    .as_mut()
+                    .map(|r| r.write_message(&msg, width, height));
+            }
             sp.send_video_frame_into(msg, send_conn_ids);
         }
         Err(e) => {
@@ -1620,7 +1648,7 @@ fn try_broadcast_display_changed(
             make_display_changed_msg(display_idx, Some(display), VideoSource::Monitor)
         {
             let msg_out = Arc::new(msg_out);
-            sp.send_shared(msg_out.clone());
+            sp.send_shared_ref(msg_out.clone());
             // switch display may occur before the first video frame, add snapshot to send to new subscribers
             sp.snapshot(move |sps| {
                 sps.send_shared(msg_out.clone());
@@ -1721,14 +1749,21 @@ fn check_qos(
 }
 
 pub fn set_take_screenshot(source: VideoSource, display_idx: usize, sid: String, tx: Sender) {
-    SCREENSHOTS.lock().unwrap().insert(
-        (source, display_idx),
-        Screenshot {
-            sid,
-            tx,
-            restore_vram: false,
-        },
-    );
+    if SCREENSHOTS
+        .lock()
+        .unwrap()
+        .insert(
+            (source, display_idx),
+            Screenshot {
+                sid,
+                tx,
+                restore_vram: false,
+            },
+        )
+        .is_none()
+    {
+        PENDING_SCREENSHOTS.fetch_add(1, Ordering::Relaxed);
+    }
 }
 
 // We need to this function, because the `stride` may be larger than `width * 4`.

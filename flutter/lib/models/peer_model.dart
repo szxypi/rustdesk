@@ -265,34 +265,36 @@ class Peers extends ChangeNotifier {
   }
 
   void _updateOnlineState(Map<String, dynamic> evt) {
-    int changedCount = 0;
-    evt['onlines'].split(',').forEach((online) {
-      if (online.isEmpty) return;
-      for (var i = 0; i < peers.length; i++) {
-        if (peers[i].id == online ||
-            peers[i].ip == online ||
-            peers[i].lanConnectTarget == online) {
-          if (!peers[i].online) {
-            changedCount += 1;
-            peers[i].online = true;
-          }
-        }
-      }
-    });
+    final onlines = (evt['onlines'] as String)
+        .split(',')
+        .where((s) => s.isNotEmpty)
+        .toSet();
+    final offlines = (evt['offlines'] as String)
+        .split(',')
+        .where((s) => s.isNotEmpty)
+        .toSet();
+    if (onlines.isEmpty && offlines.isEmpty) return;
 
-    evt['offlines'].split(',').forEach((offline) {
-      if (offline.isEmpty) return;
-      for (var i = 0; i < peers.length; i++) {
-        if (peers[i].id == offline ||
-            peers[i].ip == offline ||
-            peers[i].lanConnectTarget == offline) {
-          if (peers[i].online) {
-            changedCount += 1;
-            peers[i].online = false;
-          }
+    int changedCount = 0;
+    for (var i = 0; i < peers.length; i++) {
+      final peer = peers[i];
+      if (onlines.contains(peer.id) ||
+          onlines.contains(peer.ip) ||
+          onlines.contains(peer.lanConnectTarget)) {
+        if (!peer.online) {
+          changedCount += 1;
+          peer.online = true;
         }
       }
-    });
+      if (offlines.contains(peer.id) ||
+          offlines.contains(peer.ip) ||
+          offlines.contains(peer.lanConnectTarget)) {
+        if (peer.online) {
+          changedCount += 1;
+          peer.online = false;
+        }
+      }
+    }
 
     if (changedCount > 0) {
       event = UpdateEvent.online;

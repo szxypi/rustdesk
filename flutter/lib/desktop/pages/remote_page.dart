@@ -1139,44 +1139,48 @@ class _ImagePaintState extends State<ImagePaint> {
 
     bool isViewOriginal() => c.viewStyle.style == kRemoteViewStyleOriginal;
 
-    Widget mouseRegion({required Widget child}) => Consumer<CursorModel>(
+    Widget mouseRegion({required Widget child}) => Selector<CursorModel, CursorData?>(
+          selector: (_, cursor) => cursor.cache,
           child: child,
-          builder: (context, cursor, cachedChild) => Obx(() {
-            double getCursorScale() {
-              if (isDesktop) {
-                return _getDesktopCursorScale(c, dpr);
-              } else {
-                return zoomCursor.value || isViewOriginal() ? s : 1.0;
+          builder: (context, _, cachedChild) {
+            final cursor = context.read<CursorModel>();
+            return Obx(() {
+              double getCursorScale() {
+                if (isDesktop) {
+                  return _getDesktopCursorScale(c, dpr);
+                } else {
+                  return zoomCursor.value || isViewOriginal() ? s : 1.0;
+                }
               }
-            }
 
-            return MouseRegion(
-                cursor: cursorOverImage.isTrue
-                    ? c.cursorEmbedded
-                        ? SystemMouseCursors.none
-                        // Hide cursor when relative mouse mode is active
-                        : widget.ffi.inputModel.relativeMouseMode.value
-                            ? SystemMouseCursors.none
-                            : keyboardEnabled.isTrue
-                                ? (() {
-                                    if (remoteCursorMoved.isTrue) {
-                                      _lastRemoteCursorMoved = true;
-                                      return SystemMouseCursors.none;
-                                    } else {
-                                      if (_lastRemoteCursorMoved) {
-                                        _lastRemoteCursorMoved = false;
-                                        _firstEnterImage.value = true;
+              return MouseRegion(
+                  cursor: cursorOverImage.isTrue
+                      ? c.cursorEmbedded
+                          ? SystemMouseCursors.none
+                          // Hide cursor when relative mouse mode is active
+                          : widget.ffi.inputModel.relativeMouseMode.value
+                              ? SystemMouseCursors.none
+                              : keyboardEnabled.isTrue
+                                  ? (() {
+                                      if (remoteCursorMoved.isTrue) {
+                                        _lastRemoteCursorMoved = true;
+                                        return SystemMouseCursors.none;
+                                      } else {
+                                        if (_lastRemoteCursorMoved) {
+                                          _lastRemoteCursorMoved = false;
+                                          _firstEnterImage.value = true;
+                                        }
+                                        return _buildCustomCursor(
+                                            cursor, getCursorScale());
                                       }
-                                      return _buildCustomCursor(
-                                          cursor, getCursorScale());
-                                    }
-                                  }())
-                                : _buildDisabledCursor(
-                                    cursor, getCursorScale())
-                    : MouseCursor.defer,
-                onHover: (evt) {},
-                child: cachedChild);
-          }),
+                                    }())
+                                  : _buildDisabledCursor(
+                                      cursor, getCursorScale())
+                      : MouseCursor.defer,
+                  onHover: (evt) {},
+                  child: cachedChild);
+            });
+          },
         );
     final useTextureRender =
         useTexture || widget.ffi.ffiModel.pi.forceTextureRender;

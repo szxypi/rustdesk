@@ -26,6 +26,8 @@ typedef F3 = Pointer<Uint8> Function(Pointer<Utf8>, int);
 typedef F3Dart = Pointer<Uint8> Function(Pointer<Utf8>, Int32);
 typedef F4 = Pointer<Uint8> Function(int, int, int, Pointer<UintPtr>);
 typedef F4Dart = Pointer<Uint8> Function(Uint64, Uint64, UintPtr, Pointer<UintPtr>);
+typedef F5 = int Function(int, int, int, int, int, int);
+typedef F5Dart = Uint8 Function(Uint64, Uint64, Int32, Int32, Int32, Uint8);
 typedef HandleEvent = Future<void> Function(Map<String, dynamic> evt);
 
 /// The Linux bundle keeps the core library at lib/librustdesk.so next to the
@@ -80,10 +82,11 @@ class PlatformFFI {
 
   F3? _session_get_rgba;
   F4? _session_get_rgba_frame;
+  F5? _session_send_mouse_fast;
   Pointer<UintPtr>? _rgbaLenPtr;
-  SessionID? _cachedRgbaSessionId;
-  int _cachedRgbaSessionHi = 0;
-  int _cachedRgbaSessionLo = 0;
+  SessionID? _cachedSessionId;
+  int _cachedSessionHi = 0;
+  int _cachedSessionLo = 0;
 
   static get localeName => Platform.localeName;
 
@@ -138,21 +141,35 @@ class PlatformFFI {
     );
   }
 
+  (int, int) _sessionIdPair(SessionID sessionId) {
+    if (_cachedSessionId != sessionId) {
+      final pair = sessionIdToU64Pair(sessionId);
+      _cachedSessionId = sessionId;
+      _cachedSessionHi = pair.$1;
+      _cachedSessionLo = pair.$2;
+    }
+    return (_cachedSessionHi, _cachedSessionLo);
+  }
+
+  /// Dispatch mouse event directly via integer arguments without JSON serialization.
+  /// Returns `false` if the native symbol is unavailable or the session is absent.
+  bool sendMouseFast(
+      SessionID sessionId, int mask, int x, int y, int modifiers) {
+    final fastFn = _session_send_mouse_fast;
+    if (fastFn == null) return false;
+    final pair = _sessionIdPair(sessionId);
+    return fastFn(pair.$1, pair.$2, mask, x, y, modifiers) != 0;
+  }
+
   /// Fetch the active RGBA frame pointer and byte size in a single FFI call without
   /// per-frame UTF-8 / `malloc` overhead, falling back cleanly if the symbol is absent.
   Uint8List? getRgbaFrame(SessionID sessionId, int display) {
     final fastFn = _session_get_rgba_frame;
     if (fastFn != null) {
-      if (_cachedRgbaSessionId != sessionId) {
-        final pair = sessionIdToU64Pair(sessionId);
-        _cachedRgbaSessionId = sessionId;
-        _cachedRgbaSessionHi = pair.$1;
-        _cachedRgbaSessionLo = pair.$2;
-      }
+      final pair = _sessionIdPair(sessionId);
       final outLen = _rgbaLenPtr ??= malloc<UintPtr>();
       outLen.value = 0;
-      final buffer =
-          fastFn(_cachedRgbaSessionHi, _cachedRgbaSessionLo, display, outLen);
+      final buffer = fastFn(pair.$1, pair.$2, display, outLen);
       final len = outLen.value;
       if (buffer == nullptr || len == 0) {
         return null;
@@ -215,6 +232,12 @@ class PlatformFFI {
             dylib.lookupFunction<F4Dart, F4>("session_get_rgba_frame");
       } catch (_) {
         _session_get_rgba_frame = null;
+      }
+      try {
+        _session_send_mouse_fast =
+            dylib.lookupFunction<F5Dart, F5>("session_send_mouse_fast");
+      } catch (_) {
+        _session_send_mouse_fast = null;
       }
       try {
         // SYSTEM user failed

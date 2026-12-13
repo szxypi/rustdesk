@@ -20,9 +20,12 @@ impl Capturer {
             quartz::PixelFormat::Argb8888,
             Default::default(),
             move |inner| {
-                if let Ok(mut f) = f.lock() {
-                    *f = Some(inner);
-                }
+                let _old = if let Ok(mut f) = f.lock() {
+                    f.replace(inner)
+                } else {
+                    None
+                };
+                drop(_old);
             },
         )
         .map_err(|_| io::Error::from(io::ErrorKind::Other))?;

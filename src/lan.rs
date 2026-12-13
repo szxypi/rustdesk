@@ -44,13 +44,16 @@ pub const LAN_TCP_NOTSENT_LOWAT_BYTES: i32 = 128 * 1024;
 
 /// Direct LAN TCP connect timeout (milliseconds).
 pub const LAN_CONNECT_TIMEOUT_MS: u64 = 5_000;
+/// Short probe timeout when opportunistically trying a cached numeric LAN peer ID
+/// before falling back to cloud rendezvous (real LAN SYN-ACK completes in <5 ms).
+pub const CACHED_LAN_PROBE_TIMEOUT_MS: u64 = 600;
 
 /// Maximum idle wait after last UDP discovery reply (milliseconds).
-const DISCOVERY_IDLE_TIMEOUT_MS: u128 = 2_000;
+const DISCOVERY_IDLE_TIMEOUT_MS: u128 = 600;
 
-/// Short TTL for cached IPC LAN status queries in separate UI processes.
-const IPC_LAN_STATUS_CACHE_MS: u128 = 500;
-/// Short TTL for cached local LAN IP enumeration (avoids repeated OS adapter scans on UI thread).
+/// TTL for cached IPC LAN status queries in separate UI processes (refreshed every 1s by persistent IPC).
+const IPC_LAN_STATUS_CACHE_MS: u128 = 2_500;
+/// Short TTL for cached local LAN IP/MAC enumeration (avoids repeated OS adapter scans).
 const LOCAL_LAN_IPS_CACHE_TTL: Duration = Duration::from_secs(5);
 
 static DIRECT_SERVER_RUNNING: AtomicBool = AtomicBool::new(false);
@@ -63,6 +66,8 @@ lazy_static! {
     static ref CACHED_IPC_LAN_STATUS: RwLock<Option<(Instant, LanServerStatus)>> =
         RwLock::new(None);
     static ref CACHED_LOCAL_LAN_IPS: RwLock<Option<(Instant, Vec<String>)>> = RwLock::new(None);
+    static ref CACHED_IP_MAC_MAP: RwLock<Option<(Instant, HashMap<IpAddr, String>)>> =
+        RwLock::new(None);
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -184,6 +189,12 @@ pub fn get_local_lan_server_status() -> LanServerStatus {
         port,
         configured_port,
         error: get_direct_server_bind_error(),
+    }
+}
+
+pub(crate) fn update_cached_ipc_lan_status(status: LanServerStatus) {
+    if let Ok(mut guard) = CACHED_IPC_LAN_STATUS.write() {
+        *guard = Some((Instant::now(), status));
     }
 }
 
@@ -395,6 +406,9 @@ fn sort_and_filter_lan_ips(raw: impl IntoIterator<Item = Ipv4Addr>) -> Vec<Strin
 
 pub fn invalidate_local_lan_ips_cache() {
     if let Ok(mut guard) = CACHED_LOCAL_LAN_IPS.write() {
+        *guard = None;
+    }
+    if let Ok(mut guard) = CACHED_IP_MAC_MAP.write() {
         *guard = None;
     }
 }
@@ -862,25 +876,36 @@ fn get_mac(ip: &IpAddr) -> String {
 }
 
 fn get_mac_by_ip(ip: &IpAddr) -> ResultType<String> {
-    for interface in default_net::get_interfaces() {
-        match ip {
-            IpAddr::V4(local_ipv4) => {
-                if interface.ipv4.iter().any(|x| x.addr == *local_ipv4) {
-                    if let Some(mac_addr) = interface.mac_addr {
-                        return Ok(mac_addr.address());
-                    }
-                }
-            }
-            IpAddr::V6(local_ipv6) => {
-                if interface.ipv6.iter().any(|x| x.addr == *local_ipv6) {
-                    if let Some(mac_addr) = interface.mac_addr {
-                        return Ok(mac_addr.address());
-                    }
-                }
+    if let Ok(guard) = CACHED_IP_MAC_MAP.read() {
+        if let Some((at, map)) = guard.as_ref() {
+            if at.elapsed() < LOCAL_LAN_IPS_CACHE_TTL {
+                return map
+                    .get(ip)
+                    .cloned()
+                    .ok_or_else(|| hbb_common::anyhow::anyhow!("No interface found for ip: {:?}", ip));
             }
         }
     }
-    bail!("No interface found for ip: {:?}", ip);
+    let mut map = HashMap::new();
+    for interface in default_net::get_interfaces() {
+        if let Some(mac_addr) = interface.mac_addr {
+            let mac = mac_addr.address();
+            for v4 in &interface.ipv4 {
+                map.entry(IpAddr::V4(v4.addr)).or_insert_with(|| mac.clone());
+            }
+            for v6 in &interface.ipv6 {
+                map.entry(IpAddr::V6(v6.addr)).or_insert_with(|| mac.clone());
+            }
+        }
+    }
+    let res = map
+        .get(ip)
+        .cloned()
+        .ok_or_else(|| hbb_common::anyhow::anyhow!("No interface found for ip: {:?}", ip));
+    if let Ok(mut guard) = CACHED_IP_MAC_MAP.write() {
+        *guard = Some((Instant::now(), map));
+    }
+    res
 }
 
 // Mainly from https://github.com/shellrow/default-net/blob/cf7ca24e7e6e8e566ed32346c9cfddab3f47e2d6/src/interface/shared.rs#L4
@@ -1096,10 +1121,23 @@ fn record_peer_runtime_meta(peer: &config::DiscoveryPeer, port: u16) {
     }
 }
 
+fn discovery_peers_equal(a: &[config::DiscoveryPeer], b: &[config::DiscoveryPeer]) -> bool {
+    a.len() == b.len()
+        && a.iter().zip(b.iter()).all(|(x, y)| {
+            x.id == y.id
+                && x.ip_mac == y.ip_mac
+                && x.username == y.username
+                && x.hostname == y.hostname
+                && x.platform == y.platform
+                && x.online == y.online
+        })
+}
+
 async fn handle_received_peers(
     mut rx: UnboundedReceiver<(config::DiscoveryPeer, u16)>,
 ) -> ResultType<()> {
     let mut peers = config::LanPeers::load().peers;
+    let mut last_persisted = peers.clone();
     peers.iter_mut().for_each(|peer| {
         peer.online = false;
     });
@@ -1120,8 +1158,11 @@ async fn handle_received_peers(
                     }
                     record_peer_runtime_meta(&peer, peer_port);
                     peers.insert(0, peer);
-                    if last_write_time.map(|t| t.elapsed().as_millis() > 300).unwrap_or(true) {
+                    if last_write_time.map(|t| t.elapsed().as_millis() > 300).unwrap_or(true)
+                        && !discovery_peers_equal(&peers, &last_persisted)
+                    {
                         config::LanPeers::store(&peers);
+                        last_persisted = peers.clone();
                         #[cfg(feature = "flutter")]
                         crate::flutter_ffi::main_load_lan_peers();
                         last_write_time = Some(Instant::now());
@@ -1134,9 +1175,11 @@ async fn handle_received_peers(
         }
     }
 
-    config::LanPeers::store(&peers);
-    #[cfg(feature = "flutter")]
-    crate::flutter_ffi::main_load_lan_peers();
+    if !discovery_peers_equal(&peers, &last_persisted) {
+        config::LanPeers::store(&peers);
+        #[cfg(feature = "flutter")]
+        crate::flutter_ffi::main_load_lan_peers();
+    }
     Ok(())
 }
 

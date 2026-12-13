@@ -378,7 +378,7 @@ fn run_pos(sp: EmptyExtraFieldService, state: &mut StatePos) -> ResultType<()> {
                 0
             }
         };
-        sp.send_without(msg_out, exclude);
+        sp.send_without_ref(msg_out, exclude);
     }
     state.cursor_pos = (x, y);
 

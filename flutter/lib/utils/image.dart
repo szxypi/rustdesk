@@ -103,6 +103,11 @@ class ImagePainter extends CustomPainter {
   double y;
   double scale;
 
+  static final Paint _paintDefault = Paint();
+  static final Paint _paintMedium = Paint()
+    ..filterQuality = FilterQuality.medium;
+  static final Paint _paintHigh = Paint()..filterQuality = FilterQuality.high;
+
   @override
   void paint(Canvas canvas, Size size) {
     if (image == null) return;
@@ -110,17 +115,17 @@ class ImagePainter extends CustomPainter {
     canvas.scale(scale, scale);
     // https://github.com/flutter/flutter/issues/76187#issuecomment-784628161
     // https://api.flutter-io.cn/flutter/dart-ui/FilterQuality.html
-    var paint = Paint();
+    var paint = _paintDefault;
     if ((scale - 1.0).abs() > 0.001) {
-      paint.filterQuality = FilterQuality.medium;
+      paint = _paintMedium;
       if (scale > 10.00000) {
-        paint.filterQuality = FilterQuality.high;
+        paint = _paintHigh;
       }
     }
     // It's strange that if (scale < 0.5 && paint.filterQuality == FilterQuality.medium)
     // The canvas.drawImage will not work on web
     if (isWeb) {
-      paint.filterQuality = FilterQuality.high;
+      paint = _paintHigh;
     }
     canvas.drawImage(
         image!, Offset(x.toInt().toDouble(), y.toInt().toDouble()), paint);
@@ -128,6 +133,10 @@ class ImagePainter extends CustomPainter {
 
   @override
   bool shouldRepaint(CustomPainter oldDelegate) {
-    return oldDelegate != this;
+    return oldDelegate is! ImagePainter ||
+        oldDelegate.image != image ||
+        oldDelegate.x != x ||
+        oldDelegate.y != y ||
+        oldDelegate.scale != scale;
   }
 }

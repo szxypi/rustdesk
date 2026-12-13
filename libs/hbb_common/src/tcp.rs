@@ -127,6 +127,34 @@ pub(crate) fn new_socket(addr: std::net::SocketAddr, reuse: bool) -> Result<TcpS
     Ok(socket)
 }
 
+#[inline]
+fn write_msg_into_bytes_mut(
+    msg: &impl Message,
+    plain_len: usize,
+    buf: &mut BytesMut,
+) -> ResultType<()> {
+    let payload_pos = buf.len();
+    buf.put_bytes(0, plain_len);
+    let write_res = {
+        let mut os =
+            protobuf::CodedOutputStream::bytes(&mut buf[payload_pos..payload_pos + plain_len]);
+        msg.write_to_with_cached_sizes(&mut os)
+            .and_then(|()| os.flush())
+            .map(|()| os.total_bytes_written() as usize)
+    };
+    match write_res {
+        Ok(written) if written == plain_len => Ok(()),
+        Ok(_) => {
+            buf.truncate(payload_pos);
+            bail!("protobuf serialized length mismatch");
+        }
+        Err(err) => {
+            buf.truncate(payload_pos);
+            Err(err.into())
+        }
+    }
+}
+
 impl FramedStream {
     pub async fn new<T: ToSocketAddrs + std::fmt::Display>(
         remote_addr: T,
@@ -223,9 +251,9 @@ impl FramedStream {
             let buf = self.0.write_buffer_mut();
             let rollback_len = buf.len();
             buf.reserve(plain_len);
-            if let Err(err) = msg.write_to_writer(&mut buf.writer()) {
+            if let Err(err) = write_msg_into_bytes_mut(msg, plain_len, buf) {
                 buf.truncate(rollback_len);
-                return Err(err.into());
+                return Err(err);
             }
         } else if let Some(key) = self.2.as_mut() {
             let cipher_len = plain_len
@@ -239,13 +267,9 @@ impl FramedStream {
             let tag_pos = buf.len();
             buf.put_bytes(0, secretbox::MACBYTES);
             let payload_pos = buf.len();
-            if let Err(err) = msg.write_to_writer(&mut buf.writer()) {
+            if let Err(err) = write_msg_into_bytes_mut(msg, plain_len, buf) {
                 buf.truncate(rollback_len);
-                return Err(err.into());
-            }
-            if buf.len() - payload_pos != plain_len {
-                buf.truncate(rollback_len);
-                bail!("protobuf serialized length mismatch");
+                return Err(err);
             }
             let tag = key.seal_in_place(&mut buf[payload_pos..]);
             buf[tag_pos..payload_pos].copy_from_slice(&tag.0);
@@ -255,14 +279,9 @@ impl FramedStream {
             let rollback_len = buf.len();
             buf.reserve(header_len + plain_len);
             write_frame_header(plain_len, buf)?;
-            let payload_pos = buf.len();
-            if let Err(err) = msg.write_to_writer(&mut buf.writer()) {
+            if let Err(err) = write_msg_into_bytes_mut(msg, plain_len, buf) {
                 buf.truncate(rollback_len);
-                return Err(err.into());
-            }
-            if buf.len() - payload_pos != plain_len {
-                buf.truncate(rollback_len);
-                bail!("protobuf serialized length mismatch");
+                return Err(err);
             }
         }
         if self.0.write_buffer().len() >= WRITE_FLUSH_HIGH_WATER_BYTES {
@@ -744,6 +763,60 @@ mod tests {
         // Short frame (< MACBYTES, > 1) must fail cleanly without panicking.
         let mut short = BytesMut::from(&[0u8; 4][..]);
         assert!(dec_inplace.dec(&mut short).is_err());
+    }
+
+    #[test]
+    fn test_write_msg_into_bytes_mut_matches_write_to_bytes() {
+        use crate::rendezvous_proto::{PeerDiscovery, RendezvousMessage};
+        for size in [0usize, 32, 8192, 256 * 1024] {
+            let mut msg = RendezvousMessage::new();
+            msg.set_peer_discovery(PeerDiscovery {
+                cmd: "ping".to_owned(),
+                hostname: "x".repeat(size),
+                ..Default::default()
+            });
+            let expected = msg.write_to_bytes().unwrap();
+            let plain_len = msg.compute_size() as usize;
+            let mut buf = BytesMut::with_capacity(plain_len);
+            write_msg_into_bytes_mut(&msg, plain_len, &mut buf).unwrap();
+            assert_eq!(&buf[..], &expected[..], "mismatch at size={size}");
+        }
+    }
+
+    #[test]
+    #[ignore = "microbenchmark: run with --release -- --ignored --nocapture"]
+    fn bench_protobuf_serialize_bytes_mut_ab() {
+        use crate::rendezvous_proto::{PeerDiscovery, RendezvousMessage};
+        use std::time::Instant;
+        let mut msg = RendezvousMessage::new();
+        msg.set_peer_discovery(PeerDiscovery {
+            cmd: "pong".to_owned(),
+            hostname: "workstation-01".to_owned(),
+            platform: "Linux".to_owned(),
+            ..Default::default()
+        });
+        const ITERS: usize = 100_000;
+        let mut buf = BytesMut::with_capacity(1024);
+
+        let t0 = Instant::now();
+        for _ in 0..ITERS {
+            buf.clear();
+            let _plain_len = msg.compute_size();
+            msg.write_to_writer(&mut (&mut buf).writer()).unwrap();
+        }
+        let legacy_ns = t0.elapsed().as_nanos() as f64 / ITERS as f64;
+
+        let t1 = Instant::now();
+        for _ in 0..ITERS {
+            buf.clear();
+            let plain_len = msg.compute_size() as usize;
+            write_msg_into_bytes_mut(&msg, plain_len, &mut buf).unwrap();
+        }
+        let fast_ns = t1.elapsed().as_nanos() as f64 / ITERS as f64;
+        println!(
+            "[BENCH protobuf serialize small msg] legacy_writer_8k={legacy_ns:.1} ns | direct_bytes={fast_ns:.1} ns | speedup={:.2}x",
+            legacy_ns / fast_ns.max(1e-9)
+        );
     }
 
     #[tokio::test]

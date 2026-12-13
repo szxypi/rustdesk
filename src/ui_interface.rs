@@ -98,6 +98,7 @@ lazy_static::lazy_static! {
     static ref OPTIONS : Arc<Mutex<HashMap<String, String>>> = Arc::new(Mutex::new(Config::get_options()));
     pub static ref SENDER : Mutex<mpsc::UnboundedSender<ipc::Data>> = Mutex::new(check_connect_status(true));
     static ref CHILDREN : Children = Default::default();
+    static ref CACHED_IPC_ID: Mutex<String> = Mutex::new(String::new());
 }
 
 #[cfg(target_os = "windows")]
@@ -113,7 +114,17 @@ pub fn get_id() -> String {
     #[cfg(any(target_os = "android", target_os = "ios"))]
     return Config::get_id();
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
-    return ipc::get_id();
+    {
+        let cached = CACHED_IPC_ID.lock().unwrap().clone();
+        if !cached.is_empty() {
+            return cached;
+        }
+        let id = ipc::get_id();
+        if !id.is_empty() {
+            *CACHED_IPC_ID.lock().unwrap() = id.clone();
+        }
+        id
+    }
 }
 
 #[inline]
@@ -1575,6 +1586,7 @@ async fn check_connect_status_(reconnect: bool, rx: mpsc::UnboundedReceiver<ipc:
                             }
                             Ok(Some(ipc::Data::Config((name, Some(value))))) => {
                                 if name == "id" {
+                                    *CACHED_IPC_ID.lock().unwrap() = value.clone();
                                     #[cfg(not(feature = "flutter"))]
                                     {
                                         id = value;
@@ -1582,6 +1594,9 @@ async fn check_connect_status_(reconnect: bool, rx: mpsc::UnboundedReceiver<ipc:
                                 } else if name == "temporary-password" {
                                     *TEMPORARY_PASSWD.lock().unwrap() = value;
                                 }
+                            }
+                            Ok(Some(ipc::Data::LanStatus(Some(status)))) => {
+                                crate::lan::update_cached_ipc_lan_status(status);
                             }
                             #[cfg(feature = "flutter")]
                             Ok(Some(ipc::Data::VideoConnCount(Some(n)))) => {
@@ -1641,6 +1656,7 @@ async fn check_connect_status_(reconnect: bool, rx: mpsc::UnboundedReceiver<ipc:
                         c.send(&ipc::Data::Options(None)).await.ok();
                         c.send(&ipc::Data::Config(("id".to_owned(), None))).await.ok();
                         c.send(&ipc::Data::Config(("temporary-password".to_owned(), None))).await.ok();
+                        c.send(&ipc::Data::LanStatus(None)).await.ok();
                         #[cfg(feature = "flutter")]
                         c.send(&ipc::Data::VideoConnCount(None)).await.ok();
                         c.send(&ipc::Data::ControlPermissionsRemoteModify(None)).await.ok();

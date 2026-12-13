@@ -1519,11 +1519,93 @@ class InputModel {
   }
 
   /// Send mouse movement event with distance in [x] and [y].
+  int _modifierBits() {
+    var bits = 0;
+    if (alt) bits |= 0x01;
+    if (ctrl) bits |= 0x02;
+    if (shift) bits |= 0x04;
+    if (command) bits |= 0x08;
+    return bits;
+  }
+
+  bool _trySendMouseFast(Map<String, dynamic> evtToPeer) {
+    for (final key in evtToPeer.keys) {
+      if (key != 'type' && key != 'buttons' && key != 'x' && key != 'y') {
+        return false;
+      }
+    }
+    final typeStr = evtToPeer['type'];
+    final int typeMask;
+    if (typeStr == null || typeStr == kMouseEventTypeDefault) {
+      typeMask = 0;
+    } else if (typeStr == kMouseEventTypeDown) {
+      typeMask = 1;
+    } else if (typeStr == kMouseEventTypeUp) {
+      typeMask = 2;
+    } else if (typeStr == 'wheel') {
+      typeMask = 3;
+    } else if (typeStr == 'trackpad') {
+      typeMask = 4;
+    } else if (typeStr == 'move_relative') {
+      typeMask = 5;
+    } else {
+      return false;
+    }
+    final btnStr = evtToPeer['buttons'];
+    final int btnMask;
+    if (btnStr == null || btnStr == '') {
+      btnMask = 0;
+    } else if (btnStr == 'left') {
+      btnMask = 0x01 << 3;
+    } else if (btnStr == 'right') {
+      btnMask = 0x02 << 3;
+    } else if (btnStr == 'wheel') {
+      btnMask = 0x04 << 3;
+    } else if (btnStr == 'back') {
+      btnMask = 0x08 << 3;
+    } else if (btnStr == 'forward') {
+      btnMask = 0x10 << 3;
+    } else {
+      return false;
+    }
+    final rawX = evtToPeer['x'];
+    final rawY = evtToPeer['y'];
+    final int x;
+    if (rawX == null) {
+      x = 0;
+    } else if (rawX is int) {
+      x = rawX;
+    } else if (rawX is String) {
+      final parsed = int.tryParse(rawX);
+      if (parsed == null) return false;
+      x = parsed;
+    } else {
+      return false;
+    }
+    final int y;
+    if (rawY == null) {
+      y = 0;
+    } else if (rawY is int) {
+      y = rawY;
+    } else if (rawY is String) {
+      final parsed = int.tryParse(rawY);
+      if (parsed == null) return false;
+      y = parsed;
+    } else {
+      return false;
+    }
+    return platformFFI.sendMouseFast(
+        sessionId, typeMask | btnMask, x, y, _modifierBits());
+  }
+
   Future<void> moveMouse(double x, double y) async {
     if (!keyboardPerm) return;
     if (isViewCamera) return;
     var x2 = x.toInt();
     var y2 = y.toInt();
+    if (platformFFI.sendMouseFast(sessionId, 0, x2, y2, _modifierBits())) {
+      return;
+    }
     await bind.sessionSendMouse(
         sessionId: sessionId,
         msg: json.encode(modify({'x': '$x2', 'y': '$y2'})));
@@ -1547,6 +1629,9 @@ class InputModel {
     _mobileDeltaRemainderX -= x;
     _mobileDeltaRemainderY -= y;
     if (x == 0 && y == 0) return;
+    if (platformFFI.sendMouseFast(sessionId, 5, x, y, _modifierBits())) {
+      return;
+    }
     await bind.sessionSendMouse(
         sessionId: sessionId,
         msg: json.encode(modify({
@@ -2281,6 +2366,10 @@ class InputModel {
       } else {
         _lastSentMouseMoveX = null;
         _lastSentMouseMoveY = null;
+      }
+      if (!evtToPeer.containsKey('relative_mouse_mode') &&
+          _trySendMouseFast(evtToPeer)) {
+        return evtToPeer;
       }
       bind.sessionSendMouse(
           sessionId: sessionId, msg: json.encode(modify(evtToPeer)));

@@ -448,7 +448,12 @@ impl Client {
                 let is_explicit_direct = hbb_common::is_ip_str(peer)
                     || hbb_common::is_domain_port_str(peer)
                     || !peer.trim().chars().all(|c| c.is_ascii_digit());
-                match Self::connect_lan_direct_tcp(&target.host, target.port).await {
+                let timeout_ms = if is_explicit_direct {
+                    crate::lan::LAN_CONNECT_TIMEOUT_MS
+                } else {
+                    crate::lan::CACHED_LAN_PROBE_TIMEOUT_MS
+                };
+                match Self::connect_lan_direct_tcp(&target.host, target.port, timeout_ms).await {
                     Ok(mut stream) => {
                         match Self::client_direct_lan_handshake(&mut stream).await {
                             Ok(()) => {
@@ -615,26 +620,25 @@ impl Client {
         }
     }
 
-    async fn connect_lan_direct_tcp(host: &str, port: u16) -> ResultType<Stream> {
-        let mut addrs: Vec<SocketAddr> = match timeout(
-            crate::lan::LAN_CONNECT_TIMEOUT_MS,
-            tokio::net::lookup_host((host, port)),
-        )
-        .await
-        {
-            Ok(Ok(iter)) => iter.collect(),
-            Ok(Err(err)) => {
-                bail!(
-                    "LAN connection failed: unable to resolve '{}' ({}). Verify the LAN IP/hostname.",
-                    host,
-                    err
-                );
-            }
-            Err(_) => {
-                bail!(
-                    "LAN connection failed: timed out resolving '{}'. Verify the LAN IP/hostname.",
-                    host
-                );
+    async fn connect_lan_direct_tcp(host: &str, port: u16, timeout_ms: u64) -> ResultType<Stream> {
+        let mut addrs: Vec<SocketAddr> = if let Ok(ip) = host.parse::<std::net::IpAddr>() {
+            vec![SocketAddr::new(ip, port)]
+        } else {
+            match timeout(timeout_ms, tokio::net::lookup_host((host, port))).await {
+                Ok(Ok(iter)) => iter.collect(),
+                Ok(Err(err)) => {
+                    bail!(
+                        "LAN connection failed: unable to resolve '{}' ({}). Verify the LAN IP/hostname.",
+                        host,
+                        err
+                    );
+                }
+                Err(_) => {
+                    bail!(
+                        "LAN connection failed: timed out resolving '{}'. Verify the LAN IP/hostname.",
+                        host
+                    );
+                }
             }
         };
 
@@ -649,12 +653,7 @@ impl Client {
 
         let mut last_err: Option<String> = None;
         for addr in addrs {
-            match timeout(
-                crate::lan::LAN_CONNECT_TIMEOUT_MS,
-                tokio::net::TcpStream::connect(addr),
-            )
-            .await
-            {
+            match timeout(timeout_ms, tokio::net::TcpStream::connect(addr)).await {
                 Ok(Ok(tcp_stream)) => {
                     crate::lan::configure_lan_tcp_socket(&tcp_stream);
                     let local_addr = tcp_stream
@@ -6237,8 +6236,11 @@ mod kx_tests {
             assert!(got);
         });
 
-        let mut client_stream =
-            Client::connect_lan_direct_tcp("127.0.0.1", addr.port())
+        let mut client_stream = Client::connect_lan_direct_tcp(
+            "127.0.0.1",
+            addr.port(),
+            crate::lan::LAN_CONNECT_TIMEOUT_MS,
+        )
                 .await
                 .unwrap();
         Client::client_direct_lan_handshake(&mut client_stream)

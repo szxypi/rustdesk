@@ -11,7 +11,6 @@ use std::{
 
 use anyhow::{anyhow, Result};
 use rand::Rng;
-use regex::Regex;
 use serde as de;
 use serde_derive::{Deserialize, Serialize};
 use serde_json;
@@ -81,6 +80,7 @@ lazy_static::lazy_static! {
     pub static ref OVERWRITE_LOCAL_SETTINGS: RwLock<HashMap<String, String>> = Default::default();
     pub static ref HARD_SETTINGS: RwLock<HashMap<String, String>> = Default::default();
     pub static ref BUILTIN_SETTINGS: RwLock<HashMap<String, String>> = Default::default();
+    static ref LAN_PEERS_CACHE: RwLock<Option<(PathBuf, SystemTime, LanPeers)>> = Default::default();
 }
 
 #[cfg(target_os = "android")]
@@ -1927,21 +1927,18 @@ impl PeerConfig {
     }
 
     fn path(id: &str) -> PathBuf {
-        //If the id contains invalid chars, encode it
-        let forbidden_paths = Regex::new(r".*[<>:/\\|\?\*].*");
-        let path: PathBuf;
-        if let Ok(forbidden_paths) = forbidden_paths {
-            let id_encoded = if forbidden_paths.is_match(id) {
-                "base64_".to_string() + base64::encode(id, base64::Variant::Original).as_str()
-            } else {
-                id.to_string()
-            };
-            path = [PEERS, id_encoded.as_str()].iter().collect();
+        let has_forbidden = id.bytes().any(|b| {
+            matches!(
+                b,
+                b'<' | b'>' | b':' | b'/' | b'\\' | b'|' | b'?' | b'*'
+            )
+        });
+        let id_encoded = if has_forbidden {
+            format!("base64_{}", base64::encode(id, base64::Variant::Original))
         } else {
-            log::warn!("Regex create failed: {:?}", forbidden_paths.err());
-            // fallback for failing to create this regex.
-            path = [PEERS, id.replace(":", "_").as_str()].iter().collect();
-        }
+            id.to_owned()
+        };
+        let path: PathBuf = [PEERS, id_encoded.as_str()].iter().collect();
         Config::with_extension(Config::path(path))
     }
 
@@ -2482,22 +2479,45 @@ pub struct LanPeers {
 
 impl LanPeers {
     pub fn load() -> LanPeers {
+        let path = Config::file_("_lan_peers");
+        let mtime = fs::metadata(&path).ok().and_then(|m| m.modified().ok());
+        if let Some(mtime) = mtime {
+            if let Some((cached_path, cached_mtime, cached_peers)) =
+                LAN_PEERS_CACHE.read().unwrap().as_ref()
+            {
+                if *cached_path == path && *cached_mtime == mtime {
+                    return cached_peers.clone();
+                }
+            }
+        }
         let _lock = CONFIG.read().unwrap();
-        match confy::load_path(Config::file_("_lan_peers")) {
+        let peers: LanPeers = match confy::load_path(&path) {
             Ok(peers) => peers,
             Err(err) => {
                 log::error!("Failed to load lan peers: {}", err);
                 Default::default()
             }
+        };
+        let updated_mtime = fs::metadata(&path).ok().and_then(|m| m.modified().ok());
+        if let Some(mtime) = updated_mtime {
+            *LAN_PEERS_CACHE.write().unwrap() = Some((path, mtime, peers.clone()));
         }
+        peers
     }
 
     pub fn store(peers: &[DiscoveryPeer]) {
+        let path = Config::file_("_lan_peers");
         let f = LanPeers {
             peers: peers.to_owned(),
         };
-        if let Err(err) = store_path(Config::file_("_lan_peers"), f) {
+        if let Err(err) = store_path(path.clone(), f.clone()) {
             log::error!("Failed to store lan peers: {}", err);
+            return;
+        }
+        if let Some(mtime) = fs::metadata(&path).ok().and_then(|m| m.modified().ok()) {
+            *LAN_PEERS_CACHE.write().unwrap() = Some((path, mtime, f));
+        } else {
+            *LAN_PEERS_CACHE.write().unwrap() = None;
         }
     }
 
@@ -2518,6 +2538,12 @@ pub struct UserDefaultConfig {
 
 impl UserDefaultConfig {
     fn read(key: &str) -> String {
+        {
+            let cfg = USER_DEFAULT_CONFIG.read().unwrap();
+            if cfg.1.elapsed() <= Duration::from_secs(1) {
+                return cfg.0.get(key);
+            }
+        }
         let mut cfg = USER_DEFAULT_CONFIG.write().unwrap();
         // we do so, because default config may changed in another process, but we don't sync it
         // but no need to read every time, give a small interval to avoid too many redundant read waste
@@ -3945,5 +3971,90 @@ mod tests {
         *APP_DIR.write().unwrap() = prev_app_dir;
         *USER_DEFAULT_CONFIG.write().unwrap() = (UserDefaultConfig::default(), Instant::now());
         let _ = fs::remove_dir_all(&test_dir);
+    }
+
+    #[test]
+    fn peer_config_path_encodes_forbidden_chars_and_lan_peers_cache_is_coherent() {
+        let _guard = CONFIG_STATE_TEST_LOCK.lock().unwrap();
+        let prev_app_dir = APP_DIR.read().unwrap().clone();
+        let test_dir = std::env::temp_dir().join(format!(
+            "rustdesk_lan_cfg_cache_test_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&test_dir);
+        fs::create_dir_all(&test_dir).unwrap();
+        *APP_DIR.write().unwrap() = test_dir.to_string_lossy().into_owned();
+
+        let p_plain = PeerConfig::path("123456789");
+        assert!(p_plain.to_string_lossy().ends_with("peers/123456789.toml")
+            || p_plain.to_string_lossy().ends_with("peers\\123456789.toml"));
+        let p_colon = PeerConfig::path("192.168.1.50:21118");
+        assert!(p_colon.file_name().unwrap().to_string_lossy().starts_with("base64_"));
+
+        let peer = DiscoveryPeer {
+            id: "111222333".to_owned(),
+            hostname: "host-a".to_owned(),
+            online: true,
+            ..Default::default()
+        };
+        LanPeers::store(&[peer.clone()]);
+        let loaded1 = LanPeers::load().peers;
+        assert_eq!(loaded1.len(), 1);
+        assert_eq!(loaded1[0].id, peer.id);
+        assert_eq!(loaded1[0].hostname, peer.hostname);
+        assert_eq!(loaded1[0].online, peer.online);
+
+        let peer2 = DiscoveryPeer {
+            id: "444555666".to_owned(),
+            hostname: "host-b".to_owned(),
+            online: false,
+            ..Default::default()
+        };
+        LanPeers::store(&[peer2.clone()]);
+        let loaded2 = LanPeers::load().peers;
+        assert_eq!(loaded2.len(), 1);
+        assert_eq!(loaded2[0].id, peer2.id);
+        assert_eq!(loaded2[0].hostname, peer2.hostname);
+        assert_eq!(loaded2[0].online, peer2.online);
+
+        *APP_DIR.write().unwrap() = prev_app_dir;
+        *LAN_PEERS_CACHE.write().unwrap() = None;
+        let _ = fs::remove_dir_all(&test_dir);
+    }
+
+    #[test]
+    #[ignore = "microbenchmark: run with --release -- --ignored --nocapture"]
+    fn bench_peer_path_no_regex_ab() {
+        use std::time::Instant;
+        let ids = ["123456789", "192.168.1.50:21118", "10.0.0.12", "office-pc"];
+        const ITERS: usize = 5000;
+
+        let t0 = Instant::now();
+        let mut legacy_acc = 0usize;
+        for i in 0..ITERS {
+            let id = ids[i % ids.len()];
+            let re = regex::Regex::new(r".*[<>:/\\|\?\*].*").unwrap();
+            let s = if re.is_match(id) {
+                format!("base64_{}", base64::encode(id, base64::Variant::Original))
+            } else {
+                id.to_owned()
+            };
+            legacy_acc ^= s.len();
+        }
+        let legacy_ns = t0.elapsed().as_nanos() as f64 / ITERS as f64;
+
+        let t1 = Instant::now();
+        let mut fast_acc = 0usize;
+        for i in 0..ITERS {
+            let id = ids[i % ids.len()];
+            let p = PeerConfig::path(id);
+            fast_acc ^= p.as_os_str().len();
+        }
+        let fast_ns = t1.elapsed().as_nanos() as f64 / ITERS as f64;
+
+        println!(
+            "[BENCH PeerConfig::path] legacy_regex={legacy_ns:.1} ns | fast_bytes={fast_ns:.1} ns | speedup={:.1}x (acc={legacy_acc}/{fast_acc})",
+            legacy_ns / fast_ns.max(1e-9)
+        );
     }
 }

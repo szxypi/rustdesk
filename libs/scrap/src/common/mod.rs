@@ -129,6 +129,59 @@ pub fn would_block_if_equal(old: &mut Vec<u8>, b: &[u8]) -> std::io::Result<()> 
     // 2K/4K screen updates (e.g., cursor/terminal/clock changes in a 33 MiB 4K buffer),
     // while keeping full-static frames at pure memcmp speed with zero writes.
     const PAGE: usize = 4096;
+    const PARALLEL_DIFF_MIN_BYTES: usize = 1920 * 1080 * 4;
+
+    if b.len() >= PARALLEL_DIFF_MIN_BYTES {
+        let bands = convert::csc_max_workers();
+        let total_pages = b.len() / PAGE;
+        if bands > 1 && total_pages >= bands {
+            use std::sync::atomic::{AtomicBool, Ordering};
+
+            let changed = AtomicBool::new(false);
+            let old_ptr = convert::SendMutPtr(old.as_mut_ptr());
+            let new_ptr = convert::SendConstPtr(b.as_ptr());
+            let total_len = b.len();
+            convert::run_parallel_tasks(bands, |band, total_bands| {
+                let p0 = total_pages * band / total_bands;
+                let byte_start = p0 * PAGE;
+                let byte_end = if band + 1 == total_bands {
+                    total_len
+                } else {
+                    (total_pages * (band + 1) / total_bands) * PAGE
+                };
+                let slice_len = byte_end - byte_start;
+                let (old_slice, new_slice) = unsafe {
+                    (
+                        std::slice::from_raw_parts_mut(old_ptr.0.add(byte_start), slice_len),
+                        std::slice::from_raw_parts(new_ptr.0.add(byte_start), slice_len),
+                    )
+                };
+                let mut band_changed = false;
+                let mut old_chunks = old_slice.chunks_exact_mut(PAGE);
+                let mut new_chunks = new_slice.chunks_exact(PAGE);
+                for (o, n) in (&mut old_chunks).zip(&mut new_chunks) {
+                    if o != n {
+                        o.copy_from_slice(n);
+                        band_changed = true;
+                    }
+                }
+                let old_rem = old_chunks.into_remainder();
+                let new_rem = new_chunks.remainder();
+                if old_rem != new_rem {
+                    old_rem.copy_from_slice(new_rem);
+                    band_changed = true;
+                }
+                if band_changed {
+                    changed.store(true, Ordering::Relaxed);
+                }
+            });
+            if !changed.load(Ordering::Relaxed) {
+                return Err(std::io::ErrorKind::WouldBlock.into());
+            }
+            return Ok(());
+        }
+    }
+
     let mut changed = false;
     let mut old_chunks = old.chunks_exact_mut(PAGE);
     let mut new_chunks = b.chunks_exact(PAGE);
@@ -656,6 +709,39 @@ mod common_perf_tests {
         frame[last] = 0xEE;
         assert!(would_block_if_equal(&mut old, &frame).is_ok());
         assert_eq!(old, frame);
+    }
+
+    #[test]
+    fn would_block_if_equal_parallel_1080p_and_concurrent() {
+        let len = 1920 * 1080 * 4 + 111;
+        let mut old = vec![0x22u8; len];
+        let mut frame = old.clone();
+        assert_eq!(
+            would_block_if_equal(&mut old, &frame).unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock
+        );
+
+        // Start, middle, and trailing non-page-aligned bytes all synchronize across bands.
+        frame[5] = 0xAA;
+        frame[len / 2 + 19] = 0xBB;
+        frame[len - 1] = 0xCC;
+        assert!(would_block_if_equal(&mut old, &frame).is_ok());
+        assert_eq!(old, frame);
+
+        // Concurrent calls exercise the inline fallback when the worker pool is busy.
+        std::thread::scope(|s| {
+            for seed in 1u8..=4u8 {
+                s.spawn(move || {
+                    let mut o = vec![0u8; len];
+                    let mut f = vec![seed; len];
+                    assert!(would_block_if_equal(&mut o, &f).is_ok());
+                    assert_eq!(o, f);
+                    f[len / 3] ^= 0x55;
+                    assert!(would_block_if_equal(&mut o, &f).is_ok());
+                    assert_eq!(o, f);
+                });
+            }
+        });
     }
 
     #[test]

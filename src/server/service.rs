@@ -242,6 +242,41 @@ impl<T: Subscriber + From<ConnInner>> ServiceTmpl<T> {
 
 impl ServiceTmpl<ConnInner> {
     #[inline]
+    pub fn send_ref(&self, msg: Message) {
+        self.send_shared_ref(Arc::new(msg));
+    }
+
+    #[inline]
+    pub fn send_shared_ref(&self, msg: Arc<Message>) {
+        let lock = self.0.read().unwrap();
+        for s in lock.subscribes.values() {
+            s.send_ref(msg.clone());
+        }
+    }
+
+    #[inline]
+    pub fn send_without_ref(&self, msg: Message, sub: i32) {
+        let lock = self.0.read().unwrap();
+        let msg = Arc::new(msg);
+        for s in lock.subscribes.values() {
+            if sub != s.id() {
+                s.send_ref(msg.clone());
+            }
+        }
+    }
+
+    #[inline]
+    pub fn send_to_others_ref(&self, msg: Message, id: i32) {
+        let msg = Arc::new(msg);
+        let lock = self.0.read().unwrap();
+        for (sid, s) in lock.subscribes.iter() {
+            if *sid != id {
+                s.send_ref(msg.clone());
+            }
+        }
+    }
+
+    #[inline]
     pub fn send_video_frame(&self, msg: Message) -> HashSet<i32> {
         self.send_video_frame_shared(Arc::new(msg))
     }

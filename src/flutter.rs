@@ -1807,6 +1807,31 @@ pub extern "C" fn session_get_rgba_frame(
     std::ptr::null()
 }
 
+/// Binary fast-path for sending mouse events directly via `u64` session ID pairs
+/// without Dart/Rust JSON serialization or `SessionID` string formatting.
+/// Returns `1` if dispatched to an active session, `0` otherwise.
+#[no_mangle]
+pub extern "C" fn session_send_mouse_fast(
+    id_hi: u64,
+    id_lo: u64,
+    mask: i32,
+    x: i32,
+    y: i32,
+    modifiers: u8,
+) -> u8 {
+    let session_id = SessionID::from_u64_pair(id_hi, id_lo);
+    if let Some(session) = sessions::get_session_by_session_id(&session_id) {
+        let alt = (modifiers & 0x01) != 0;
+        let ctrl = (modifiers & 0x02) != 0;
+        let shift = (modifiers & 0x04) != 0;
+        let command = (modifiers & 0x08) != 0;
+        session.send_mouse(mask, x, y, alt, ctrl, shift, command);
+        1
+    } else {
+        0
+    }
+}
+
 pub fn session_next_rgba(session_id: SessionID, display: usize) {
     if let Some(s) = sessions::get_session_by_session_id(&session_id) {
         return s.ui_handler.next_rgba(display);
@@ -2639,6 +2664,20 @@ pub mod sessions {
                 remove_session_by_session_id(&sid);
             }
         }
+
+        #[test]
+        fn test_session_send_mouse_fast() {
+            let unknown_sid = SessionID::new_v4();
+            let (uhi, ulo) = unknown_sid.as_u64_pair();
+            assert_eq!(session_send_mouse_fast(uhi, ulo, 0, 10, 20, 0), 0);
+
+            let sid = SessionID::new_v4();
+            let session = FlutterSession::default();
+            insert_session(sid, ConnType::DEFAULT_CONN, session);
+            let (hi, lo) = sid.as_u64_pair();
+            assert_eq!(session_send_mouse_fast(hi, lo, 0, 100, 200, 0x02), 1);
+            remove_session_by_session_id(&sid);
+        }
     }
 }
 
@@ -2677,17 +2716,20 @@ pub(super) mod async_tasks {
             match rx_onlines.recv() {
                 Ok(ids) => {
                     let entries = crate::lan::get_lan_peer_entries();
+                    let mut online_lan_keys =
+                        std::collections::HashSet::with_capacity(entries.len() * 3);
+                    for entry in entries {
+                        if entry.online {
+                            online_lan_keys.insert(format!("{}:{}", entry.ip, entry.port));
+                            online_lan_keys.insert(entry.id);
+                            online_lan_keys.insert(entry.ip);
+                        }
+                    }
                     let mut lan_onlines = Vec::new();
                     let mut lan_offlines = Vec::new();
                     let mut cloud_ids = Vec::new();
                     for id in ids {
-                        let is_lan_online = entries.iter().any(|entry| {
-                            entry.online
-                                && (entry.id == id
-                                    || entry.ip == id
-                                    || format!("{}:{}", entry.ip, entry.port) == id)
-                        });
-                        if is_lan_online {
+                        if online_lan_keys.contains(&id) {
                             lan_onlines.push(id);
                         } else if id.contains('.') || id.contains(':') {
                             lan_offlines.push(id);

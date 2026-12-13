@@ -2284,13 +2284,10 @@ impl<T: InvokeUiSession> Remote<T> {
                             let mut err: Option<String> = None;
                             let mut job_type = fs::JobType::Generic;
                             let mut printer_data = None;
-                            if let Some(job) = fs::remove_job(d.id, &mut self.write_jobs) {
-                                #[cfg(target_os = "android")]
-                                let mut job = job;
-                                err = job
-                                    .finish_download()
-                                    .err()
-                                    .map(|err| err.to_string())
+                            if let Some(mut job) = fs::remove_job(d.id, &mut self.write_jobs) {
+                                let flush_err = job.flush_download().await.err().map(|e| e.to_string());
+                                err = flush_err
+                                    .or_else(|| job.finish_download().err().map(|e| e.to_string()))
                                     .or_else(|| job.job_error());
                                 #[cfg(target_os = "android")]
                                 if let Err(error) = job.finish_document().await {

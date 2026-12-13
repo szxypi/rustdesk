@@ -251,7 +251,7 @@ mod cpal_impl {
             _ => {}
         }
         if let Some(stream) = &state.stream {
-            sp.send_shared(stream.format.clone());
+            sp.send_shared_ref(stream.format.clone());
             #[cfg(target_os = "macos")]
             log::info!("Audio capture stream recreated; replacement format sent");
         }
@@ -682,7 +682,7 @@ fn send_f32(data: &[f32], encoder: &mut AudioEncoder, sp: &GenericService) {
                             data: data.into(),
                             ..Default::default()
                         });
-                        sp.send(msg_out);
+                        sp.send_ref(msg_out);
                     }
                     Err(error) => log::warn!("Failed to encode audio frame: {error:?}"),
                 }
@@ -701,7 +701,7 @@ fn send_f32(data: &[f32], encoder: &mut AudioEncoder, sp: &GenericService) {
                 data: data.into(),
                 ..Default::default()
             });
-            sp.send(msg_out);
+            sp.send_ref(msg_out);
         }
         Err(error) => log::warn!("Failed to encode audio frame: {error:?}"),
     }
