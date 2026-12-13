@@ -1965,8 +1965,9 @@ Future _saveSessionWindowPosition(WindowType windowType, int windowId,
     }
   }
 
-  if (remoteList != null) {
+  if (remoteList != null && remoteList.isNotEmpty) {
     for (final peerId in remoteList.split(',')) {
+      if (peerId.isEmpty) continue;
       bind.mainSetPeerFlutterOptionSync(
           id: peerId,
           k: windowFramePrefix + windowType.name,
@@ -2064,6 +2065,20 @@ Future<Offset?> _adjustRestoreMainWindowOffset(
   } else {
     return Offset(left, top);
   }
+}
+
+Future<bool> _canEnterSubWindowFullscreen(int windowId) async {
+  if (kWindowId == windowId &&
+      Get.isRegistered<DesktopTabController>() &&
+      Get.find<DesktopTabController>().state.value.tabs.isEmpty) {
+    return false;
+  }
+  try {
+    if (await WindowController.fromWindowId(windowId).isHidden()) {
+      return false;
+    }
+  } catch (_) {}
+  return true;
 }
 
 /// Restore window position and size on start
@@ -2207,6 +2222,9 @@ Future<bool> restoreWindowPosition(WindowType type,
         }
         // An duration is needed to avoid the window being restored after fullscreen.
         Future.delayed(Duration(milliseconds: 300), () async {
+          if (!await _canEnterSubWindowFullscreen(windowId)) {
+            return;
+          }
           if (kWindowId == windowId) {
             stateGlobal.setFullscreen(true);
           } else {
@@ -3580,6 +3598,9 @@ tryMoveToScreenAndSetFullscreen(Rect? screenRect) async {
   await wc.setFrame(frame);
   // An duration is needed to avoid the window being restored after fullscreen.
   Future.delayed(Duration(milliseconds: 300), () async {
+    if (!await _canEnterSubWindowFullscreen(stateGlobal.windowId)) {
+      return;
+    }
     stateGlobal.setFullscreen(true);
   });
 }

@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 
 import 'package:desktop_multi_window/desktop_multi_window.dart';
@@ -141,7 +142,11 @@ class _FileManagerTabPageState extends State<FileManagerTabPage> {
 
   void onRemoveId(String id) {
     if (tabController.state.value.tabs.isEmpty) {
-      WindowController.fromWindowId(windowId()).close();
+      if (isMacOS) {
+        unawaited(closeEmptySubWindowMacOS(tabController, windowId()));
+      } else {
+        WindowController.fromWindowId(windowId()).close();
+      }
     }
   }
 

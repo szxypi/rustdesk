@@ -771,13 +771,21 @@ class _TerminalTabPageState extends State<TerminalTabPage> {
 
   void onRemoveId(String id) {
     if (tabController.state.value.tabs.isEmpty) {
-      WindowController.fromWindowId(windowId()).close();
+      if (isMacOS) {
+        unawaited(closeEmptySubWindowMacOS(tabController, windowId()));
+      } else {
+        WindowController.fromWindowId(windowId()).close();
+      }
     }
   }
 
   Future<void> _closeWindowFromConnection() async {
     await _closeAllTabs();
-    await WindowController.fromWindowId(windowId()).close();
+    if (isMacOS) {
+      await closeEmptySubWindowMacOS(tabController, windowId());
+    } else {
+      await WindowController.fromWindowId(windowId()).close();
+    }
   }
 
   int windowId() {

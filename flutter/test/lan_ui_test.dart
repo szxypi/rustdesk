@@ -5,6 +5,7 @@ import 'package:flutter_hbb/common/lan_l10n.dart';
 import 'package:flutter_hbb/common/widgets/custom_password.dart';
 import 'package:flutter_hbb/common/widgets/toolbar.dart';
 import 'package:flutter_hbb/consts.dart';
+import 'package:flutter_hbb/desktop/widgets/tabbar_widget.dart';
 import 'package:flutter_hbb/models/input_model.dart';
 import 'package:flutter_hbb/models/peer_model.dart';
 import 'package:flutter_hbb/models/ui_option_cache.dart';
@@ -491,6 +492,84 @@ void main() {
             isMacOSPlatform: false, isOutgoingOnly: false),
         isFalse,
       );
+    });
+
+    test(
+        'MacOSWindowCloseCoordinator serializes fullscreen exit and aborts if new tab opens',
+        () async {
+      // 1. Re-entrant close calls during fullscreen exit only exit fullscreen
+      //    and close the window once, waiting for fullscreen leave notification.
+      final coordinator = MacOSWindowCloseCoordinator();
+      var fullscreen = true;
+      var beforeCalls = 0;
+      var exitCalls = 0;
+      var closeCalls = 0;
+
+      final firstClose = coordinator.run(
+        beforeClose: () async => beforeCalls++,
+        confirmClose: () async => true,
+        checkFullscreen: () async => fullscreen,
+        exitFullscreen: () async => exitCalls++,
+        closeWindow: () async => closeCalls++,
+        pollInterval: const Duration(milliseconds: 5),
+        retryExitAfter: const Duration(milliseconds: 25),
+        maxWait: const Duration(milliseconds: 100),
+        postExitDelay: const Duration(milliseconds: 5),
+      );
+      await Future<void>.delayed(const Duration(milliseconds: 5));
+      // Re-entrant call while closing must be ignored.
+      await coordinator.run(
+        beforeClose: () async => beforeCalls++,
+        confirmClose: () async => true,
+        checkFullscreen: () async => fullscreen,
+        exitFullscreen: () async => exitCalls++,
+        closeWindow: () async => closeCalls++,
+      );
+      expect(beforeCalls, 1);
+      expect(exitCalls, 1);
+      expect(closeCalls, 0);
+
+      fullscreen = false;
+      coordinator.notifyLeaveFullScreen();
+      await firstClose;
+      expect(closeCalls, 1);
+      expect(coordinator.isClosing, isFalse);
+
+      // 2. If a new tab opens before hide runs, close aborts without hiding.
+      var abortedCloseCalls = 0;
+      var hasNewTab = false;
+      var stillFullscreen = true;
+      final abortedClose = coordinator.run(
+        beforeClose: () async {},
+        confirmClose: () async => true,
+        checkFullscreen: () async => stillFullscreen,
+        exitFullscreen: () async {},
+        closeWindow: () async => abortedCloseCalls++,
+        shouldAbort: () => hasNewTab,
+        pollInterval: const Duration(milliseconds: 5),
+        retryExitAfter: const Duration(milliseconds: 25),
+        maxWait: const Duration(milliseconds: 100),
+        postExitDelay: const Duration(milliseconds: 20),
+      );
+      await Future<void>.delayed(const Duration(milliseconds: 5));
+      hasNewTab = true;
+      stillFullscreen = false;
+      coordinator.notifyLeaveFullScreen();
+      await abortedClose;
+      expect(abortedCloseCalls, 0);
+      expect(coordinator.isClosing, isFalse);
+
+      // 3. DesktopTabController.requestWindowClose delegates to attached handler.
+      final tabController =
+          DesktopTabController(tabType: DesktopTabType.remoteScreen);
+      expect(await tabController.requestWindowClose(), isFalse);
+      var handlerCalled = 0;
+      Future<void> handler() async => handlerCalled++;
+      tabController.attachWindowCloseHandler(handler);
+      expect(await tabController.requestWindowClose(), isTrue);
+      expect(handlerCalled, 1);
+      tabController.detachWindowCloseHandler(handler);
+      expect(await tabController.requestWindowClose(), isFalse);
     });
   });
 }

@@ -100,9 +100,27 @@ class DesktopTabController {
   Function(int, String)? onRemoved;
   Function(String)? onSelected;
   Future<void> Function()? onCloseWindow;
+  Future<void> Function()? _windowCloseHandler;
 
   DesktopTabController(
       {required this.tabType, this.onRemoved, this.onSelected});
+
+  void attachWindowCloseHandler(Future<void> Function() handler) {
+    _windowCloseHandler = handler;
+  }
+
+  void detachWindowCloseHandler(Future<void> Function() handler) {
+    if (_windowCloseHandler == handler) {
+      _windowCloseHandler = null;
+    }
+  }
+
+  Future<bool> requestWindowClose() async {
+    final handler = _windowCloseHandler;
+    if (handler == null) return false;
+    await handler();
+    return true;
+  }
 
   int get length => state.value.tabs.length;
 
@@ -290,11 +308,145 @@ class DesktopTab extends StatefulWidget {
   }
 }
 
+/// Close an empty sub-window on macOS without relying on NSWindow.performClose,
+/// which can silently fail or re-enter during native fullscreen transitions.
+Future<void> closeEmptySubWindowMacOS(
+  DesktopTabController tabController,
+  int windowId,
+) async {
+  final handled = await tabController.requestWindowClose();
+  if (!handled && tabController.state.value.tabs.isEmpty) {
+    final windowController = WindowController.fromWindowId(windowId);
+    if (!await windowController.isHidden()) {
+      if (stateGlobal.fullscreen.isTrue) {
+        stateGlobal.setFullscreen(false, procWnd: false);
+      }
+      await windowController.hide();
+      await rustDeskWinManager
+          .call(WindowType.Main, kWindowEventHide, {"id": windowId});
+    }
+  }
+}
+
+/// Serializes macOS window close across native close events and programmatic
+/// tab-empty closes so fullscreen exit is never toggled back on or raced by hide().
+class MacOSWindowCloseCoordinator {
+  bool _isClosing = false;
+  Timer? _hideDelayTimer;
+  Completer<void>? _leaveFullscreenCompleter;
+
+  bool get isClosing => _isClosing;
+
+  void notifyLeaveFullScreen() {
+    final completer = _leaveFullscreenCompleter;
+    if (completer != null && !completer.isCompleted) {
+      completer.complete();
+    }
+  }
+
+  void cancel() {
+    _hideDelayTimer?.cancel();
+    _hideDelayTimer = null;
+    notifyLeaveFullScreen();
+    _leaveFullscreenCompleter = null;
+    _isClosing = false;
+  }
+
+  Future<void> run({
+    required Future<void> Function() beforeClose,
+    required Future<bool> Function() confirmClose,
+    required Future<bool> Function() checkFullscreen,
+    required Future<void> Function() exitFullscreen,
+    required Future<void> Function() closeWindow,
+    bool Function()? shouldAbort,
+    VoidCallback? onBeforeExitFullscreen,
+    Duration pollInterval = const Duration(milliseconds: 50),
+    Duration retryExitAfter = const Duration(milliseconds: 1000),
+    Duration maxWait = const Duration(milliseconds: 3000),
+    Duration postExitDelay = const Duration(milliseconds: 300),
+  }) async {
+    if (_isClosing) return;
+    _isClosing = true;
+    try {
+      await beforeClose();
+      if (!await confirmClose()) {
+        return;
+      }
+      if (shouldAbort?.call() ?? false) {
+        return;
+      }
+
+      if (await checkFullscreen()) {
+        onBeforeExitFullscreen?.call();
+        await exitFullscreen();
+
+        final completer = Completer<void>();
+        _leaveFullscreenCompleter = completer;
+
+        final maxTicks = maxWait.inMilliseconds <= 0
+            ? 0
+            : (maxWait.inMilliseconds / pollInterval.inMilliseconds).ceil();
+        final retryTick = retryExitAfter.inMilliseconds <= 0
+            ? -1
+            : (retryExitAfter.inMilliseconds / pollInterval.inMilliseconds)
+                .ceil();
+
+        for (int tick = 0; tick < maxTicks; tick++) {
+          if (shouldAbort?.call() ?? false) {
+            return;
+          }
+          if (!await checkFullscreen()) {
+            break;
+          }
+          if (tick == retryTick) {
+            await exitFullscreen();
+          }
+          final waitFuture = completer.isCompleted
+              ? Future.delayed(pollInterval)
+              : Future.any([
+                  completer.future,
+                  Future.delayed(pollInterval),
+                ]);
+          await waitFuture;
+        }
+        _leaveFullscreenCompleter = null;
+
+        if (shouldAbort?.call() ?? false) {
+          return;
+        }
+        if (postExitDelay > Duration.zero) {
+          final delayCompleter = Completer<void>();
+          _hideDelayTimer = Timer(postExitDelay, () {
+            if (!delayCompleter.isCompleted) {
+              delayCompleter.complete();
+            }
+          });
+          await delayCompleter.future;
+          _hideDelayTimer = null;
+        }
+        if (shouldAbort?.call() ?? false) {
+          return;
+        }
+      } else {
+        onBeforeExitFullscreen?.call();
+      }
+
+      await closeWindow();
+    } finally {
+      _hideDelayTimer?.cancel();
+      _hideDelayTimer = null;
+      _leaveFullscreenCompleter = null;
+      _isClosing = false;
+    }
+  }
+}
+
 // ignore: must_be_immutable
 class _DesktopTabState extends State<DesktopTab>
     with MultiWindowListener, WindowListener {
-  Timer? _macOSCheckRestoreTimer;
-  int _macOSCheckRestoreCounter = 0;
+  final MacOSWindowCloseCoordinator _macOSCloseCoordinator =
+      MacOSWindowCloseCoordinator();
+  bool _isClosingNonMacOS = false;
 
   bool get showLogo => widget.showLogo;
   bool get showTitle => widget.showTitle;
@@ -338,6 +490,7 @@ class _DesktopTabState extends State<DesktopTab>
     super.initState();
     DesktopMultiWindow.addListener(this);
     windowManager.addListener(this);
+    controller.attachWindowCloseHandler(_closeFromController);
 
     Future.delayed(Duration(milliseconds: 500), () {
       if (isMainWindow) {
@@ -361,10 +514,20 @@ class _DesktopTabState extends State<DesktopTab>
   }
 
   @override
+  void didUpdateWidget(covariant DesktopTab oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.controller != widget.controller) {
+      oldWidget.controller.detachWindowCloseHandler(_closeFromController);
+      widget.controller.attachWindowCloseHandler(_closeFromController);
+    }
+  }
+
+  @override
   void dispose() {
+    controller.detachWindowCloseHandler(_closeFromController);
     DesktopMultiWindow.removeListener(this);
     windowManager.removeListener(this);
-    _macOSCheckRestoreTimer?.cancel();
+    _macOSCloseCoordinator.cancel();
     super.dispose();
   }
 
@@ -441,7 +604,15 @@ class _DesktopTabState extends State<DesktopTab>
   }
 
   @override
-  void onWindowClose() async {
+  void onWindowLeaveFullScreen() {
+    super.onWindowLeaveFullScreen();
+    _macOSCloseCoordinator.notifyLeaveFullScreen();
+  }
+
+  Future<void> _closeFromController() =>
+      _performWindowClose(fromNativeCloseEvent: false);
+
+  Future<void> _performWindowClose({required bool fromNativeCloseEvent}) async {
     mainWindowClose() async => await windowManager.hide();
     notMainWindowClose(WindowController windowController) async {
       if (controller.length != 0) {
@@ -459,65 +630,79 @@ class _DesktopTabState extends State<DesktopTab>
           .call(WindowType.Main, kWindowEventHide, {"id": kWindowId!});
     }
 
-    macOSWindowClose(
-      Future<bool> Function() checkFullscreen,
-      Future<void> Function() closeFunc,
-    ) async {
-      _macOSCheckRestoreCounter = 0;
-      _macOSCheckRestoreTimer =
-          Timer.periodic(Duration(milliseconds: 30), (timer) async {
-        _macOSCheckRestoreCounter++;
-        if (!await checkFullscreen() || _macOSCheckRestoreCounter >= 30) {
-          _macOSCheckRestoreTimer?.cancel();
-          _macOSCheckRestoreTimer = null;
-          Timer(Duration(milliseconds: 700), () async => await closeFunc());
-        }
-      });
-    }
-
     if (await _isLinuxWindowClosed()) return;
 
-    await _saveFrame(flush: true);
-
-    // hide window on close
-    if (isMainWindow) {
-      if (rustDeskWinManager.getActiveWindows().contains(kMainWindowId)) {
-        await rustDeskWinManager.unregisterActiveWindow(kMainWindowId);
-      }
-      if (await _isLinuxWindowClosed()) return;
-      // macOS specific workaround, the window is not hiding when in fullscreen.
-      if (isMacOS && await windowManager.isFullScreen()) {
-        await windowManager.setFullScreen(false);
-        await macOSWindowClose(
-          () async => await windowManager.isFullScreen(),
-          mainWindowClose,
+    if (isMacOS) {
+      if (isMainWindow) {
+        await _macOSCloseCoordinator.run(
+          beforeClose: () => _saveFrame(flush: true),
+          confirmClose: () async => true,
+          checkFullscreen: () => windowManager.isFullScreen(),
+          exitFullscreen: () => windowManager.setFullScreen(false),
+          shouldAbort: () => !mounted,
+          closeWindow: () async {
+            if (rustDeskWinManager.getActiveWindows().contains(kMainWindowId)) {
+              await rustDeskWinManager.unregisterActiveWindow(kMainWindowId);
+            }
+            if (await _isLinuxWindowClosed()) return;
+            await mainWindowClose();
+          },
         );
       } else {
-        await mainWindowClose();
+        final wc = WindowController.fromWindowId(kWindowId!);
+        await _macOSCloseCoordinator.run(
+          beforeClose: () => _saveFrame(flush: true),
+          confirmClose: () async {
+            if (!fromNativeCloseEvent && controller.length == 0) {
+              return true;
+            }
+            final confirmed = await onWindowCloseButton?.call() ?? true;
+            // If the last tab closed asynchronously while a confirmation dialog
+            // was open, still hide the empty window instead of leaving it black.
+            if (!confirmed && controller.length == 0) {
+              return true;
+            }
+            return confirmed;
+          },
+          checkFullscreen: () => wc.isFullScreen(),
+          exitFullscreen: () => wc.setFullscreen(false),
+          onBeforeExitFullscreen: () {
+            if (stateGlobal.fullscreen.isTrue) {
+              stateGlobal.setFullscreen(false, procWnd: false);
+            }
+          },
+          shouldAbort: () => !mounted || controller.length > 0,
+          closeWindow: () => notMainWindowClose(wc),
+        );
       }
-    } else {
-      // it's safe to hide the subwindow
-      final controller = WindowController.fromWindowId(kWindowId!);
-      if (isMacOS) {
-        // onWindowClose() maybe called multiple times because of loopCloseWindow() in remote_tab_page.dart.
-        // use ??=  to make sure the value is set on first call.
-
-        if (await onWindowCloseButton?.call() ?? true) {
-          if (await controller.isFullScreen()) {
-            await controller.setFullscreen(false);
-            stateGlobal.setFullscreen(false, procWnd: false);
-            await macOSWindowClose(
-              () async => await controller.isFullScreen(),
-              () async => await notMainWindowClose(controller),
-            );
-          } else {
-            await notMainWindowClose(controller);
-          }
-        }
-      } else {
-        await notMainWindowClose(controller);
-      }
+      return;
     }
+
+    if (_isClosingNonMacOS) return;
+    _isClosingNonMacOS = true;
+    try {
+      await _saveFrame(flush: true);
+
+      // hide window on close
+      if (isMainWindow) {
+        if (rustDeskWinManager.getActiveWindows().contains(kMainWindowId)) {
+          await rustDeskWinManager.unregisterActiveWindow(kMainWindowId);
+        }
+        if (await _isLinuxWindowClosed()) return;
+        await mainWindowClose();
+      } else {
+        // it's safe to hide the subwindow
+        final wc = WindowController.fromWindowId(kWindowId!);
+        await notMainWindowClose(wc);
+      }
+    } finally {
+      _isClosingNonMacOS = false;
+    }
+  }
+
+  @override
+  void onWindowClose() {
+    unawaited(_performWindowClose(fromNativeCloseEvent: true));
     super.onWindowClose();
   }
 
