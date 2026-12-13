@@ -228,20 +228,7 @@ impl<T: Subscriber + From<ConnInner>> ServiceTmpl<T> {
         }
     }
 
-    pub fn send_video_frame(&self, msg: Message) -> HashSet<i32> {
-        self.send_video_frame_shared(Arc::new(msg))
-    }
-
-    pub fn send_video_frame_shared(&self, msg: Arc<Message>) -> HashSet<i32> {
-        let mut conn_ids = HashSet::new();
-        let mut lock = self.0.write().unwrap();
-        for s in lock.subscribes.values_mut() {
-            s.send(msg.clone());
-            conn_ids.insert(s.id());
-        }
-        conn_ids
-    }
-
+    #[inline]
     pub fn send_without(&self, msg: Message, sub: i32) {
         let mut lock = self.0.write().unwrap();
         let msg = Arc::new(msg);
@@ -251,6 +238,40 @@ impl<T: Subscriber + From<ConnInner>> ServiceTmpl<T> {
             }
         }
     }
+}
+
+impl ServiceTmpl<ConnInner> {
+    #[inline]
+    pub fn send_video_frame(&self, msg: Message) -> HashSet<i32> {
+        self.send_video_frame_shared(Arc::new(msg))
+    }
+
+    #[inline]
+    pub fn send_video_frame_shared(&self, msg: Arc<Message>) -> HashSet<i32> {
+        let mut conn_ids = HashSet::new();
+        self.send_video_frame_shared_into(msg, &mut conn_ids);
+        conn_ids
+    }
+
+    /// Broadcast a video frame to all active subscribers under a shared read lock,
+    /// populating `conn_ids` in-place to avoid write lock contention and per-frame allocations.
+    #[inline]
+    pub fn send_video_frame_shared_into(&self, msg: Arc<Message>, conn_ids: &mut HashSet<i32>) {
+        conn_ids.clear();
+        let lock = self.0.read().unwrap();
+        for s in lock.subscribes.values() {
+            s.send_ref(msg.clone());
+            conn_ids.insert(s.id());
+        }
+    }
+
+    #[inline]
+    pub fn send_video_frame_into(&self, msg: Message, conn_ids: &mut HashSet<i32>) {
+        self.send_video_frame_shared_into(Arc::new(msg), conn_ids);
+    }
+}
+
+impl<T: Subscriber + From<ConnInner>> ServiceTmpl<T> {
 
     pub fn repeat<S, F, Svc>(svc: &Svc, interval_ms: u64, callback: F)
     where

@@ -692,6 +692,16 @@ impl FlutterHandler {
             .store(crate::ui_interface::use_texture_render(), Ordering::Relaxed);
         self.display_rgbas.write().unwrap().clear();
     }
+
+    #[inline]
+    pub fn get_rgba_frame(&self, display: usize) -> (*const u8, usize) {
+        if let Some(rgba_data) = self.display_rgbas.read().unwrap().get(&display) {
+            if rgba_data.valid && !rgba_data.data.is_empty() {
+                return (rgba_data.data.as_ptr(), rgba_data.data.len());
+            }
+        }
+        (std::ptr::null(), 0)
+    }
 }
 
 impl InvokeUiSession for FlutterHandler {
@@ -1770,6 +1780,33 @@ pub extern "C" fn session_get_rgba(session_uuid_str: *const char, display: usize
     std::ptr::null()
 }
 
+/// Zero-allocation RGBA fetch: returns pointer and writes buffer byte length to `out_len`
+/// in a single FFI call without heap-allocating or parsing a UUID string.
+#[no_mangle]
+pub extern "C" fn session_get_rgba_frame(
+    id_hi: u64,
+    id_lo: u64,
+    display: usize,
+    out_len: *mut usize,
+) -> *const u8 {
+    let session_id = SessionID::from_u64_pair(id_hi, id_lo);
+    if let Some(s) = sessions::get_session_by_session_id(&session_id) {
+        let (ptr, len) = s.ui_handler.get_rgba_frame(display);
+        if !out_len.is_null() {
+            unsafe {
+                std::ptr::write(out_len, len);
+            }
+        }
+        return ptr;
+    }
+    if !out_len.is_null() {
+        unsafe {
+            std::ptr::write(out_len, 0);
+        }
+    }
+    std::ptr::null()
+}
+
 pub fn session_next_rgba(session_id: SessionID, display: usize) {
     if let Some(s) = sessions::get_session_by_session_id(&session_id) {
         return s.ui_handler.next_rgba(display);
@@ -2082,6 +2119,8 @@ pub mod sessions {
     lazy_static::lazy_static! {
         // peer -> peer session, peer session -> ui sessions
         static ref SESSIONS: RwLock<HashMap<(String, ConnType), FlutterSession>> = Default::default();
+        // O(1) secondary lookup index from UI SessionID to owning FlutterSession.
+        static ref SESSION_BY_ID: RwLock<HashMap<SessionID, FlutterSession>> = Default::default();
     }
 
     #[inline]
@@ -2096,28 +2135,20 @@ pub mod sessions {
 
     #[inline]
     pub fn get_peer_id_by_session_id(id: &SessionID, conn_type: ConnType) -> Option<String> {
-        SESSIONS
-            .read()
-            .unwrap()
-            .iter()
-            .find_map(|((peer_id, t), s)| {
-                if *t == conn_type
-                    && s.ui_handler
-                        .session_handlers
-                        .read()
-                        .unwrap()
-                        .contains_key(id)
-                {
-                    Some(peer_id.clone())
-                } else {
-                    None
-                }
-            })
+        if let Some(s) = get_session_by_session_id(id) {
+            if s.lc.read().unwrap().conn_type == conn_type {
+                return Some(s.get_id());
+            }
+        }
+        None
     }
 
     #[inline]
     pub fn get_session_by_session_id(id: &SessionID) -> Option<FlutterSession> {
-        SESSIONS
+        if let Some(cached) = SESSION_BY_ID.read().unwrap().get(id) {
+            return Some(cached.clone());
+        }
+        let found = SESSIONS
             .read()
             .unwrap()
             .values()
@@ -2128,7 +2159,11 @@ pub mod sessions {
                     .unwrap()
                     .contains_key(id)
             })
-            .cloned()
+            .cloned();
+        if let Some(ref s) = found {
+            SESSION_BY_ID.write().unwrap().insert(*id, s.clone());
+        }
+        found
     }
 
     #[inline]
@@ -2161,6 +2196,7 @@ pub mod sessions {
 
     #[inline]
     pub fn remove_session_by_session_id(id: &SessionID) -> Option<FlutterSession> {
+        SESSION_BY_ID.write().unwrap().remove(id);
         let mut remove_peer_key = None;
         for (peer_key, s) in SESSIONS.write().unwrap().iter_mut() {
             let mut write_lock = s.ui_handler.session_handlers.write().unwrap();
@@ -2199,6 +2235,7 @@ pub mod sessions {
         // is held.
         crate::keyboard::release_remote_keys("map");
         // Drain so the map lock is released before closing each session.
+        SESSION_BY_ID.write().unwrap().clear();
         let sessions: Vec<FlutterSession> = SESSIONS
             .write()
             .unwrap()
@@ -2231,10 +2268,9 @@ pub mod sessions {
     ///            so the peer would not be removed (equivalent to `remove_session_by_session_id` returning `None`)
     #[inline]
     pub fn would_remove_peer_by_session_id(id: &SessionID) -> bool {
-        for (_peer_key, s) in SESSIONS.read().unwrap().iter() {
+        if let Some(s) = get_session_by_session_id(id) {
             let read_lock = s.ui_handler.session_handlers.read().unwrap();
             if read_lock.contains_key(id) {
-                // Found the session, check if it's the only one for this peer
                 return read_lock.len() == 1;
             }
         }
@@ -2331,16 +2367,19 @@ pub mod sessions {
 
     #[inline]
     pub fn insert_session(session_id: SessionID, conn_type: ConnType, session: FlutterSession) {
-        SESSIONS
+        let entry = SESSIONS
             .write()
             .unwrap()
             .entry((session.get_id(), conn_type))
             .or_insert(session)
+            .clone();
+        entry
             .ui_handler
             .session_handlers
             .write()
             .unwrap()
             .insert(session_id, Default::default());
+        SESSION_BY_ID.write().unwrap().insert(session_id, entry);
         #[cfg(not(any(target_os = "android", target_os = "ios")))]
         update_session_count_to_server();
     }
@@ -2358,7 +2397,12 @@ pub mod sessions {
         session_id: SessionID,
         displays: Vec<i32>,
     ) -> bool {
-        if let Some(s) = SESSIONS.read().unwrap().get(&(peer_id, conn_type)) {
+        let found = SESSIONS
+            .read()
+            .unwrap()
+            .get(&(peer_id, conn_type))
+            .cloned();
+        if let Some(s) = found {
             let mut h = SessionHandler::default();
             h.displays = displays.iter().map(|x| *x as usize).collect::<_>();
             #[cfg(not(any(target_os = "android", target_os = "ios")))]
@@ -2374,6 +2418,10 @@ pub mod sessions {
                 .write()
                 .unwrap()
                 .insert(session_id, h);
+            SESSION_BY_ID
+                .write()
+                .unwrap()
+                .insert(session_id, s.clone());
             // If the session is a single display session, it may be a software rgba rendered display.
             // If this is the second time the display is opened, the old valid flag may be true.
             if displays.len() == 1 {
@@ -2476,6 +2524,119 @@ pub mod sessions {
                 options.insert(option.into(), previous);
             } else {
                 options.remove(option);
+            }
+        }
+
+        #[test]
+        fn session_by_id_index_and_zero_alloc_rgba_frame_ffi_work() {
+            let sid = SessionID::new_v4();
+            let (hi, lo) = sid.as_u64_pair();
+            let session = FlutterSession::default();
+            session.lc.write().unwrap().initialize(
+                "index-test-peer".into(),
+                ConnType::DEFAULT_CONN,
+                None,
+                false,
+                None,
+                None,
+                None,
+                "",
+            );
+            let payload = vec![0x7Au8; 64];
+            let expected_ptr = payload.as_ptr();
+            session.display_rgbas.write().unwrap().insert(
+                0,
+                RgbaData {
+                    valid: true,
+                    data: payload,
+                },
+            );
+
+            insert_session(sid, ConnType::DEFAULT_CONN, session.clone());
+            assert!(get_session_by_session_id(&sid).is_some());
+            assert_eq!(
+                get_peer_id_by_session_id(&sid, ConnType::DEFAULT_CONN).as_deref(),
+                Some("index-test-peer")
+            );
+            assert!(would_remove_peer_by_session_id(&sid));
+
+            let mut out_len: usize = 0;
+            let ptr = super::super::session_get_rgba_frame(hi, lo, 0, &mut out_len);
+            assert_eq!(ptr, expected_ptr);
+            assert_eq!(out_len, 64);
+
+            session.next_rgba(0);
+            let mut empty_len: usize = 999;
+            let ptr2 = super::super::session_get_rgba_frame(hi, lo, 0, &mut empty_len);
+            assert!(ptr2.is_null());
+            assert_eq!(empty_len, 0);
+
+            assert!(remove_session_by_session_id(&sid).is_some());
+            assert!(get_session_by_session_id(&sid).is_none());
+            assert!(!would_remove_peer_by_session_id(&sid));
+        }
+
+        #[test]
+        #[ignore = "microbenchmark: run with --release -- --ignored --nocapture"]
+        fn bench_session_by_id_lookup_ab() {
+            use std::hint::black_box;
+            use std::time::Instant;
+
+            let mut sids = Vec::with_capacity(8);
+            for i in 0..8 {
+                let sid = SessionID::new_v4();
+                let session = FlutterSession::default();
+                session.lc.write().unwrap().initialize(
+                    format!("bench-peer-{i}"),
+                    ConnType::DEFAULT_CONN,
+                    None,
+                    false,
+                    None,
+                    None,
+                    None,
+                    "",
+                );
+                insert_session(sid, ConnType::DEFAULT_CONN, session);
+                sids.push(sid);
+            }
+
+            const ITERS: usize = 100_000;
+
+            let t0 = Instant::now();
+            for i in 0..ITERS {
+                let target = &sids[i & 7];
+                let found = SESSIONS
+                    .read()
+                    .unwrap()
+                    .values()
+                    .find(|s| {
+                        s.ui_handler
+                            .session_handlers
+                            .read()
+                            .unwrap()
+                            .contains_key(target)
+                    })
+                    .cloned();
+                black_box(found);
+            }
+            let legacy_dt = t0.elapsed();
+
+            let t1 = Instant::now();
+            for i in 0..ITERS {
+                let found = get_session_by_session_id(&sids[i & 7]);
+                black_box(found);
+            }
+            let fast_dt = t1.elapsed();
+
+            println!(
+                "BENCH get_session_by_session_id (8 peers, {ITERS}x): legacy_scan={:.2} ms vs indexed={:.2} ms ({:.2}x)",
+                legacy_dt.as_secs_f64() * 1e3,
+                fast_dt.as_secs_f64() * 1e3,
+                legacy_dt.as_secs_f64() / fast_dt.as_secs_f64().max(1e-9),
+            );
+
+            for sid in sids {
+                remove_session_by_session_id(&sid);
             }
         }
     }

@@ -504,6 +504,26 @@ impl ConnInner {
     pub fn new(id: i32, tx: Option<Sender>, tx_video: Option<Sender>) -> Self {
         Self { id, tx, tx_video }
     }
+
+    #[inline]
+    pub fn send_ref(&self, msg: Arc<Message>) {
+        // Send SwitchDisplay on the same channel as VideoFrame to avoid send order problems.
+        let tx_by_video = match &msg.union {
+            Some(message::Union::VideoFrame(_)) => true,
+            Some(message::Union::Misc(misc)) => {
+                matches!(&misc.union, Some(misc::Union::SwitchDisplay(_)))
+            }
+            _ => false,
+        };
+        let tx = if tx_by_video {
+            self.tx_video.as_ref()
+        } else {
+            self.tx.as_ref()
+        };
+        if let Some(tx) = tx {
+            allow_err!(tx.send((Instant::now(), msg)));
+        }
+    }
 }
 
 impl Subscriber for ConnInner {
@@ -514,23 +534,63 @@ impl Subscriber for ConnInner {
 
     #[inline]
     fn send(&mut self, msg: Arc<Message>) {
-        // Send SwitchDisplay on the same channel as VideoFrame to avoid send order problems.
-        let tx_by_video = match &msg.union {
-            Some(message::Union::VideoFrame(_)) => true,
-            Some(message::Union::Misc(misc)) => match &misc.union {
-                Some(misc::Union::SwitchDisplay(_)) => true,
-                _ => false,
-            },
-            _ => false,
-        };
-        let tx = if tx_by_video {
-            self.tx_video.as_mut()
-        } else {
-            self.tx.as_mut()
-        };
-        tx.map(|tx| {
-            allow_err!(tx.send((Instant::now(), msg)));
-        });
+        self.send_ref(msg);
+    }
+}
+
+#[inline]
+fn video_frame_is_keyframe(vf: &VideoFrame) -> bool {
+    use video_frame::Union::*;
+    match &vf.union {
+        Some(Vp8s(f) | Vp9s(f) | Av1s(f) | H264s(f) | H265s(f)) => f.frames.iter().any(|e| e.key),
+        _ => false,
+    }
+}
+
+/// Drain up to `max_burst` queued video/display messages while `rx` is empty and drop
+/// earlier queued `VideoFrame`s for the same display whenever a newer keyframe arrives.
+fn drain_coalesced_video_burst(
+    first: (Instant, Arc<Message>),
+    rx_video: &mut mpsc::UnboundedReceiver<(Instant, Arc<Message>)>,
+    rx: &mpsc::UnboundedReceiver<(Instant, Arc<Message>)>,
+    out: &mut Vec<(Instant, Arc<Message>)>,
+    superseded: &mut Vec<(usize, Instant)>,
+    max_burst: usize,
+) {
+    out.clear();
+    superseded.clear();
+    let mut push_item = |inst: Instant, val: Arc<Message>| {
+        if let Some(message::Union::VideoFrame(vf)) = &val.union {
+            if video_frame_is_keyframe(vf) {
+                let disp = vf.display;
+                let mut i = 0;
+                while i < out.len() {
+                    let drop_old = matches!(
+                        &out[i].1.union,
+                        Some(message::Union::VideoFrame(prev)) if prev.display == disp
+                    );
+                    if drop_old {
+                        let (old_inst, _) = out.remove(i);
+                        superseded.push((disp as usize, old_inst));
+                    } else {
+                        i += 1;
+                    }
+                }
+            }
+        }
+        out.push((inst, val));
+    };
+
+    push_item(first.0, first.1);
+    let mut count = 1usize;
+    while count < max_burst && rx.is_empty() {
+        match rx_video.try_recv() {
+            Ok((inst, val)) => {
+                push_item(inst, val);
+                count += 1;
+            }
+            Err(_) => break,
+        }
     }
 }
 
@@ -609,6 +669,8 @@ impl Connection<'_> {
         let (tx_to_cm, rx_to_cm) = mpsc::unbounded_channel::<ipc::Data>();
         let (tx, mut rx) = mpsc::unbounded_channel::<(Instant, Arc<Message>)>();
         let (tx_video, mut rx_video) = mpsc::unbounded_channel::<(Instant, Arc<Message>)>();
+        let mut video_burst_buf: Vec<(Instant, Arc<Message>)> = Vec::with_capacity(16);
+        let mut video_superseded_buf: Vec<(usize, Instant)> = Vec::with_capacity(16);
         let (tx_input, _rx_input) = std_mpsc::channel();
         let (tx_from_authed, mut rx_from_authed) = mpsc::unbounded_channel::<ipc::Data>();
         let mut hbbs_rx = crate::hbbs_http::sync::signal_receiver();
@@ -1155,27 +1217,43 @@ impl Connection<'_> {
                     }
                 }
                 Some((instant, value)) = rx_video.recv(), if rx.is_empty() => {
-                    const MAX_VIDEO_BURST: usize = 4;
-                    let mut burst = 0usize;
-                    let mut next_item = Some((instant, value));
+                    const MAX_VIDEO_BURST: usize = 32;
+                    drain_coalesced_video_burst(
+                        (instant, value),
+                        &mut rx_video,
+                        &rx,
+                        &mut video_burst_buf,
+                        &mut video_superseded_buf,
+                        MAX_VIDEO_BURST,
+                    );
+                    if !conn.video_ack_required {
+                        for (disp, old_inst) in video_superseded_buf.drain(..) {
+                            video_service::notify_video_frame_fetched(
+                                disp,
+                                id,
+                                Some(old_inst.into()),
+                            );
+                        }
+                    } else {
+                        video_superseded_buf.clear();
+                    }
                     let mut send_err: Option<String> = None;
-                    while let Some((inst, val)) = next_item.take() {
+                    for (inst, val) in video_burst_buf.drain(..) {
                         if !conn.video_ack_required {
                             if let Some(message::Union::VideoFrame(vf)) = &val.union {
-                                video_service::notify_video_frame_fetched(vf.display as usize, id, Some(inst.into()));
+                                video_service::notify_video_frame_fetched(
+                                    vf.display as usize,
+                                    id,
+                                    Some(inst.into()),
+                                );
                             }
                         }
                         if let Err(err) = conn.stream.feed(&val as &Message).await {
                             send_err = Some(err.to_string());
                             break;
                         }
-                        burst += 1;
-                        if burst < MAX_VIDEO_BURST && rx.is_empty() {
-                            if let Ok(item) = rx_video.try_recv() {
-                                next_item = Some(item);
-                            }
-                        }
                     }
+                    video_burst_buf.clear();
                     if send_err.is_none() {
                         if let Err(err) = conn.stream.flush().await {
                             send_err = Some(err.to_string());
@@ -8332,5 +8410,58 @@ mod test {
         // is all three fields, and either of those is someone else's screen to lock.
         assert!(!replaced_by(&conn(3, remote, key(8, "peer")), 2, &mine));
         assert!(!replaced_by(&conn(3, remote, key(7, "other")), 2, &mine));
+    }
+
+    #[test]
+    fn coalesced_video_burst_drops_superseded_frames_per_display_only() {
+        let mk_vf = |display: i32, key: bool| {
+            let mut f = EncodedVideoFrame::new();
+            f.key = key;
+            let mut frames = EncodedVideoFrames::new();
+            frames.frames.push(f);
+            let mut vf = VideoFrame::new();
+            vf.display = display;
+            vf.set_vp9s(frames);
+            let mut msg = Message::new();
+            msg.set_video_frame(vf);
+            Arc::new(msg)
+        };
+        let mk_switch = |display: i32| {
+            let mut misc = Misc::new();
+            misc.set_switch_display(SwitchDisplay {
+                display,
+                width: 1920,
+                height: 1080,
+                ..Default::default()
+            });
+            let mut msg = Message::new();
+            msg.set_misc(misc);
+            Arc::new(msg)
+        };
+
+        let (tx_video, mut rx_video) = mpsc::unbounded_channel();
+        let (_tx_ctrl, rx_ctrl) = mpsc::unbounded_channel();
+        let t0 = Instant::now();
+        let first = (t0, mk_vf(0, false));
+        tx_video.send((t0, mk_vf(0, false))).unwrap();
+        tx_video.send((t0, mk_vf(1, false))).unwrap();
+        tx_video.send((t0, mk_switch(0))).unwrap();
+        tx_video.send((t0, mk_vf(0, true))).unwrap();
+        tx_video.send((t0, mk_vf(0, false))).unwrap();
+
+        let mut out = Vec::new();
+        let mut superseded = Vec::new();
+        super::drain_coalesced_video_burst(first, &mut rx_video, &rx_ctrl, &mut out, &mut superseded, 32);
+
+        // Two old D0 deltas dropped before D0 keyframe; D1 delta, SwitchDisplay, D0 KF, D0 delta stay.
+        assert_eq!(superseded.len(), 2);
+        assert!(superseded.iter().all(|(d, _)| *d == 0));
+        assert_eq!(out.len(), 4);
+        assert_eq!(out[0].1.video_frame().display, 1);
+        assert!(matches!(out[1].1.misc().union, Some(misc::Union::SwitchDisplay(_))));
+        assert_eq!(out[2].1.video_frame().display, 0);
+        assert!(super::video_frame_is_keyframe(out[2].1.video_frame()));
+        assert_eq!(out[3].1.video_frame().display, 0);
+        assert!(!super::video_frame_is_keyframe(out[3].1.video_frame()));
     }
 }

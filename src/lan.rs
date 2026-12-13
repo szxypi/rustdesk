@@ -37,9 +37,9 @@ pub const FALLBACK_DIRECT_PORTS: &[u16] = &[21118, 21128, 21138, 21148, 21158, 2
 /// Target send/receive socket buffer size for high-throughput 2K/4K LAN streams.
 pub const LAN_TCP_SOCK_BUF_BYTES: usize = 4 * 1024 * 1024;
 const LAN_TCP_SOCK_BUF_FALLBACK_BYTES: usize = 1024 * 1024;
-/// Linux TCP_NOTSENT_LOWAT cap (128 KiB ≈ 1 ms at 1 Gbps) to prevent kernel send-queue bufferbloat
+/// TCP_NOTSENT_LOWAT cap (128 KiB ≈ 1 ms at 1 Gbps) to prevent kernel send-queue bufferbloat
 /// while still keeping full 4 MiB BDP window in flight.
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 pub const LAN_TCP_NOTSENT_LOWAT_BYTES: i32 = 128 * 1024;
 
 /// Direct LAN TCP connect timeout (milliseconds).
@@ -717,15 +717,21 @@ pub fn configure_lan_tcp_socket(stream: &tokio::net::TcpStream) {
     if let Err(err) = sock_ref.set_tcp_keepalive(&keepalive) {
         log::debug!("LAN socket set_tcp_keepalive failed: {}", err);
     }
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     {
         use std::os::unix::io::AsRawFd;
+        #[cfg(target_os = "linux")]
+        const TCP_NOTSENT_LOWAT_OPT: hbb_common::libc::c_int = hbb_common::libc::TCP_NOTSENT_LOWAT;
+        // Darwin <netinet/tcp.h>: #define TCP_NOTSENT_LOWAT 0x201
+        #[cfg(target_os = "macos")]
+        const TCP_NOTSENT_LOWAT_OPT: hbb_common::libc::c_int = 0x201;
+
         let lowat = LAN_TCP_NOTSENT_LOWAT_BYTES;
         let rc = unsafe {
             hbb_common::libc::setsockopt(
                 stream.as_raw_fd(),
                 hbb_common::libc::IPPROTO_TCP,
-                hbb_common::libc::TCP_NOTSENT_LOWAT,
+                TCP_NOTSENT_LOWAT_OPT,
                 (&lowat as *const i32).cast(),
                 std::mem::size_of::<i32>() as hbb_common::libc::socklen_t,
             )
@@ -1456,16 +1462,22 @@ mod tests {
         configure_lan_tcp_socket(&server);
         assert!(client.nodelay().unwrap());
         assert!(server.nodelay().unwrap());
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
         {
             use std::os::unix::io::AsRawFd;
+            #[cfg(target_os = "linux")]
+            const TCP_NOTSENT_LOWAT_OPT: hbb_common::libc::c_int =
+                hbb_common::libc::TCP_NOTSENT_LOWAT;
+            #[cfg(target_os = "macos")]
+            const TCP_NOTSENT_LOWAT_OPT: hbb_common::libc::c_int = 0x201;
+
             let mut val: i32 = 0;
             let mut len = std::mem::size_of::<i32>() as hbb_common::libc::socklen_t;
             let rc = unsafe {
                 hbb_common::libc::getsockopt(
                     client.as_raw_fd(),
                     hbb_common::libc::IPPROTO_TCP,
-                    hbb_common::libc::TCP_NOTSENT_LOWAT,
+                    TCP_NOTSENT_LOWAT_OPT,
                     (&mut val as *mut i32).cast(),
                     &mut len,
                 )

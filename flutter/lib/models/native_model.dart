@@ -24,6 +24,8 @@ final class RgbaFrame extends Struct {
 
 typedef F3 = Pointer<Uint8> Function(Pointer<Utf8>, int);
 typedef F3Dart = Pointer<Uint8> Function(Pointer<Utf8>, Int32);
+typedef F4 = Pointer<Uint8> Function(int, int, int, Pointer<UintPtr>);
+typedef F4Dart = Pointer<Uint8> Function(Uint64, Uint64, UintPtr, Pointer<UintPtr>);
 typedef HandleEvent = Future<void> Function(Map<String, dynamic> evt);
 
 /// The Linux bundle keeps the core library at lib/librustdesk.so next to the
@@ -77,6 +79,11 @@ class PlatformFFI {
   }
 
   F3? _session_get_rgba;
+  F4? _session_get_rgba_frame;
+  Pointer<UintPtr>? _rgbaLenPtr;
+  SessionID? _cachedRgbaSessionId;
+  int _cachedRgbaSessionHi = 0;
+  int _cachedRgbaSessionLo = 0;
 
   static get localeName => Platform.localeName;
 
@@ -120,6 +127,42 @@ class PlatformFFI {
 
   String translate(String name, String locale) =>
       _ffiBind.translate(name: name, locale: locale);
+
+  @visibleForTesting
+  static (int, int) sessionIdToU64Pair(SessionID sessionId) {
+    final bytes = sessionId.toBytes();
+    final bd = ByteData.sublistView(bytes);
+    return (
+      bd.getUint64(0, Endian.big),
+      bd.getUint64(8, Endian.big),
+    );
+  }
+
+  /// Fetch the active RGBA frame pointer and byte size in a single FFI call without
+  /// per-frame UTF-8 / `malloc` overhead, falling back cleanly if the symbol is absent.
+  Uint8List? getRgbaFrame(SessionID sessionId, int display) {
+    final fastFn = _session_get_rgba_frame;
+    if (fastFn != null) {
+      if (_cachedRgbaSessionId != sessionId) {
+        final pair = sessionIdToU64Pair(sessionId);
+        _cachedRgbaSessionId = sessionId;
+        _cachedRgbaSessionHi = pair.$1;
+        _cachedRgbaSessionLo = pair.$2;
+      }
+      final outLen = _rgbaLenPtr ??= malloc<UintPtr>();
+      outLen.value = 0;
+      final buffer =
+          fastFn(_cachedRgbaSessionHi, _cachedRgbaSessionLo, display, outLen);
+      final len = outLen.value;
+      if (buffer == nullptr || len == 0) {
+        return null;
+      }
+      return buffer.asTypedList(len);
+    }
+    final sz = getRgbaSize(sessionId, display);
+    if (sz == 0) return null;
+    return getRgba(sessionId, display, sz);
+  }
 
   Uint8List? getRgba(SessionID sessionId, int display, int bufSize) {
     if (_session_get_rgba == null) return null;
@@ -167,6 +210,12 @@ class PlatformFFI {
     debugPrint('initializing FFI $_appType');
     try {
       _session_get_rgba = dylib.lookupFunction<F3Dart, F3>("session_get_rgba");
+      try {
+        _session_get_rgba_frame =
+            dylib.lookupFunction<F4Dart, F4>("session_get_rgba_frame");
+      } catch (_) {
+        _session_get_rgba_frame = null;
+      }
       try {
         // SYSTEM user failed
         _dir = (await getApplicationDocumentsDirectory()).path;

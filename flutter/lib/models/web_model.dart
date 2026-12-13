@@ -123,6 +123,10 @@ class PlatformFFI {
   String translate(String name, String locale) =>
       _ffiBind.translate(name: name, locale: locale);
 
+  Uint8List? getRgbaFrame(SessionID sessionId, int display) {
+    throw UnimplementedError();
+  }
+
   Uint8List? getRgba(SessionID sessionId, int display, int bufSize) {
     throw UnimplementedError();
   }

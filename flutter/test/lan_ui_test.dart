@@ -7,7 +7,9 @@ import 'package:flutter_hbb/common/widgets/toolbar.dart';
 import 'package:flutter_hbb/consts.dart';
 import 'package:flutter_hbb/desktop/widgets/tabbar_widget.dart';
 import 'package:flutter_hbb/models/input_model.dart';
+import 'package:flutter_hbb/models/native_model.dart' show PlatformFFI;
 import 'package:flutter_hbb/models/peer_model.dart';
+import 'package:uuid/uuid.dart';
 import 'package:flutter_hbb/models/ui_option_cache.dart';
 import 'package:flutter_hbb/utils/multi_window_manager.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -699,6 +701,18 @@ void main() {
       );
       expect(closedId, 42);
       expect(rustDeskWinManager.getActiveWindows().contains(42), isFalse);
+    });
+
+    test('PlatformFFI.sessionIdToU64Pair preserves exact big-endian 64-bit halves',
+        () {
+      const uuidStr = '11223344-5566-4788-99aa-bbccddeeff00';
+      final sid = UuidValue(uuidStr);
+      final pair = PlatformFFI.sessionIdToU64Pair(sid);
+      expect(pair.$1, 0x1122334455664788);
+      // Compare lower 64 bits via BigInt unsigned mask so 64-bit bit-pattern matches Rust u64.
+      final loUnsigned =
+          BigInt.from(pair.$2).toUnsigned(64).toRadixString(16).padLeft(16, '0');
+      expect(loUnsigned, '99aabbccddeeff00');
     });
   });
 }

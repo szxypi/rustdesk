@@ -48,7 +48,6 @@ use base::{
     all(target_os = "macos", feature = "unix-file-copy-paste")
 ))]
 use clipboard::ContextSend;
-use crossbeam_queue::ArrayQueue;
 #[cfg(not(target_os = "ios"))]
 use hbb_common::tokio::sync::mpsc::error::TryRecvError;
 use hbb_common::{
@@ -431,13 +430,17 @@ impl<T: InvokeUiSession> Remote<T> {
                             speed = speed * 1000 / elapsed as usize;
                             let speed = format!("{:.2}kB/s", speed as f32 / 1024 as f32);
 
-                            let fps = self.video_threads.iter().map(|(k, v)| {
-                                // Correcting the inaccuracy of status_timer
-                                (k.clone(), (*v.frame_count.read().unwrap() as i32) * 1000 / elapsed as i32)
-                            }).collect::<HashMap<usize, i32>>();
-                            self.video_threads.iter().for_each(|(_, v)| {
-                                *v.frame_count.write().unwrap() = 0;
-                            });
+                            let fps = self
+                                .video_threads
+                                .iter()
+                                .map(|(k, v)| {
+                                    // Correcting the inaccuracy of status_timer
+                                    let count = v
+                                        .frame_count
+                                        .swap(0, std::sync::atomic::Ordering::Relaxed);
+                                    (*k, (count as i32) * 1000 / elapsed as i32)
+                                })
+                                .collect::<HashMap<usize, i32>>();
                             self.fps_control(direct, fps.clone(), &mut peer).await;
                             let chroma = self.chroma.read().unwrap().clone();
                             let chroma = match chroma {
@@ -921,12 +924,12 @@ impl<T: InvokeUiSession> Remote<T> {
                         }
                         Some(misc::Union::RefreshVideo(_)) => {
                             self.video_threads.iter().for_each(|(_, v)| {
-                                *v.discard_queue.write().unwrap() = true;
+                                v.video_queue.discard_until_keyframe();
                             });
                         }
                         Some(misc::Union::RefreshVideoDisplay(display)) => {
                             if let Some(v) = self.video_threads.get_mut(&(display as usize)) {
-                                *v.discard_queue.write().unwrap() = true;
+                                v.video_queue.discard_until_keyframe();
                             }
                         }
                         _ => {}
@@ -1654,7 +1657,7 @@ impl<T: InvokeUiSession> Remote<T> {
         let max_queue_len = self
             .video_threads
             .iter()
-            .map(|v| v.1.video_queue.read().unwrap().len())
+            .map(|v| v.1.video_queue.len())
             .max()
             .unwrap_or_default();
         let min_decode_fps = self
@@ -1684,7 +1687,7 @@ impl<T: InvokeUiSession> Remote<T> {
         let mut fps_trending = |display: usize| {
             let thread = self.video_threads.get_mut(&display)?;
             let ctl = &mut thread.fps_control;
-            let len = thread.video_queue.read().unwrap().len();
+            let len = thread.video_queue.len();
             let decode_fps = thread.decode_fps.read().unwrap().clone()?;
             let last_auto_fps = last_auto_fps.clone().unwrap_or(custom_fps as _);
             if ctl.inactive_counter > inactive_threshold {
@@ -1741,14 +1744,13 @@ impl<T: InvokeUiSession> Remote<T> {
         // send refresh
         for (display, thread) in self.video_threads.iter_mut() {
             let ctl = &mut thread.fps_control;
-            let video_queue = thread.video_queue.read().unwrap();
-            let tolerable = std::cmp::min(min_decode_fps / 3, video_queue.capacity() / 2).max(4);
+            let queue_len = thread.video_queue.len();
+            let tolerable = std::cmp::min(min_decode_fps / 3, thread.video_queue.capacity() / 2).max(4);
             if ctl.refresh_times < 20 // enough
-                    && (video_queue.len() > tolerable
+                    && (queue_len > tolerable
                             && (ctl.refresh_times == 0 || ctl.last_refresh_instant.map(|t|t.elapsed().as_secs() > 3).unwrap_or(false)))
             {
                 // Refresh causes client set_display, left frames cause flickering.
-                drop(video_queue);
                 self.handler.refresh_video(*display as _);
                 log::info!("Refresh display {} to reduce delay", display);
                 ctl.refresh_times += 1;
@@ -1816,27 +1818,22 @@ impl<T: InvokeUiSession> Remote<T> {
                     let Some(thread) = self.video_threads.get_mut(&display) else {
                         return true;
                     };
-                    if Self::contains_key_frame(&vf) {
-                        let dropped = drain_video_queue(&thread.video_queue.read().unwrap());
-                        if dropped > 0 {
+                    let is_key = Self::contains_key_frame(&vf);
+                    match thread.video_queue.push(vf, is_key) {
+                        client::VideoPushOutcome::Enqueued { need_wake } => {
+                            if need_wake {
+                                thread.video_sender.send(MediaData::VideoQueue).ok();
+                            }
+                        }
+                        client::VideoPushOutcome::NeedRefresh { dropped_stale } => {
                             log::debug!(
-                                "Dropped {} stale queued frames on display {} keyframe",
-                                dropped,
+                                "Purged {} queued delta frames on display {} overflow; awaiting keyframe",
+                                dropped_stale,
                                 display
                             );
-                        }
-                        thread
-                            .video_sender
-                            .send(MediaData::VideoFrame(Box::new(vf)))
-                            .ok();
-                    } else {
-                        let video_queue = thread.video_queue.read().unwrap();
-                        if video_queue.force_push(vf).is_some() {
-                            drop(video_queue);
                             self.handler.refresh_video(display as _);
-                        } else {
-                            thread.video_sender.send(MediaData::VideoQueue).ok();
                         }
+                        client::VideoPushOutcome::DroppedAwaitingKeyframe => {}
                     }
                 }
                 Some(message::Union::Hash(hash)) => {
@@ -2999,18 +2996,16 @@ impl<T: InvokeUiSession> Remote<T> {
     }
 
     fn new_video_thread(&mut self, display: usize) {
-        let video_queue = Arc::new(RwLock::new(ArrayQueue::new(LOW_LATENCY_VIDEO_QUEUE_SIZE)));
+        let video_queue = Arc::new(client::VideoFrameQueue::new(LOW_LATENCY_VIDEO_QUEUE_SIZE));
         let (video_sender, video_receiver) = std::sync::mpsc::channel::<MediaData>();
         let decode_fps = Arc::new(RwLock::new(None));
-        let frame_count = Arc::new(RwLock::new(0));
-        let discard_queue = Arc::new(RwLock::new(false));
+        let frame_count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let video_thread = VideoThread {
             video_queue: video_queue.clone(),
             video_sender,
             decode_fps: decode_fps.clone(),
             frame_count: frame_count.clone(),
             fps_control: Default::default(),
-            discard_queue: discard_queue.clone(),
         };
         let handler = self.handler.ui_handler.clone();
         crate::client::start_video_thread(
@@ -3020,12 +3015,11 @@ impl<T: InvokeUiSession> Remote<T> {
             video_queue,
             decode_fps,
             self.chroma.clone(),
-            discard_queue,
             move |display: usize,
                   data: &mut scrap::ImageRgb,
                   _texture: *mut c_void,
                   pixelbuffer: bool| {
-                *frame_count.write().unwrap() += 1;
+                frame_count.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 if pixelbuffer {
                     handler.on_rgba(display, data);
                 } else {
@@ -3246,12 +3240,8 @@ impl RemoveJob {
     }
 }
 
-fn drain_video_queue(queue: &ArrayQueue<VideoFrame>) -> usize {
-    let mut dropped = 0;
-    while queue.pop().is_some() {
-        dropped += 1;
-    }
-    dropped
+fn drain_video_queue(queue: &client::VideoFrameQueue) -> usize {
+    queue.drain()
 }
 
 fn try_coalesce_mouse_move(prev: &mut Data, next: &Data) -> bool {
@@ -3307,18 +3297,17 @@ struct FpsControl {
 }
 
 struct VideoThread {
-    video_queue: Arc<RwLock<ArrayQueue<VideoFrame>>>,
+    video_queue: Arc<client::VideoFrameQueue>,
     video_sender: MediaSender,
     decode_fps: Arc<RwLock<Option<usize>>>,
-    frame_count: Arc<RwLock<usize>>,
-    discard_queue: Arc<RwLock<bool>>,
+    frame_count: Arc<std::sync::atomic::AtomicUsize>,
     fps_control: FpsControl,
 }
 
 impl Drop for VideoThread {
     fn drop(&mut self) {
         // since channels are buffered, messages sent before the disconnect will still be properly received.
-        *self.discard_queue.write().unwrap() = true;
+        self.video_queue.discard_until_keyframe();
     }
 }
 
@@ -3397,11 +3386,10 @@ mod tests {
         remote.video_threads.insert(
             0,
             VideoThread {
-                video_queue: Arc::new(RwLock::new(ArrayQueue::new(client::VIDEO_QUEUE_SIZE))),
+                video_queue: Arc::new(client::VideoFrameQueue::new(client::VIDEO_QUEUE_SIZE)),
                 video_sender,
                 decode_fps: Arc::new(RwLock::new(Some(23))),
                 frame_count: Default::default(),
-                discard_queue: Default::default(),
                 fps_control: Default::default(),
             },
         );
@@ -3435,11 +3423,10 @@ mod tests {
         remote.video_threads.insert(
             0,
             VideoThread {
-                video_queue: Arc::new(RwLock::new(ArrayQueue::new(LOW_LATENCY_VIDEO_QUEUE_SIZE))),
+                video_queue: Arc::new(client::VideoFrameQueue::new(LOW_LATENCY_VIDEO_QUEUE_SIZE)),
                 video_sender,
                 decode_fps: Arc::new(RwLock::new(Some(200))),
                 frame_count: Default::default(),
-                discard_queue: Default::default(),
                 fps_control: Default::default(),
             },
         );
@@ -3479,7 +3466,7 @@ mod tests {
     async fn fps_control_direct_lan_tolerates_144_fps_bursts() {
         let (mut remote, mut peer, mut far) = remote_and_peer().await;
         let (video_sender, _video_receiver) = std::sync::mpsc::channel();
-        let queue = Arc::new(RwLock::new(ArrayQueue::new(LOW_LATENCY_VIDEO_QUEUE_SIZE)));
+        let queue = Arc::new(client::VideoFrameQueue::new(LOW_LATENCY_VIDEO_QUEUE_SIZE));
         remote.video_threads.insert(
             0,
             VideoThread {
@@ -3487,7 +3474,6 @@ mod tests {
                 video_sender,
                 decode_fps: Arc::new(RwLock::new(Some(144))),
                 frame_count: Default::default(),
-                discard_queue: Default::default(),
                 fps_control: Default::default(),
             },
         );
@@ -3500,7 +3486,7 @@ mod tests {
 
         // Push a 3-frame coalesced burst (< direct-LAN trigger (144/20).max(3) = 7).
         for _ in 0..3 {
-            queue.read().unwrap().push(VideoFrame::new()).unwrap();
+            let _ = queue.push(VideoFrame::new(), false);
         }
         remote
             .fps_control(true, HashMap::from([(0, 144)]), &mut peer)
@@ -3573,14 +3559,161 @@ mod video_queue_tests {
 
     #[test]
     fn drain_video_queue_clears_stale_frames() {
-        let queue = ArrayQueue::new(LOW_LATENCY_VIDEO_QUEUE_SIZE);
+        let queue = client::VideoFrameQueue::new(LOW_LATENCY_VIDEO_QUEUE_SIZE);
         for i in 0..5 {
             let mut vf = VideoFrame::new();
             vf.display = i;
-            queue.push(vf).unwrap();
+            let _ = queue.push(vf, false);
         }
         assert_eq!(drain_video_queue(&queue), 5);
         assert!(queue.is_empty());
+    }
+
+    #[test]
+    fn video_frame_queue_preserves_keyframe_then_deltas_and_prevents_reordering() {
+        let queue = client::VideoFrameQueue::new(LOW_LATENCY_VIDEO_QUEUE_SIZE);
+        let mk = |seq: i32| {
+            let mut vf = VideoFrame::new();
+            vf.display = seq;
+            vf
+        };
+
+        // Old delta frames before a keyframe are purged when the keyframe arrives.
+        assert_eq!(
+            queue.push(mk(1), false),
+            client::VideoPushOutcome::Enqueued { need_wake: true }
+        );
+        assert_eq!(
+            queue.push(mk(2), false),
+            client::VideoPushOutcome::Enqueued { need_wake: false }
+        );
+        // Keyframe 100 clears [1, 2]; delta 101 sits strictly AFTER keyframe 100.
+        assert_eq!(
+            queue.push(mk(100), true),
+            client::VideoPushOutcome::Enqueued { need_wake: false }
+        );
+        assert_eq!(
+            queue.push(mk(101), false),
+            client::VideoPushOutcome::Enqueued { need_wake: false }
+        );
+
+        let first = queue.pop_or_disarm().unwrap();
+        let second = queue.pop_or_disarm().unwrap();
+        assert_eq!(first.display, 100);
+        assert_eq!(second.display, 101);
+        assert!(queue.pop_or_disarm().is_none());
+
+        // After draining to empty, next push arms a new wakeup signal cleanly.
+        assert_eq!(
+            queue.push(mk(102), false),
+            client::VideoPushOutcome::Enqueued { need_wake: true }
+        );
+    }
+
+    #[test]
+    fn video_frame_queue_discard_and_overflow_gate_deltas_until_keyframe() {
+        let queue = client::VideoFrameQueue::new(3);
+        let mk = |seq: i32| {
+            let mut vf = VideoFrame::new();
+            vf.display = seq;
+            vf
+        };
+
+        assert!(matches!(
+            queue.push(mk(1), true),
+            client::VideoPushOutcome::Enqueued { need_wake: true }
+        ));
+        assert!(matches!(
+            queue.push(mk(2), false),
+            client::VideoPushOutcome::Enqueued { need_wake: false }
+        ));
+        assert!(matches!(
+            queue.push(mk(3), false),
+            client::VideoPushOutcome::Enqueued { need_wake: false }
+        ));
+        // 4th frame overflows capacity (3): purges broken delta chain and asks once for refresh.
+        assert_eq!(
+            queue.push(mk(4), false),
+            client::VideoPushOutcome::NeedRefresh { dropped_stale: 3 }
+        );
+        assert!(queue.is_empty());
+        // Subsequent deltas are suppressed without re-spamming refresh until keyframe arrives.
+        assert_eq!(
+            queue.push(mk(5), false),
+            client::VideoPushOutcome::DroppedAwaitingKeyframe
+        );
+
+        // Drain consumer side so wake_pending disarms, then verify new keyframe re-arms wake.
+        assert!(queue.pop_or_disarm().is_none());
+        assert_eq!(
+            queue.push(mk(10), true),
+            client::VideoPushOutcome::Enqueued { need_wake: true }
+        );
+        assert_eq!(
+            queue.push(mk(11), false),
+            client::VideoPushOutcome::Enqueued { need_wake: false }
+        );
+        assert_eq!(queue.discard_until_keyframe(), 2);
+        assert_eq!(
+            queue.push(mk(12), false),
+            client::VideoPushOutcome::DroppedAwaitingKeyframe
+        );
+        // Wake was still pending while consumer hadn't drained to empty, so KF reuses it.
+        assert_eq!(
+            queue.push(mk(20), true),
+            client::VideoPushOutcome::Enqueued { need_wake: false }
+        );
+        assert_eq!(queue.pop_or_disarm().unwrap().display, 20);
+        assert!(queue.pop_or_disarm().is_none());
+        assert_eq!(
+            queue.push(mk(21), false),
+            client::VideoPushOutcome::Enqueued { need_wake: true }
+        );
+    }
+
+    #[test]
+    #[ignore = "microbenchmark: run with --release -- --ignored --nocapture"]
+    fn bench_video_frame_queue_ab() {
+        use crossbeam_queue::ArrayQueue;
+        use std::hint::black_box;
+
+        const ITERS: usize = 200_000;
+        let legacy_q = Arc::new(RwLock::new(ArrayQueue::new(LOW_LATENCY_VIDEO_QUEUE_SIZE)));
+        let (tx_legacy, rx_legacy) = std::sync::mpsc::channel::<u8>();
+        let t0 = Instant::now();
+        for i in 0..ITERS {
+            let _ = legacy_q.read().unwrap().force_push(VideoFrame::new());
+            let _ = tx_legacy.send(1);
+            let _ = rx_legacy.try_recv();
+            if i % 60 == 0 {
+                while legacy_q.read().unwrap().pop().is_some() {}
+            } else {
+                black_box(legacy_q.read().unwrap().pop());
+            }
+        }
+        let legacy_dt = t0.elapsed();
+
+        let new_q = client::VideoFrameQueue::new(LOW_LATENCY_VIDEO_QUEUE_SIZE);
+        let (tx_new, rx_new) = std::sync::mpsc::channel::<u8>();
+        let t1 = Instant::now();
+        for i in 0..ITERS {
+            let is_kf = i % 60 == 0;
+            if let client::VideoPushOutcome::Enqueued { need_wake: true } =
+                new_q.push(VideoFrame::new(), is_kf)
+            {
+                let _ = tx_new.send(1);
+                let _ = rx_new.try_recv();
+            }
+            black_box(new_q.pop_or_disarm());
+        }
+        let new_dt = t1.elapsed();
+
+        println!(
+            "BENCH VideoFrameQueue ({ITERS}x): legacy_rwlock_mpsc={:.2} ms vs unified_fifo_coalesced={:.2} ms ({:.2}x)",
+            legacy_dt.as_secs_f64() * 1e3,
+            new_dt.as_secs_f64() * 1e3,
+            legacy_dt.as_secs_f64() / new_dt.as_secs_f64().max(1e-9),
+        );
     }
 
     #[test]

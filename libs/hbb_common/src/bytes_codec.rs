@@ -4,6 +4,15 @@ use tokio_util::codec::{Decoder, Encoder};
 
 // Bound speculative allocation from untrusted frame headers.
 const MAX_PREALLOCATED_PAYLOAD_LEN: usize = 1024 * 1024;
+const READ_BUF_SHRINK_THRESHOLD_BYTES: usize = 4 * 1024 * 1024;
+const READ_BUF_RESET_CAPACITY_BYTES: usize = 512 * 1024;
+
+#[inline]
+fn maybe_shrink_empty_read_buf(src: &mut BytesMut) {
+    if src.is_empty() && src.capacity() > READ_BUF_SHRINK_THRESHOLD_BYTES {
+        *src = BytesMut::with_capacity(READ_BUF_RESET_CAPACITY_BYTES);
+    }
+}
 /// Largest payload representable by the four-byte RustDesk frame header.
 pub const MAX_FRAME_LENGTH: usize = 0x3FFF_FFFF;
 
@@ -129,7 +138,9 @@ impl Decoder for BytesCodec {
         if self.raw {
             if !src.is_empty() {
                 let len = src.len();
-                return Ok(Some(src.split_to(len)));
+                let data = src.split_to(len);
+                maybe_shrink_empty_read_buf(src);
+                return Ok(Some(data));
             } else {
                 return Ok(None);
             }
@@ -148,6 +159,7 @@ impl Decoder for BytesCodec {
         match self.decode_data(n, src)? {
             Some(data) => {
                 self.state = DecodeState::Head;
+                maybe_shrink_empty_read_buf(src);
                 Ok(Some(data))
             }
             None => Ok(None),
@@ -344,5 +356,19 @@ mod tests {
         assert!(matches!(decode_header_for(CAP), Ok(None)));
         // One byte over, and the frame dies on its header - before any of it has been buffered.
         assert!(decode_header_for(CAP + 1).is_err());
+    }
+
+    #[test]
+    fn decode_reclaims_oversized_empty_read_buffer() {
+        let mut codec = BytesCodec::new();
+        let mut buf = BytesMut::with_capacity(8 * 1024 * 1024);
+        assert!(buf.capacity() > READ_BUF_SHRINK_THRESHOLD_BYTES);
+
+        let payload = vec![0x3Eu8; 1024];
+        assert!(codec.encode(payload.into(), &mut buf).is_ok());
+        let decoded = codec.decode(&mut buf).unwrap().unwrap();
+        assert_eq!(decoded.len(), 1024);
+        assert!(buf.is_empty());
+        assert_eq!(buf.capacity(), READ_BUF_RESET_CAPACITY_BYTES);
     }
 }

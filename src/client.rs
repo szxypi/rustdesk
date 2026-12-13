@@ -7,13 +7,12 @@ use cpal::{
     traits::{DeviceTrait, HostTrait, StreamTrait},
     Device, Host, StreamConfig,
 };
-use crossbeam_queue::ArrayQueue;
 use magnum_opus::{Channels::*, Decoder as AudioDecoder};
 #[cfg(not(target_os = "linux"))]
 use ringbuf::{ring_buffer::RbBase, Rb};
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::HashMap,
+    collections::{HashMap, VecDeque},
     ffi::c_void,
     net::SocketAddr,
     ops::Deref,
@@ -4106,10 +4105,127 @@ impl LoginConfigHandler {
     }
 }
 
+/// Outcome of pushing a frame into [`VideoFrameQueue`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VideoPushOutcome {
+    Enqueued { need_wake: bool },
+    NeedRefresh { dropped_stale: usize },
+    DroppedAwaitingKeyframe,
+}
+
+/// Bounded, strict-FIFO video frame queue shared between the client I/O loop and decoder thread.
+///
+/// Keyframes and delta frames pass through the same mutex-protected FIFO so a pre-keyframe wakeup
+/// token can never pop a post-keyframe delta ahead of its keyframe.
+pub struct VideoFrameQueue {
+    capacity: usize,
+    inner: Mutex<VideoFrameQueueInner>,
+}
+
+struct VideoFrameQueueInner {
+    frames: VecDeque<VideoFrame>,
+    awaiting_keyframe: bool,
+    overflow_refresh_sent: bool,
+    wake_pending: bool,
+}
+
+impl VideoFrameQueue {
+    pub fn new(capacity: usize) -> Self {
+        let capacity = capacity.max(1);
+        Self {
+            capacity,
+            inner: Mutex::new(VideoFrameQueueInner {
+                frames: VecDeque::with_capacity(capacity),
+                awaiting_keyframe: false,
+                overflow_refresh_sent: false,
+                wake_pending: false,
+            }),
+        }
+    }
+
+    #[inline]
+    pub fn capacity(&self) -> usize {
+        self.capacity
+    }
+
+    #[inline]
+    pub fn len(&self) -> usize {
+        self.inner.lock().unwrap().frames.len()
+    }
+
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.inner.lock().unwrap().frames.is_empty()
+    }
+
+    /// Arm keyframe-only waiting and drop any obsolete delta frames currently queued.
+    #[inline]
+    pub fn discard_until_keyframe(&self) -> usize {
+        let mut inner = self.inner.lock().unwrap();
+        let dropped = inner.frames.len();
+        inner.frames.clear();
+        inner.awaiting_keyframe = true;
+        inner.overflow_refresh_sent = false;
+        dropped
+    }
+
+    /// Push a frame into the bounded FIFO.
+    ///
+    /// Keyframes purge older queued frames and disarm `awaiting_keyframe` atomically.
+    /// Delta overflow purges broken reference chains and requests at most one refresh until a
+    /// keyframe arrives.
+    #[inline]
+    pub fn push(&self, vf: VideoFrame, is_keyframe: bool) -> VideoPushOutcome {
+        let mut inner = self.inner.lock().unwrap();
+        if is_keyframe {
+            inner.frames.clear();
+            inner.awaiting_keyframe = false;
+            inner.overflow_refresh_sent = false;
+            inner.frames.push_back(vf);
+            let need_wake = !std::mem::replace(&mut inner.wake_pending, true);
+            return VideoPushOutcome::Enqueued { need_wake };
+        }
+        if inner.awaiting_keyframe {
+            return VideoPushOutcome::DroppedAwaitingKeyframe;
+        }
+        if inner.frames.len() >= self.capacity {
+            let dropped_stale = inner.frames.len();
+            inner.frames.clear();
+            inner.awaiting_keyframe = true;
+            if !std::mem::replace(&mut inner.overflow_refresh_sent, true) {
+                return VideoPushOutcome::NeedRefresh { dropped_stale };
+            }
+            return VideoPushOutcome::DroppedAwaitingKeyframe;
+        }
+        inner.frames.push_back(vf);
+        let need_wake = !std::mem::replace(&mut inner.wake_pending, true);
+        VideoPushOutcome::Enqueued { need_wake }
+    }
+
+    /// Pop the next frame in arrival order, disarming `wake_pending` atomically once empty.
+    #[inline]
+    pub fn pop_or_disarm(&self) -> Option<VideoFrame> {
+        let mut inner = self.inner.lock().unwrap();
+        let frame = inner.frames.pop_front();
+        if frame.is_none() {
+            inner.wake_pending = false;
+        }
+        frame
+    }
+
+    /// Clear queued frames without gating subsequent delta frames.
+    #[inline]
+    pub fn drain(&self) -> usize {
+        let mut inner = self.inner.lock().unwrap();
+        let dropped = inner.frames.len();
+        inner.frames.clear();
+        dropped
+    }
+}
+
 /// Media data.
 pub enum MediaData {
     VideoQueue,
-    VideoFrame(Box<VideoFrame>),
     AudioFrame(Box<AudioFrame>),
     AudioFormat(AudioFormat),
     Reset,
@@ -4127,10 +4243,9 @@ pub fn start_video_thread<F, T>(
     session: Session<T>,
     display: usize,
     video_receiver: mpsc::Receiver<MediaData>,
-    video_queue: Arc<RwLock<ArrayQueue<VideoFrame>>>,
+    video_queue: Arc<VideoFrameQueue>,
     fps: Arc<RwLock<Option<usize>>>,
     chroma: Arc<RwLock<Option<Chroma>>>,
-    discard_queue: Arc<RwLock<bool>>,
     video_callback: F,
 ) where
     F: 'static + FnMut(usize, &mut scrap::ImageRgb, *mut c_void, bool) + Send,
@@ -4148,126 +4263,132 @@ pub fn start_video_thread<F, T>(
         let mut count = 0;
         let mut duration = std::time::Duration::ZERO;
         let mut skip_beginning = 0;
-        loop {
-            if let Ok(data) = video_receiver.recv() {
-                match data {
-                    MediaData::VideoFrame(_) | MediaData::VideoQueue => {
-                        let vf = match data {
-                            MediaData::VideoFrame(vf) => {
-                                *discard_queue.write().unwrap() = false;
-                                *vf
-                            }
-                            MediaData::VideoQueue => {
-                                if let Some(vf) = video_queue.read().unwrap().pop() {
-                                    if discard_queue.read().unwrap().clone() {
-                                        continue;
-                                    }
-                                    vf
-                                } else {
-                                    continue;
-                                }
-                            }
-                            _ => {
-                                // unreachable!();
-                                continue;
-                            }
-                        };
-                        let display = vf.display as usize;
-                        let start = std::time::Instant::now();
-                        let format = CodecFormat::from(&vf);
-                        if video_handler.is_none() {
-                            let mut handler = VideoHandler::new(format, display);
-                            let record_state = session.lc.read().unwrap().record_state;
-                            let record_permission = session.lc.read().unwrap().record_permission;
-                            let id = session.lc.read().unwrap().id.clone();
-                            if record_state && record_permission {
-                                handler.record_screen(true, id, display, is_view_camera);
-                            }
-                            video_handler = Some(handler);
-                        }
-                        if let Some(handler) = video_handler.as_mut() {
-                            let mut pixelbuffer = true;
-                            let mut tmp_chroma = None;
-                            let format_changed = handler.decoder.format() != format;
-                            match handler.handle_frame(vf, &mut pixelbuffer, &mut tmp_chroma) {
-                                Ok(true) => {
-                                    video_callback(
-                                        display,
-                                        &mut handler.rgb,
-                                        handler.texture.texture,
-                                        pixelbuffer,
-                                    );
-
-                                    // chroma
-                                    if tmp_chroma.is_some() && last_chroma != tmp_chroma {
-                                        last_chroma = tmp_chroma;
-                                        *chroma.write().unwrap() = tmp_chroma;
-                                    }
-
-                                    // fps calculation
-                                    fps_calculate(
-                                        &mut skip_beginning,
-                                        &fps,
-                                        format_changed,
-                                        start.elapsed(),
-                                        &mut count,
-                                        &mut duration,
-                                    );
-                                }
-                                Err(e) => {
-                                    // This is a simple workaround.
-                                    //
-                                    // I only see the following error:
-                                    // FailedCall("errcode=1 scrap::common::vpxcodec:libs\\scrap\\src\\common\\vpxcodec.rs:433:9")
-                                    // When switching from all displays to one display, the error occurs.
-                                    // eg:
-                                    // 1. Connect to a device with two displays (A and B).
-                                    // 2. Switch to display A. The error occurs.
-                                    // 3. If the error does not occur. Switch from A to display B. The error occurs.
-                                    //
-                                    // to-do: fix the error
-                                    log::error!("handle video frame error, {}", e);
-                                    session.refresh_video(display as _);
-                                }
-                                _ => {}
-                            }
-                        }
-
-                        // check invalid decoders
-                        let mut should_update_supported = false;
-                        if let Some(handler) = video_handler.as_mut() {
-                            if !handler.decoder.valid()
-                                || handler.fail_counter >= MAX_DECODE_FAIL_COUNTER
-                            {
-                                let mut lc = session.lc.write().unwrap();
-                                let format = handler.decoder.format();
-                                if !lc.mark_unsupported.contains(&format) {
-                                    lc.mark_unsupported.push(format);
-                                    should_update_supported = true;
-                                    log::info!("mark {format:?} decoder as unsupported, valid:{}, fail_counter:{}, all unsupported:{:?}", handler.decoder.valid(), handler.fail_counter, lc.mark_unsupported);
-                                }
-                            }
-                        }
-                        if should_update_supported {
-                            session.send(Data::Message(
-                                session.lc.read().unwrap().update_supported_decodings(),
-                            ));
-                        }
-                    }
-                    MediaData::Reset => {
-                        if let Some(handler) = video_handler.as_mut() {
-                            handler.reset(None);
-                        }
-                    }
-                    MediaData::RecordScreen(start) => {
-                        let id = session.lc.read().unwrap().id.clone();
-                        if let Some(handler) = video_handler.as_mut() {
-                            handler.record_screen(start, id, display, is_view_camera);
-                        }
-                    }
-                    _ => {}
+        let handle_ctrl = |ctrl: MediaData, handler_opt: &mut Option<VideoHandler>| match ctrl {
+            MediaData::Reset => {
+                if let Some(handler) = handler_opt.as_mut() {
+                    handler.reset(None);
                 }
-            } else {
+            }
+            MediaData::RecordScreen(start) => {
+                let id = session.lc.read().unwrap().id.clone();
+                if let Some(handler) = handler_opt.as_mut() {
+                    handler.record_screen(start, id, display, is_view_camera);
+                }
+            }
+            _ => {}
+        };
+        let mut disconnected = false;
+        while let Ok(data) = video_receiver.recv() {
+            match data {
+                MediaData::VideoQueue => loop {
+                    loop {
+                        match video_receiver.try_recv() {
+                            Ok(MediaData::VideoQueue) => {}
+                            Ok(ctrl) => handle_ctrl(ctrl, &mut video_handler),
+                            Err(std::sync::mpsc::TryRecvError::Empty) => break,
+                            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                                disconnected = true;
+                                break;
+                            }
+                        }
+                    }
+                    if disconnected {
+                        break;
+                    }
+                    let Some(vf) = video_queue.pop_or_disarm() else {
+                        break;
+                    };
+                    let display = vf.display as usize;
+                    let start = std::time::Instant::now();
+                    let format = CodecFormat::from(&vf);
+                    if video_handler.is_none() {
+                        let mut handler = VideoHandler::new(format, display);
+                        let (record_state, record_permission, id) = {
+                            let lc = session.lc.read().unwrap();
+                            (lc.record_state, lc.record_permission, lc.id.clone())
+                        };
+                        if record_state && record_permission {
+                            handler.record_screen(true, id, display, is_view_camera);
+                        }
+                        video_handler = Some(handler);
+                    }
+                    if let Some(handler) = video_handler.as_mut() {
+                        let mut pixelbuffer = true;
+                        let mut tmp_chroma = None;
+                        let format_changed = handler.decoder.format() != format;
+                        match handler.handle_frame(vf, &mut pixelbuffer, &mut tmp_chroma) {
+                            Ok(true) => {
+                                video_callback(
+                                    display,
+                                    &mut handler.rgb,
+                                    handler.texture.texture,
+                                    pixelbuffer,
+                                );
+
+                                // chroma
+                                if tmp_chroma.is_some() && last_chroma != tmp_chroma {
+                                    last_chroma = tmp_chroma;
+                                    *chroma.write().unwrap() = tmp_chroma;
+                                }
+
+                                // fps calculation
+                                fps_calculate(
+                                    &mut skip_beginning,
+                                    &fps,
+                                    format_changed,
+                                    start.elapsed(),
+                                    &mut count,
+                                    &mut duration,
+                                );
+                            }
+                            Err(e) => {
+                                // This is a simple workaround.
+                                //
+                                // I only see the following error:
+                                // FailedCall("errcode=1 scrap::common::vpxcodec:libs\\scrap\\src\\common\\vpxcodec.rs:433:9")
+                                // When switching from all displays to one display, the error occurs.
+                                // eg:
+                                // 1. Connect to a device with two displays (A and B).
+                                // 2. Switch to display A. The error occurs.
+                                // 3. If the error does not occur. Switch from A to display B. The error occurs.
+                                //
+                                // to-do: fix the error
+                                log::error!("handle video frame error, {}", e);
+                                session.refresh_video(display as _);
+                            }
+                            _ => {}
+                        }
+                    }
+
+                    // check invalid decoders
+                    let mut should_update_supported = false;
+                    if let Some(handler) = video_handler.as_mut() {
+                        if !handler.decoder.valid()
+                            || handler.fail_counter >= MAX_DECODE_FAIL_COUNTER
+                        {
+                            let mut lc = session.lc.write().unwrap();
+                            let format = handler.decoder.format();
+                            if !lc.mark_unsupported.contains(&format) {
+                                lc.mark_unsupported.push(format);
+                                should_update_supported = true;
+                                log::info!(
+                                    "mark {format:?} decoder as unsupported, valid:{}, fail_counter:{}, all unsupported:{:?}",
+                                    handler.decoder.valid(),
+                                    handler.fail_counter,
+                                    lc.mark_unsupported
+                                );
+                            }
+                        }
+                    }
+                    if should_update_supported {
+                        session.send(Data::Message(
+                            session.lc.read().unwrap().update_supported_decodings(),
+                        ));
+                    }
+                },
+                ctrl => handle_ctrl(ctrl, &mut video_handler),
+            }
+            if disconnected {
                 break;
             }
         }

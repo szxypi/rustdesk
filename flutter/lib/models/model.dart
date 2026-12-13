@@ -4299,13 +4299,12 @@ class FFI {
           }
         } else if (message is EventToUI_Rgba) {
           final display = message.field0;
-          // Fetch the image buffer from rust codes.
-          final sz = platformFFI.getRgbaSize(sessionId, display);
-          if (sz == 0) {
+          if (closed) {
             platformFFI.nextRgba(sessionId, display);
             return;
           }
-          final rgba = platformFFI.getRgba(sessionId, display, sz);
+          // Fetch the image pointer and byte length in a single zero-allocation FFI call.
+          final rgba = platformFFI.getRgbaFrame(sessionId, display);
           if (rgba != null) {
             onEvent2UIRgba();
             await imageModel.onRgba(display, rgba);

@@ -319,12 +319,18 @@ impl VideoFrameController {
         self.notifier.clear();
     }
 
+    #[inline]
     fn set_send(&mut self, tm: Instant, conn_ids: HashSet<i32>) {
+        self.set_send_ref(tm, &conn_ids);
+    }
+
+    #[inline]
+    fn set_send_ref(&mut self, tm: Instant, conn_ids: &HashSet<i32>) {
         if !conn_ids.is_empty() {
             self.cur = tm;
-            self.send_conn_ids = conn_ids;
+            self.send_conn_ids.clone_from(conn_ids);
             if self.send_conn_ids != self.registered_conn_ids {
-                self.registered_conn_ids = self.send_conn_ids.clone();
+                self.registered_conn_ids.clone_from(&self.send_conn_ids);
                 DISPLAY_CONN_IDS
                     .lock()
                     .unwrap()
@@ -917,7 +923,7 @@ fn run(vs: VideoService) -> ResultType<()> {
         capture_height,
     );
     let (mut second_instant, mut send_counter) = (Instant::now(), 0);
-
+    let mut send_conn_ids: HashSet<i32> = HashSet::new();
     while sp.ok() {
         #[cfg(windows)]
         check_uac_switch(c.privacy_mode_id, c._capturer_privacy_mode_id)?;
@@ -1041,7 +1047,7 @@ fn run(vs: VideoService) -> ResultType<()> {
 
                     let frame = frame.to(encoder.yuvfmt(), &mut yuv, &mut mid_data)?;
                     static_refresh.on_frame(&frame);
-                    let result = handle_one_frame(
+                    let vpx_no_output = handle_one_frame_into(
                         display_idx,
                         &sp,
                         frame,
@@ -1053,9 +1059,18 @@ fn run(vs: VideoService) -> ResultType<()> {
                         &mut encoder_warmed_up,
                         capture_width,
                         capture_height,
+                        &mut send_conn_ids,
                     )?;
-                    static_refresh.on_frame_encoded(&result);
-                    frame_controller.set_send(now, result.send_conn_ids);
+                    let result = static_refresh::FrameEncodeResult {
+                        send_conn_ids: HashSet::new(),
+                        vpx_no_output,
+                    };
+                    static_refresh.on_encoded(
+                        !send_conn_ids.is_empty()
+                            || (matches!(codec_format, CodecFormat::VP8 | CodecFormat::VP9)
+                                && result.vpx_no_output),
+                    );
+                    frame_controller.set_send_ref(now, &send_conn_ids);
                     send_counter += 1;
                 }
                 #[cfg(windows)]
@@ -1107,7 +1122,7 @@ fn run(vs: VideoService) -> ResultType<()> {
                     // yun.len() > 0 means the frame is not texture.
                     if repeat_encode_counter < repeat_encode_max {
                         repeat_encode_counter += 1;
-                        let send_conn_ids = handle_one_frame(
+                        handle_one_frame_into(
                             display_idx,
                             &sp,
                             EncodeInput::YUV(&yuv),
@@ -1119,10 +1134,10 @@ fn run(vs: VideoService) -> ResultType<()> {
                             &mut encoder_warmed_up,
                             capture_width,
                             capture_height,
-                        )?
-                        .send_conn_ids;
+                            &mut send_conn_ids,
+                        )?;
                         static_refresh.on_encoded(!send_conn_ids.is_empty());
-                        frame_controller.set_send(now, send_conn_ids);
+                        frame_controller.set_send_ref(now, &send_conn_ids);
                         send_counter += 1;
                     }
                 }
@@ -1460,6 +1475,42 @@ fn handle_one_frame(
     width: usize,
     height: usize,
 ) -> ResultType<static_refresh::FrameEncodeResult> {
+    let mut send_conn_ids = HashSet::new();
+    let vpx_no_output = handle_one_frame_into(
+        display,
+        sp,
+        frame,
+        ms,
+        encoder,
+        recorder,
+        encode_fail_counter,
+        first_frame,
+        encoder_warmed_up,
+        width,
+        height,
+        &mut send_conn_ids,
+    )?;
+    Ok(static_refresh::FrameEncodeResult {
+        send_conn_ids,
+        vpx_no_output,
+    })
+}
+
+#[inline]
+fn handle_one_frame_into(
+    display: usize,
+    sp: &GenericService,
+    frame: EncodeInput,
+    ms: i64,
+    encoder: &mut Encoder,
+    recorder: Arc<Mutex<Option<Recorder>>>,
+    encode_fail_counter: &mut usize,
+    first_frame: &mut bool,
+    encoder_warmed_up: &mut bool,
+    width: usize,
+    height: usize,
+    send_conn_ids: &mut HashSet<i32>,
+) -> ResultType<bool> {
     sp.snapshot(|sps| {
         // so that new sub and old sub share the same encoder after switch
         if sps.has_subscribes() {
@@ -1469,7 +1520,7 @@ fn handle_one_frame(
         Ok(())
     })?;
 
-    let mut send_conn_ids: HashSet<i32> = Default::default();
+    send_conn_ids.clear();
     let mut vpx_no_output = false;
     let first = *first_frame;
     *first_frame = false;
@@ -1485,7 +1536,7 @@ fn handle_one_frame(
                 .unwrap()
                 .as_mut()
                 .map(|r| r.write_message(&msg, width, height));
-            send_conn_ids = sp.send_video_frame(msg);
+            sp.send_video_frame_into(msg, send_conn_ids);
         }
         Err(e) => {
             vpx_no_output = e.is::<scrap::VpxNoOutput>();
@@ -1519,10 +1570,7 @@ fn handle_one_frame(
             }
         }
     }
-    Ok(static_refresh::FrameEncodeResult {
-        send_conn_ids,
-        vpx_no_output,
-    })
+    Ok(vpx_no_output)
 }
 
 #[inline]
