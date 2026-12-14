@@ -834,5 +834,13 @@ pub static ref T: std::collections::HashMap<&'static str, &'static str> =
         ("Enable Unicode input", "Aktivera Unicode-inmatning"),
         ("unicode-input-tip", "Fånga Unicode-text som skickas av verktyg som KeePassXC Auto-Type. Kräver inmatningskälla 1."),
         ("Remote terminal access requires an active desktop session", "Fjärråtkomst till terminalen kräver en aktiv skrivbordssession"),
+        ("Network protocol stack", ""),
+        ("Traditional (TCP / KCP / WebRTC)", ""),
+        ("TailRTC + TailHTTP (WebRTC media/data + paced HTTP)", ""),
+        ("TailHTTP (Hardened RFC 9112 HTTP/1.1 paced stream)", ""),
+        ("TailHTTP port", ""),
+        ("Tailscale-only CIDR filter", ""),
+        ("tailrtc-tailscale-only-tip", ""),
+        ("tailhttp-port-invalid-tip", ""),
     ].iter().cloned().collect();
 }

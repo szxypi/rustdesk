@@ -245,6 +245,44 @@ pub async fn create_direct_lan_connection(
     Ok(())
 }
 
+/// Accept a TailRTC or TailHTTP stream into the RustDesk server session loop.
+/// TailRTC already encrypts and authenticates every packet via DTLS 1.2 + SRTP;
+/// TailHTTP performs the ephemeral X25519 + NaCl secretbox handshake before login.
+pub async fn create_tail_connection(
+    server: ServerPtr,
+    mut stream: Stream,
+    addr: SocketAddr,
+    meta: ConnectionMeta,
+) -> ResultType<()> {
+    let addr = hbb_common::try_into_v4(addr);
+    let id = server.write().unwrap().get_new_id();
+    let Some(unauthorized) = admit_unauthorized(id, addr.ip()) else {
+        bail!("too many unauthenticated connections from {}", addr.ip());
+    };
+    stream.set_max_packet_length(MAX_UNAUTHORIZED_MESSAGE);
+    if !stream.is_tailrtc() {
+        tokio::select! {
+            handshake = direct_lan_handshake(&mut stream) => handshake?,
+            _ = unauthorized.evicted() => {
+                bail!("evicted to make room for a newer unauthenticated connection");
+            }
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    crate::platform::wake_up_display();
+    Connection::start(
+        addr,
+        stream,
+        id,
+        Arc::downgrade(&server),
+        meta,
+        unauthorized,
+    )
+    .await;
+    Ok(())
+}
+
 /// Ephemeral X25519 + NaCl symmetric key exchange for direct LAN TCP connections.
 pub(crate) async fn direct_lan_handshake(stream: &mut Stream) -> ResultType<()> {
     let (our_pk_b, our_sk_b) = box_::gen_keypair();

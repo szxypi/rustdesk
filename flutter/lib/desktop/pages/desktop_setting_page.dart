@@ -2204,6 +2204,7 @@ class _NetworkState extends State<_Network> with AutomaticKeepAliveClientMixin {
         block: locked,
         child: Column(children: [
           network(context),
+          if (!isWeb) transportProtocol(context),
           cloudNetwork(context),
         ]),
       ),
@@ -2212,17 +2213,26 @@ class _NetworkState extends State<_Network> with AutomaticKeepAliveClientMixin {
 
   final _portController = TextEditingController();
   final RxBool _portApplyEnabled = false.obs;
+  final _tailhttpPortController = TextEditingController();
+  final RxString _tailhttpPortSaved = ''.obs;
+  final RxString _tailhttpPortTyped = ''.obs;
 
   @override
   void initState() {
     super.initState();
     _portController.text =
         bind.mainGetOptionSync(key: kOptionDirectAccessPort);
+    final savedTailhttpPort =
+        bind.mainGetOptionSync(key: kOptionTailhttpPort).trim();
+    _tailhttpPortController.text = savedTailhttpPort;
+    _tailhttpPortSaved.value = savedTailhttpPort;
+    _tailhttpPortTyped.value = savedTailhttpPort;
   }
 
   @override
   void dispose() {
     _portController.dispose();
+    _tailhttpPortController.dispose();
     scrollController.dispose();
     super.dispose();
   }
@@ -2365,6 +2375,178 @@ class _NetworkState extends State<_Network> with AutomaticKeepAliveClientMixin {
           );
         },
       ),
+    );
+  }
+
+  String _currentTransportProtocol() {
+    final raw = bind.mainGetOptionSync(key: kOptionTransportProtocol).trim();
+    if (raw == kTransportProtocolTailrtc || raw == kTransportProtocolTailhttp) {
+      return raw;
+    }
+    return kTransportProtocolTraditional;
+  }
+
+  bool _isValidTailhttpPort(String raw) {
+    final trimmed = raw.trim();
+    if (trimmed.isEmpty) return true;
+    final port = int.tryParse(trimmed);
+    return port != null && port >= 1 && port <= 65535;
+  }
+
+  Widget transportProtocol(BuildContext context) {
+    final current = _currentTransportProtocol();
+    final isTailStack = current == kTransportProtocolTailrtc ||
+        current == kTransportProtocolTailhttp;
+    final isProtocolFixed = isOptionFixed(kOptionTransportProtocol);
+    final isPortFixed = isOptionFixed(kOptionTailhttpPort);
+    final isTailscaleOnlyFixed = isOptionFixed(kOptionTailrtcTailscaleOnly);
+    final tailscaleOnly =
+        bind.mainGetOptionSync(key: kOptionTailrtcTailscaleOnly) == 'Y';
+
+    Future<void> onProtocolChanged(String value) async {
+      await bind.mainSetOption(key: kOptionTransportProtocol, value: value);
+      if (mounted) setState(() {});
+    }
+
+    Future<void> onTailscaleOnlyChanged(bool value) async {
+      await bind.mainSetOption(
+          key: kOptionTailrtcTailscaleOnly, value: value ? 'Y' : '');
+      if (mounted) setState(() {});
+    }
+
+    final portEditable = !locked && !isPortFixed;
+    final tailscaleEditable = !locked && !isTailscaleOnlyFixed;
+
+    return _Card(
+      title: 'Network protocol stack',
+      children: [
+        _Radio<String>(
+          context,
+          value: kTransportProtocolTraditional,
+          groupValue: current,
+          label: 'Traditional (TCP / KCP / WebRTC)',
+          onChanged: locked || isProtocolFixed ? null : onProtocolChanged,
+        ),
+        _Radio<String>(
+          context,
+          value: kTransportProtocolTailrtc,
+          groupValue: current,
+          label: 'TailRTC + TailHTTP (WebRTC media/data + paced HTTP)',
+          onChanged: locked || isProtocolFixed ? null : onProtocolChanged,
+        ),
+        _Radio<String>(
+          context,
+          value: kTransportProtocolTailhttp,
+          groupValue: current,
+          label: 'TailHTTP (Hardened RFC 9112 HTTP/1.1 paced stream)',
+          onChanged: locked || isProtocolFixed ? null : onProtocolChanged,
+        ),
+        Offstage(
+          offstage: !isTailStack,
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              const SizedBox(height: 6),
+              _SubLabeledWidget(
+                context,
+                'TailHTTP port',
+                Row(
+                  children: [
+                    SizedBox(
+                      width: 110,
+                      child: TextField(
+                        controller: _tailhttpPortController,
+                        enabled: portEditable,
+                        onChanged: (v) => _tailhttpPortTyped.value = v.trim(),
+                        inputFormatters: [
+                          FilteringTextInputFormatter.digitsOnly,
+                          LengthLimitingTextInputFormatter(5),
+                        ],
+                        decoration: const InputDecoration(
+                          hintText: kDefaultTailhttpPort,
+                          contentPadding: EdgeInsets.symmetric(
+                              vertical: 10, horizontal: 12),
+                        ),
+                      ).workaroundFreezeLinuxMint().marginOnly(right: 12),
+                    ),
+                    Obx(() {
+                      final typed = _tailhttpPortTyped.value.trim();
+                      final valid = _isValidTailhttpPort(typed);
+                      final dirty = typed != _tailhttpPortSaved.value.trim();
+                      return ElevatedButton(
+                        onPressed: portEditable && valid && dirty
+                            ? () async {
+                                final normalized = typed.isEmpty
+                                    ? ''
+                                    : int.parse(typed).toString();
+                                await bind.mainSetOption(
+                                    key: kOptionTailhttpPort,
+                                    value: normalized);
+                                if (_tailhttpPortController.text !=
+                                    normalized) {
+                                  _tailhttpPortController.text = normalized;
+                                }
+                                _tailhttpPortSaved.value = normalized;
+                                _tailhttpPortTyped.value = normalized;
+                                showToast(translate('Successful'));
+                              }
+                            : null,
+                        child: Text(translate('Apply')),
+                      );
+                    }),
+                  ],
+                ),
+                enabled: portEditable,
+              ),
+              Obx(() {
+                final valid = _isValidTailhttpPort(_tailhttpPortTyped.value);
+                if (valid) return const SizedBox.shrink();
+                return Padding(
+                  padding: const EdgeInsets.only(
+                      left: _kContentHSubMargin, top: 4, bottom: 2),
+                  child: Text(
+                    translate('tailhttp-port-invalid-tip'),
+                    style: TextStyle(
+                      color: Theme.of(context).colorScheme.error,
+                      fontSize: 12,
+                    ),
+                  ),
+                );
+              }),
+              const SizedBox(height: 4),
+              GestureDetector(
+                onTap: tailscaleEditable
+                    ? () => onTailscaleOnlyChanged(!tailscaleOnly)
+                    : null,
+                child: Row(
+                  children: [
+                    Checkbox(
+                      value: tailscaleOnly,
+                      onChanged: tailscaleEditable
+                          ? (v) {
+                              if (v != null) {
+                                onTailscaleOnlyChanged(v);
+                              }
+                            }
+                          : null,
+                    ).marginOnly(right: 5),
+                    Flexible(
+                      child: Text(
+                        translate('Tailscale-only CIDR filter'),
+                        style: TextStyle(
+                          color: disabledTextColor(context, tailscaleEditable),
+                        ),
+                      ),
+                    ),
+                    const InfoTooltipIcon(tipKey: 'tailrtc-tailscale-only-tip'),
+                    const Spacer(),
+                  ],
+                ).marginOnly(left: _kContentHSubMargin - _kCheckBoxLeftMargin),
+              ),
+            ],
+          ),
+        ),
+      ],
     );
   }
 

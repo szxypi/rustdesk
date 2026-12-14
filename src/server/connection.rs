@@ -1248,7 +1248,11 @@ impl Connection<'_> {
                                 );
                             }
                         }
-                        if let Err(err) = conn.stream.feed(&val as &Message).await {
+                        if let Err(err) = conn
+                            .stream
+                            .feed_lane(tailproto::stream::TrafficLane::Video, &val as &Message)
+                            .await
+                        {
                             send_err = Some(err.to_string());
                             break;
                         }
@@ -1336,7 +1340,16 @@ impl Connection<'_> {
 
                         if !handled_special {
                             let msg: &Message = &msg;
-                            if let Err(err) = conn.stream.feed(msg).await {
+                            let lane = match &msg.union {
+                                Some(message::Union::AudioFrame(_)) => {
+                                    tailproto::stream::TrafficLane::Audio
+                                }
+                                Some(message::Union::FileResponse(_)) => {
+                                    tailproto::stream::TrafficLane::FileTransfer
+                                }
+                                _ => tailproto::stream::TrafficLane::InputControl,
+                            };
+                            if let Err(err) = conn.stream.feed_lane(lane, msg).await {
                                 conn.on_close(&err.to_string(), false).await;
                                 should_break = true;
                                 break;
@@ -1410,6 +1423,17 @@ impl Connection<'_> {
                     conn.file_remove_log_control.on_timer().drain(..).map(|x| conn.send_to_cm(x)).count();
                     #[cfg(feature = "hwcodec")]
                     conn.update_supported_encoding();
+                    if conn.is_authed_remote_conn() || conn.view_camera {
+                        if let Some(target_bps) = conn.stream.tailrtc_target_bitrate_bps() {
+                            if target_bps > 0 {
+                                let kbps = (target_bps / 1000).clamp(1, u32::MAX as u64) as u32;
+                                video_service::VIDEO_QOS.lock().unwrap().store_bitrate(kbps);
+                            }
+                        }
+                        if conn.stream.take_tailrtc_keyframe_requested() {
+                            conn.refresh_video_display(None);
+                        }
+                    }
                 }
                 _ = test_delay_timer.tick() => {
                     if last_recv_time.elapsed() >= SEC30 {

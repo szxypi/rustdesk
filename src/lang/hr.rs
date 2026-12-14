@@ -834,5 +834,13 @@ pub static ref T: std::collections::HashMap<&'static str, &'static str> =
         ("Enable Unicode input", "Omogući Unicode unos"),
         ("unicode-input-tip", "Hvatanje Unicode teksta koji šalju alati poput KeePassXC Auto-Type. Potreban je izvor unosa 1."),
         ("Remote terminal access requires an active desktop session", "Za udaljeni pristup terminalu potrebna je aktivna sesija radne površine"),
+        ("Network protocol stack", ""),
+        ("Traditional (TCP / KCP / WebRTC)", ""),
+        ("TailRTC + TailHTTP (WebRTC media/data + paced HTTP)", ""),
+        ("TailHTTP (Hardened RFC 9112 HTTP/1.1 paced stream)", ""),
+        ("TailHTTP port", ""),
+        ("Tailscale-only CIDR filter", ""),
+        ("tailrtc-tailscale-only-tip", ""),
+        ("tailhttp-port-invalid-tip", ""),
     ].iter().cloned().collect();
 }

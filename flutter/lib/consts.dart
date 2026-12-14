@@ -206,6 +206,14 @@ const String kOptionAllowWebSocket = "allow-websocket";
 const String kOptionAllowInsecureTLSFallback = "allow-insecure-tls-fallback";
 const String kOptionDisableUdp = "disable-udp";
 const String kOptionEnableFlutterHttpOnRust = "enable-flutter-http-on-rust";
+const String kOptionTransportProtocol = "transport-protocol";
+const String kOptionTailhttpPort = "tailhttp-port";
+const String kOptionTailrtcTailscaleOnly = "tailrtc-tailscale-only";
+
+const String kTransportProtocolTraditional = "traditional";
+const String kTransportProtocolTailrtc = "tailrtc";
+const String kTransportProtocolTailhttp = "tailhttp";
+const String kDefaultTailhttpPort = "21120";
 
 // builtin options
 const String kOptionHideServerSetting = "hide-server-settings";

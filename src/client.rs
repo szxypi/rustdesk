@@ -439,11 +439,96 @@ impl Client {
             bail!("Incoming only mode");
         }
         let other_server = interface.get_lch().read().unwrap().other_server.clone();
+        let peer_proto_opt = interface
+            .get_lch()
+            .read()
+            .ok()
+            .map(|lc| lc.get_option(keys::OPTION_TRANSPORT_PROTOCOL));
+        let transport_protocol =
+            config::transport_protocol_mode_for_peer(peer_proto_opt.as_deref());
+        // Optional TailRTC / TailHTTP transport stack when configured globally, per-peer, or via env.
+        if other_server.is_none()
+            && !interface.is_force_relay()
+            && transport_protocol != config::TransportProtocol::Traditional
+        {
+            if let Ok(target) = crate::lan::resolve_tailhttp_target(peer) {
+                let is_explicit_direct = hbb_common::is_ip_str(peer)
+                    || hbb_common::is_domain_port_str(peer)
+                    || !peer.trim().chars().all(|c| c.is_ascii_digit());
+                let timeout_ms = if is_explicit_direct {
+                    crate::lan::LAN_CONNECT_TIMEOUT_MS
+                } else {
+                    crate::lan::CACHED_LAN_PROBE_TIMEOUT_MS
+                };
+                match transport_protocol {
+                    config::TransportProtocol::TailRtc => {
+                        match Self::connect_tailrtc(&target.host, target.port, timeout_ms).await {
+                            Ok(stream) => {
+                                return Ok((
+                                    (stream, true, None, None, "TailRTC"),
+                                    (0, "".to_owned()),
+                                    false,
+                                ));
+                            }
+                            Err(err) if is_explicit_direct => return Err(err),
+                            Err(err) => {
+                                log::info!(
+                                    "TailRTC connect to cached peer '{}' ({}:{}) failed ({}), falling back to cloud rendezvous",
+                                    peer,
+                                    target.host,
+                                    target.port,
+                                    err
+                                );
+                            }
+                        }
+                    }
+                    config::TransportProtocol::TailHttp => {
+                        match Self::connect_tailhttp(&target.host, target.port, timeout_ms).await {
+                            Ok(mut stream) => {
+                                match Self::client_direct_lan_handshake(&mut stream).await {
+                                    Ok(()) => {
+                                        return Ok((
+                                            (stream, true, None, None, "TailHTTP"),
+                                            (0, "".to_owned()),
+                                            false,
+                                        ));
+                                    }
+                                    Err(err) if is_explicit_direct => return Err(err),
+                                    Err(err) => {
+                                        log::info!(
+                                            "TailHTTP handshake to cached peer '{}' ({}:{}) failed ({}), falling back to cloud rendezvous",
+                                            peer,
+                                            target.host,
+                                            target.port,
+                                            err
+                                        );
+                                    }
+                                }
+                            }
+                            Err(err) if is_explicit_direct => return Err(err),
+                            Err(err) => {
+                                log::info!(
+                                    "TailHTTP connect to cached peer '{}' ({}:{}) failed ({}), falling back to cloud rendezvous",
+                                    peer,
+                                    target.host,
+                                    target.port,
+                                    err
+                                );
+                            }
+                        }
+                    }
+                    config::TransportProtocol::Traditional => {}
+                }
+            }
+        }
         // Hybrid LAN-first routing: explicit IP / IP:port / hostname / discovered LAN peer
         // connects directly over LAN TCP (<1ms, ephemeral X25519 encryption, zero rendezvous hop).
         // If a cached LAN peer ID is currently unreachable on LAN (e.g., laptop moved to WAN),
         // fall through cleanly to cloud rendezvous / NAT punch / relay.
-        if other_server.is_none() && !interface.is_force_relay() {
+        if other_server.is_none()
+            && !interface.is_force_relay()
+            && transport_protocol == config::TransportProtocol::Traditional
+        {
             if let Ok(target) = crate::lan::resolve_direct_target(peer) {
                 let is_explicit_direct = hbb_common::is_ip_str(peer)
                     || hbb_common::is_domain_port_str(peer)
@@ -677,6 +762,101 @@ impl Client {
 
         bail!(
             "LAN connection failed: unable to reach {}:{} ({}). Ensure both devices are on the same LAN and RustDesk LAN is running.",
+            host,
+            port,
+            last_err.unwrap_or_else(|| "unknown error".to_owned())
+        )
+    }
+
+    async fn resolve_tail_addrs(host: &str, port: u16, timeout_ms: u64) -> ResultType<Vec<SocketAddr>> {
+        let mut addrs: Vec<SocketAddr> = if let Ok(ip) = host.parse::<std::net::IpAddr>() {
+            vec![SocketAddr::new(ip, port)]
+        } else {
+            match timeout(timeout_ms, tokio::net::lookup_host((host, port))).await {
+                Ok(Ok(iter)) => iter.collect(),
+                Ok(Err(err)) => {
+                    bail!(
+                        "Tail transport failed: unable to resolve '{}' ({}).",
+                        host,
+                        err
+                    );
+                }
+                Err(_) => {
+                    bail!("Tail transport failed: timed out resolving '{}'.", host);
+                }
+            }
+        };
+        if addrs.is_empty() {
+            bail!("Tail transport failed: '{}' resolved to no addresses.", host);
+        }
+        addrs.sort_by_key(|a| if a.is_ipv4() { 0u8 } else { 1u8 });
+        Ok(addrs)
+    }
+
+    async fn connect_tailrtc(host: &str, port: u16, timeout_ms: u64) -> ResultType<Stream> {
+        let addrs = Self::resolve_tail_addrs(host, port, timeout_ms).await?;
+        let tailscale_only = config::tailrtc_tailscale_only();
+        let mut last_err: Option<String> = None;
+        for addr in addrs {
+            let cfg = tailproto::stream::TailRtcClientConfig {
+                tailscale_only,
+                connect_timeout: Duration::from_millis(timeout_ms.max(CONNECT_TIMEOUT)),
+                ..Default::default()
+            };
+            match tailproto::stream::dial_tailrtc(addr, cfg).await {
+                Ok(rtc_stream) => {
+                    log::info!(
+                        "Connected via TailRTC to {} (local {})",
+                        rtc_stream.peer_addr(),
+                        rtc_stream.local_addr()
+                    );
+                    return Ok(Stream::from_tailrtc(rtc_stream));
+                }
+                Err(err) => {
+                    last_err = Some(err.to_string());
+                }
+            }
+        }
+        bail!(
+            "TailRTC connection failed to {}:{} ({})",
+            host,
+            port,
+            last_err.unwrap_or_else(|| "unknown error".to_owned())
+        )
+    }
+
+    async fn connect_tailhttp(host: &str, port: u16, timeout_ms: u64) -> ResultType<Stream> {
+        let addrs = Self::resolve_tail_addrs(host, port, timeout_ms).await?;
+        let tailscale_only = config::tailrtc_tailscale_only();
+        let mut last_err: Option<String> = None;
+        for addr in addrs {
+            if tailscale_only && !tailproto::tailrtc::demux::is_tailscale_addr(addr) {
+                last_err = Some(format!(
+                    "target {} rejected by tailscale-only CIDR filter",
+                    addr
+                ));
+                continue;
+            }
+            match timeout(
+                timeout_ms,
+                tailproto::stream::dial_tailhttp(addr, None, None),
+            )
+            .await
+            {
+                Ok(Ok(http_stream)) => {
+                    log::info!("Connected via TailHTTP stream to {}", http_stream.peer_addr());
+                    return Ok(Stream::from_tailhttp(http_stream));
+                }
+                Ok(Err(err)) => {
+                    last_err = Some(err.to_string());
+                }
+                Err(_) => {
+                    last_err = Some("connection timed out".to_owned());
+                }
+            }
+        }
+        bail!(
+            "TailHTTP connection failed to {}:{} ({})",
             host,
             port,
             last_err.unwrap_or_else(|| "unknown error".to_owned())

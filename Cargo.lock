@@ -3746,6 +3746,7 @@ dependencies = [
  "socket2 0.3.19",
  "sodiumoxide",
  "sysinfo",
+ "tailproto",
  "thiserror 1.0.61",
  "tokio",
  "tokio-native-tls",
@@ -7213,6 +7214,7 @@ dependencies = [
  "stunclient",
  "sys-locale",
  "system_shutdown",
+ "tailproto",
  "tao",
  "tauri-winrt-notification",
  "terminfo",
@@ -8269,6 +8271,39 @@ checksum = "7567f71160af5e9abfb4f5a21532cf2174cefe91ac5c336419295685a695cc66"
 dependencies = [
  "windows 0.44.0",
  "zbus",
+]
+
+[[package]]
+name = "tailproto"
+version = "0.1.0"
+dependencies = [
+ "aes",
+ "anyhow",
+ "async-trait",
+ "bytes",
+ "crc",
+ "crc32fast",
+ "ctr",
+ "futures",
+ "hex",
+ "hmac",
+ "httparse",
+ "log",
+ "percent-encoding",
+ "rand 0.8.5",
+ "rcgen",
+ "serde 1.0.228",
+ "serde_json 1.0.118",
+ "sha1",
+ "sha2",
+ "socket2 0.5.10",
+ "subtle",
+ "thiserror 1.0.61",
+ "tokio",
+ "tokio-util",
+ "url",
+ "webrtc-dtls",
+ "webrtc-util",
 ]
 
 [[package]]

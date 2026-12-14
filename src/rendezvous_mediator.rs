@@ -327,6 +327,10 @@ impl RendezvousMediator {
         tokio::spawn(async move {
             direct_server(server_cloned).await;
         });
+        let server_tail = server.clone();
+        tokio::spawn(async move {
+            tail_server(server_tail).await;
+        });
         std::thread::spawn(move || {
             allow_err!(super::lan::start_listening());
         });
@@ -1507,6 +1511,136 @@ async fn direct_server(server: ServerPtr) {
             }
             sleep(1.).await;
         }
+    }
+}
+
+async fn tail_server(server: ServerPtr) {
+    use std::net::{IpAddr, Ipv4Addr};
+    use tailproto::{
+        stream::{TailRtcSignalingConfig, TailRtcSignalingHandler},
+        tailhttp::{HttpTransferPacer, TailHttpConfig, TailHttpServer},
+    };
+
+    loop {
+        let mode = config::transport_protocol_mode();
+        let stopped = option2bool("stop-service", &Config::get_option("stop-service"))
+            || Config::get_option(OPTION_DIRECT_SERVER) == "N";
+        if stopped || mode == config::TransportProtocol::Traditional {
+            crate::lan::set_active_tailhttp_port(0);
+            sleep(1.).await;
+            continue;
+        }
+
+        let listen_port = config::tailhttp_port();
+        let tailscale_only = config::tailrtc_tailscale_only();
+        let pacer = Arc::new(HttpTransferPacer::new());
+        let host_ips = crate::lan::get_tailrtc_host_ips(tailscale_only);
+        let sig_cfg = TailRtcSignalingConfig {
+            tailscale_only,
+            host_ips,
+            pacer: Arc::clone(&pacer),
+            ..Default::default()
+        };
+        let (handler, mut rtc_rx, mut http_rx) = TailRtcSignalingHandler::new(sig_cfg);
+        let http_cfg = TailHttpConfig {
+            bind_addr: SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), listen_port),
+            tailscale_only,
+            pacer,
+            ..Default::default()
+        };
+
+        let srv = match TailHttpServer::bind(http_cfg, handler).await {
+            Ok(srv) => srv.spawn(),
+            Err(err) => {
+                crate::lan::set_active_tailhttp_port(0);
+                log::warn!(
+                    "Failed to bind TailHTTP/TailRTC server on port {}: {}",
+                    listen_port,
+                    err
+                );
+                sleep(3.).await;
+                continue;
+            }
+        };
+
+        let bound_port = srv.local_addr().port();
+        crate::lan::set_active_tailhttp_port(bound_port);
+        log::info!(
+            "TailHTTP/TailRTC server listening on {} (mode={}, tailscale_only={})",
+            srv.local_addr(),
+            mode.as_str(),
+            tailscale_only
+        );
+
+        let mut reload_timer = interval(Duration::from_secs(1));
+        loop {
+            select! {
+                _ = reload_timer.tick() => {
+                    let cur_mode = config::transport_protocol_mode();
+                    let cur_stopped = option2bool("stop-service", &Config::get_option("stop-service"))
+                        || Config::get_option(OPTION_DIRECT_SERVER) == "N";
+                    if cur_stopped
+                        || cur_mode == config::TransportProtocol::Traditional
+                        || config::tailhttp_port() != listen_port
+                        || config::tailrtc_tailscale_only() != tailscale_only
+                    {
+                        log::info!(
+                            "Stopping TailHTTP/TailRTC server on port {} due to config change",
+                            bound_port
+                        );
+                        break;
+                    }
+                }
+                rtc_item = rtc_rx.recv() => {
+                    let Some(rtc_stream) = rtc_item else {
+                        break;
+                    };
+                    let srv_ptr = server.clone();
+                    tokio::spawn(async move {
+                        if let Err(err) = rtc_stream
+                            .wait_connected(Duration::from_millis(CONNECT_TIMEOUT))
+                            .await
+                        {
+                            log::warn!("TailRTC incoming session wait_connected failed: {}", err);
+                            return;
+                        }
+                        let peer_addr = rtc_stream.peer_addr();
+                        log::info!("TailRTC connection established from {}", peer_addr);
+                        allow_err!(
+                            crate::server::create_tail_connection(
+                                srv_ptr,
+                                Stream::from_tailrtc(rtc_stream),
+                                peer_addr,
+                                ConnectionMeta::default(),
+                            )
+                            .await
+                        );
+                    });
+                }
+                http_item = http_rx.recv() => {
+                    let Some(http_stream) = http_item else {
+                        break;
+                    };
+                    let peer_addr = http_stream.peer_addr();
+                    let srv_ptr = server.clone();
+                    tokio::spawn(async move {
+                        log::info!("TailHTTP stream connection from {}", peer_addr);
+                        allow_err!(
+                            crate::server::create_tail_connection(
+                                srv_ptr,
+                                Stream::from_tailhttp(http_stream),
+                                peer_addr,
+                                ConnectionMeta::default(),
+                            )
+                            .await
+                        );
+                    });
+                }
+            }
+        }
+
+        crate::lan::set_active_tailhttp_port(0);
+        srv.shutdown().await;
     }
 }
 

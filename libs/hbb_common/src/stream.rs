@@ -1,19 +1,295 @@
 use crate::{bail, tcp, websocket, ResultType};
 #[cfg(feature = "webrtc")]
 use crate::webrtc;
+use bytes::{Bytes, BytesMut};
 use sodiumoxide::crypto::secretbox::Key;
-use std::net::SocketAddr;
+use std::{
+    io::{Error, ErrorKind},
+    net::SocketAddr,
+};
+use tailproto::{stream::{TailRtcStream, TrafficLane}, tailhttp::TailHttpStream};
 use tokio::net::TcpStream;
 
-// support Websocket and tcp.
+/// Framed adapter around [`TailRtcStream`] exposing RustDesk's `Stream` contract.
+pub struct TailRtcFramedStream {
+    inner: TailRtcStream,
+    send_timeout: u64,
+    max_packet_length: usize,
+}
+
+impl TailRtcFramedStream {
+    pub fn new(inner: TailRtcStream) -> Self {
+        Self {
+            inner,
+            send_timeout: 0,
+            max_packet_length: usize::MAX,
+        }
+    }
+
+    pub fn set_send_timeout(&mut self, ms: u64) {
+        self.send_timeout = ms;
+    }
+
+    pub fn set_max_packet_length(&mut self, n: usize) {
+        self.max_packet_length = n;
+    }
+
+    pub async fn send_lane_bytes(&mut self, lane: TrafficLane, bytes: Bytes) -> ResultType<()> {
+        if self.send_timeout > 0 {
+            crate::timeout(self.send_timeout, self.inner.send_lane(lane, bytes)).await??;
+        } else {
+            self.inner.send_lane(lane, bytes).await?;
+        }
+        Ok(())
+    }
+
+    pub async fn send_lane(
+        &mut self,
+        lane: TrafficLane,
+        msg: &impl protobuf::Message,
+    ) -> ResultType<()> {
+        let bytes = Bytes::from(msg.write_to_bytes()?);
+        self.send_lane_bytes(lane, bytes).await
+    }
+
+    pub async fn next(&mut self) -> Option<Result<BytesMut, Error>> {
+        match self.inner.next().await {
+            Some(Ok(bytes)) => {
+                if bytes.len() > self.max_packet_length {
+                    return Some(Err(Error::new(ErrorKind::InvalidData, "Too big packet")));
+                }
+                Some(Ok(bytes))
+            }
+            Some(Err(err)) => Some(Err(Error::new(ErrorKind::Other, err))),
+            None => None,
+        }
+    }
+
+    pub async fn next_timeout(&mut self, ms: u64) -> Option<Result<BytesMut, Error>> {
+        if let Ok(res) = crate::timeout(ms, self.next()).await {
+            res
+        } else {
+            None
+        }
+    }
+
+    pub fn is_disconnected(&self) -> bool {
+        self.inner.is_disconnected()
+    }
+
+    pub fn local_addr(&self) -> SocketAddr {
+        self.inner.local_addr()
+    }
+
+    pub fn peer_addr(&self) -> SocketAddr {
+        self.inner.peer_addr()
+    }
+
+    pub fn target_bitrate_bps(&self) -> u64 {
+        self.inner.target_bitrate_bps()
+    }
+
+    pub fn take_keyframe_requested(&mut self) -> bool {
+        self.inner.take_keyframe_requested()
+    }
+
+    pub fn close(&mut self) {
+        self.inner.close();
+    }
+}
+
+/// Framed adapter around [`TailHttpStream`] with optional RustDesk Sodium secretbox encryption.
+pub struct TailHttpFramedStream {
+    inner: TailHttpStream,
+    encrypt: Option<tcp::Encrypt>,
+    send_timeout: u64,
+    max_packet_length: usize,
+    raw: bool,
+}
+
+impl TailHttpFramedStream {
+    pub fn new(inner: TailHttpStream) -> Self {
+        Self {
+            inner,
+            encrypt: None,
+            send_timeout: 0,
+            max_packet_length: usize::MAX,
+            raw: false,
+        }
+    }
+
+    pub fn set_send_timeout(&mut self, ms: u64) {
+        self.send_timeout = ms;
+    }
+
+    pub fn set_raw(&mut self) {
+        self.raw = true;
+        self.encrypt = None;
+    }
+
+    pub fn set_max_packet_length(&mut self, n: usize) {
+        self.max_packet_length = n;
+    }
+
+    pub fn set_key(&mut self, key: Key) {
+        self.encrypt = Some(tcp::Encrypt::new(key));
+    }
+
+    pub fn set_key_split(
+        &mut self,
+        key: Key,
+        is_initiator: bool,
+        t: &tcp::KxTranscript,
+    ) -> ResultType<()> {
+        self.encrypt = Some(tcp::Encrypt::new_split(key, is_initiator, t)?);
+        Ok(())
+    }
+
+    pub fn is_secured(&self) -> bool {
+        self.encrypt.is_some()
+    }
+
+    pub fn peer_addr(&self) -> SocketAddr {
+        self.inner.peer_addr()
+    }
+
+    pub fn local_addr(&self) -> SocketAddr {
+        crate::config::Config::get_any_listen_addr(self.inner.peer_addr().is_ipv4())
+    }
+
+    pub async fn send_lane_raw(&mut self, lane: TrafficLane, bytes: &[u8]) -> ResultType<()> {
+        let ch = lane.to_stream_channel();
+        let encrypted;
+        let payload = if !self.raw {
+            if let Some(enc) = self.encrypt.as_mut() {
+                encrypted = enc.enc(bytes);
+                encrypted.as_slice()
+            } else {
+                bytes
+            }
+        } else {
+            bytes
+        };
+        if self.send_timeout > 0 {
+            crate::timeout(self.send_timeout, self.inner.send_frame(ch, payload)).await??;
+        } else {
+            self.inner.send_frame(ch, payload).await?;
+        }
+        Ok(())
+    }
+
+    pub async fn send_lane(
+        &mut self,
+        lane: TrafficLane,
+        msg: &impl protobuf::Message,
+    ) -> ResultType<()> {
+        let bytes = msg.write_to_bytes()?;
+        self.send_lane_raw(lane, &bytes).await
+    }
+
+    pub async fn next(&mut self) -> Option<Result<BytesMut, Error>> {
+        match self.inner.recv_frame().await {
+            Ok(Some((_ch, bytes))) => {
+                if bytes.len() > self.max_packet_length {
+                    return Some(Err(Error::new(ErrorKind::InvalidData, "Too big packet")));
+                }
+                let mut buf = BytesMut::from(bytes.as_ref());
+                if !self.raw {
+                    if let Some(enc) = self.encrypt.as_mut() {
+                        if let Err(err) = enc.dec(&mut buf) {
+                            return Some(Err(err));
+                        }
+                    }
+                }
+                Some(Ok(buf))
+            }
+            Ok(None) => None,
+            Err(err) => Some(Err(Error::new(ErrorKind::Other, err))),
+        }
+    }
+
+    pub async fn next_timeout(&mut self, ms: u64) -> Option<Result<BytesMut, Error>> {
+        if let Ok(res) = crate::timeout(ms, self.next()).await {
+            res
+        } else {
+            None
+        }
+    }
+}
+
+// support Websocket, TCP, WebRTC, TailRTC, and TailHTTP.
 pub enum Stream {
     #[cfg(feature = "webrtc")]
     WebRTC(webrtc::WebRTCStream),
     WebSocket(websocket::WsFramedStream),
     Tcp(tcp::FramedStream),
+    TailRtc(TailRtcFramedStream),
+    TailHttp(TailHttpFramedStream),
 }
 
 impl Stream {
+    #[inline]
+    pub fn from_tailrtc(stream: TailRtcStream) -> Self {
+        Self::TailRtc(TailRtcFramedStream::new(stream))
+    }
+
+    #[inline]
+    pub fn from_tailhttp(stream: TailHttpStream) -> Self {
+        Self::TailHttp(TailHttpFramedStream::new(stream))
+    }
+
+    #[inline]
+    pub fn is_tailrtc(&self) -> bool {
+        matches!(self, Self::TailRtc(_))
+    }
+
+    #[inline]
+    pub fn is_tailhttp(&self) -> bool {
+        matches!(self, Self::TailHttp(_))
+    }
+
+    #[inline]
+    pub fn tailrtc_target_bitrate_bps(&self) -> Option<u64> {
+        match self {
+            Self::TailRtc(s) => Some(s.target_bitrate_bps()),
+            _ => None,
+        }
+    }
+
+    #[inline]
+    pub fn take_tailrtc_keyframe_requested(&mut self) -> bool {
+        match self {
+            Self::TailRtc(s) => s.take_keyframe_requested(),
+            _ => false,
+        }
+    }
+
+    #[inline]
+    pub async fn send_lane(
+        &mut self,
+        lane: TrafficLane,
+        msg: &impl protobuf::Message,
+    ) -> ResultType<()> {
+        match self {
+            Self::TailRtc(s) => s.send_lane(lane, msg).await,
+            Self::TailHttp(s) => s.send_lane(lane, msg).await,
+            _ => self.send(msg).await,
+        }
+    }
+
+    #[inline]
+    pub async fn feed_lane(
+        &mut self,
+        lane: TrafficLane,
+        msg: &impl protobuf::Message,
+    ) -> ResultType<()> {
+        match self {
+            Self::TailRtc(s) => s.send_lane(lane, msg).await,
+            Self::TailHttp(s) => s.send_lane(lane, msg).await,
+            _ => self.feed(msg).await,
+        }
+    }
+
     #[inline]
     pub fn set_send_timeout(&mut self, ms: u64) {
         match self {
@@ -21,6 +297,8 @@ impl Stream {
             Stream::WebRTC(s) => s.set_send_timeout(ms),
             Stream::WebSocket(s) => s.set_send_timeout(ms),
             Stream::Tcp(s) => s.set_send_timeout(ms),
+            Stream::TailRtc(s) => s.set_send_timeout(ms),
+            Stream::TailHttp(s) => s.set_send_timeout(ms),
         }
     }
 
@@ -31,6 +309,8 @@ impl Stream {
             Stream::WebRTC(s) => s.set_raw(),
             Stream::WebSocket(s) => s.set_raw(),
             Stream::Tcp(s) => s.set_raw(),
+            Stream::TailRtc(_) => {}
+            Stream::TailHttp(s) => s.set_raw(),
         }
     }
 
@@ -47,6 +327,8 @@ impl Stream {
             Stream::WebRTC(s) => s.set_max_packet_length(n),
             Stream::WebSocket(s) => s.set_max_packet_length(n),
             Stream::Tcp(s) => s.codec_mut().set_max_packet_length(n),
+            Stream::TailRtc(s) => s.set_max_packet_length(n),
+            Stream::TailHttp(s) => s.set_max_packet_length(n),
         }
     }
 
@@ -57,6 +339,8 @@ impl Stream {
             Stream::WebRTC(s) => s.send_bytes(bytes).await,
             Stream::WebSocket(s) => s.send_bytes(bytes).await,
             Stream::Tcp(s) => s.send_bytes(bytes).await,
+            Stream::TailRtc(s) => s.send_lane_bytes(TrafficLane::InputControl, bytes).await,
+            Stream::TailHttp(s) => s.send_lane_raw(TrafficLane::InputControl, &bytes).await,
         }
     }
 
@@ -67,6 +351,11 @@ impl Stream {
             Stream::WebRTC(s) => s.send_raw(bytes).await,
             Stream::WebSocket(s) => s.send_raw(bytes).await,
             Stream::Tcp(s) => s.send_raw(bytes).await,
+            Stream::TailRtc(s) => {
+                s.send_lane_bytes(TrafficLane::InputControl, Bytes::from(bytes))
+                    .await
+            }
+            Stream::TailHttp(s) => s.send_lane_raw(TrafficLane::InputControl, &bytes).await,
         }
     }
 
@@ -79,6 +368,11 @@ impl Stream {
             Stream::WebRTC(s) => s.send_raw(bytes).await,
             Stream::WebSocket(s) => s.send_raw(bytes).await,
             Stream::Tcp(s) => s.feed_raw(bytes).await,
+            Stream::TailRtc(s) => {
+                s.send_lane_bytes(TrafficLane::InputControl, Bytes::from(bytes))
+                    .await
+            }
+            Stream::TailHttp(s) => s.send_lane_raw(TrafficLane::InputControl, &bytes).await,
         }
     }
 
@@ -91,6 +385,8 @@ impl Stream {
             Stream::WebRTC(s) => s.send(msg).await,
             Stream::WebSocket(s) => s.send(msg).await,
             Stream::Tcp(s) => s.feed(msg).await,
+            Stream::TailRtc(s) => s.send_lane(TrafficLane::InputControl, msg).await,
+            Stream::TailHttp(s) => s.send_lane(TrafficLane::InputControl, msg).await,
         }
     }
 
@@ -102,6 +398,8 @@ impl Stream {
             Stream::WebRTC(_) => Ok(()),
             Stream::WebSocket(_) => Ok(()),
             Stream::Tcp(s) => s.flush().await,
+            Stream::TailRtc(_) => Ok(()),
+            Stream::TailHttp(_) => Ok(()),
         }
     }
 
@@ -112,6 +410,8 @@ impl Stream {
             Stream::WebRTC(s) => s.set_key(key),
             Stream::WebSocket(s) => s.set_key(key),
             Stream::Tcp(s) => s.set_key(key),
+            Stream::TailRtc(_) => {}
+            Stream::TailHttp(s) => s.set_key(key),
         }
     }
 
@@ -135,6 +435,8 @@ impl Stream {
                 Stream::WebRTC(_) => bail!("key exchange version 1 does not apply to WebRTC"),
                 Stream::WebSocket(s) => s.set_key_split(key, is_initiator, t),
                 Stream::Tcp(s) => s.set_key_split(key, is_initiator, t),
+                Stream::TailRtc(_) => bail!("key exchange version 1 does not apply to TailRTC"),
+                Stream::TailHttp(s) => s.set_key_split(key, is_initiator, t),
             },
             v => bail!("unsupported key exchange version {}", v),
         }
@@ -160,7 +462,7 @@ impl Stream {
         }
     }
 
-    /// Whether ICE has stopped hearing from the peer on a WebRTC transport. Transient and
+    /// Whether ICE has stopped hearing from the peer on a WebRTC or TailRTC transport. Transient and
     /// recoverable — it says the peer is worth suspecting, never that the session is over — and
     /// always false for transports this change leaves alone.
     ///
@@ -171,6 +473,7 @@ impl Stream {
         match self {
             #[cfg(feature = "webrtc")]
             Stream::WebRTC(s) => s.is_disconnected(),
+            Stream::TailRtc(s) => s.is_disconnected(),
             #[allow(unreachable_patterns)]
             _ => false,
         }
@@ -183,6 +486,8 @@ impl Stream {
             Stream::WebRTC(s) => s.is_secured(),
             Stream::WebSocket(s) => s.is_secured(),
             Stream::Tcp(s) => s.is_secured(),
+            Stream::TailRtc(_) => true,
+            Stream::TailHttp(s) => s.is_secured(),
         }
     }
 
@@ -277,6 +582,8 @@ impl Stream {
             Stream::WebRTC(s) => s.next_timeout(timeout).await,
             Stream::WebSocket(s) => s.next_timeout(timeout).await,
             Stream::Tcp(s) => s.next_timeout(timeout).await,
+            Stream::TailRtc(s) => s.next_timeout(timeout).await,
+            Stream::TailHttp(s) => s.next_timeout(timeout).await,
         }
     }
 
@@ -288,6 +595,8 @@ impl Stream {
             Self::WebRTC(s) => s.send(msg).await,
             Self::WebSocket(ws) => ws.send(msg).await,
             Self::Tcp(tcp) => tcp.send(msg).await,
+            Self::TailRtc(s) => s.send_lane(TrafficLane::InputControl, msg).await,
+            Self::TailHttp(s) => s.send_lane(TrafficLane::InputControl, msg).await,
         }
     }
 
@@ -299,6 +608,8 @@ impl Stream {
             Self::WebRTC(s) => s.next().await,
             Self::WebSocket(ws) => ws.next().await,
             Self::Tcp(tcp) => tcp.next().await,
+            Self::TailRtc(s) => s.next().await,
+            Self::TailHttp(s) => s.next().await,
         }
     }
 
@@ -309,6 +620,8 @@ impl Stream {
             Self::WebRTC(s) => s.local_addr(),
             Self::WebSocket(ws) => ws.local_addr(),
             Self::Tcp(tcp) => tcp.local_addr(),
+            Self::TailRtc(s) => s.local_addr(),
+            Self::TailHttp(s) => s.local_addr(),
         }
     }
 
@@ -318,20 +631,13 @@ impl Stream {
     }
 }
 
-/// Owning the stream owns the transport, WebRTC included.
-///
-/// A peer connection outlives its handle — the session cache holds a clone, and the handler that
-/// evicts it only fires on a terminal ICE state — so it has to be closed explicitly. Doing that
-/// at each exit path made it an obligation every `return`, `break` and `?` had to remember, and
-/// the long-lived side never did: `server::connection` ends its ~15 exits by dropping the stream.
-/// Nothing warned, because a missed close leaks silently and only under WebRTC.
-///
-/// `Stream` is not `Clone`, so dropping it really is the end of the transport and there is no
-/// second owner to surprise. Explicit `close_webrtc()` calls remain valid — they close sooner
-/// than scope end — but they are now an optimization rather than the thing correctness rests on.
+/// Owning the stream owns the transport, WebRTC and TailRTC included.
 impl Drop for Stream {
     fn drop(&mut self) {
         self.close_webrtc();
+        if let Self::TailRtc(s) = self {
+            s.close();
+        }
     }
 }
 
@@ -353,5 +659,116 @@ mod tests {
         let mut set = |picked| stream.set_negotiated_key(Key([0u8; 32]), true, &t(picked));
         assert!(set(2).is_err());
         assert!(set(1).is_ok());
+    }
+
+    #[tokio::test]
+    async fn test_stream_tailhttp_encrypted_lane_roundtrip() {
+        use tailproto::{
+            stream::{dial_tailhttp, TailRtcSignalingConfig, TailRtcSignalingHandler},
+            tailhttp::{TailHttpConfig, TailHttpServer},
+        };
+
+        let (handler, _rtc_rx, mut http_rx) =
+            TailRtcSignalingHandler::new(TailRtcSignalingConfig::default());
+        let srv = TailHttpServer::bind(TailHttpConfig::default(), handler)
+            .await
+            .unwrap()
+            .spawn();
+        let addr = srv.local_addr();
+
+        let c_raw = dial_tailhttp(addr, None, None).await.unwrap();
+        let s_raw = crate::timeout(2000, http_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+
+        let mut client = Stream::from_tailhttp(c_raw);
+        let mut server = Stream::from_tailhttp(s_raw);
+        assert!(client.is_tailhttp());
+        assert!(!client.is_secured());
+
+        let key = sodiumoxide::crypto::secretbox::gen_key();
+        let t = tcp::KxTranscript {
+            initiator_pk: &[1u8; 32],
+            responder_pk: &[2u8; 32],
+            advertised: 1,
+            picked: 1,
+        };
+        client.set_negotiated_key(key.clone(), true, &t).unwrap();
+        server.set_negotiated_key(key, false, &t).unwrap();
+        assert!(client.is_secured());
+        assert!(server.is_secured());
+
+        let mut msg = crate::rendezvous_proto::RendezvousMessage::new();
+        msg.set_peer_discovery(crate::rendezvous_proto::PeerDiscovery {
+            cmd: "tailhttp-ping".to_owned(),
+            ..Default::default()
+        });
+        client
+            .send_lane(TrafficLane::FileTransfer, &msg)
+            .await
+            .unwrap();
+        let got = server.next_timeout(2000).await.unwrap().unwrap();
+        let parsed = <crate::rendezvous_proto::RendezvousMessage as protobuf::Message>::parse_from_bytes(&got).unwrap();
+        assert_eq!(parsed.peer_discovery().cmd, "tailhttp-ping");
+
+        srv.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn test_stream_tailrtc_lane_roundtrip() {
+        use std::time::Duration;
+        use tailproto::{
+            stream::{
+                dial_tailrtc, TailRtcClientConfig, TailRtcSignalingConfig, TailRtcSignalingHandler,
+            },
+            tailhttp::{TailHttpConfig, TailHttpServer},
+        };
+
+        let sig_cfg = TailRtcSignalingConfig {
+            host_ips: vec!["127.0.0.1".to_owned()],
+            ..Default::default()
+        };
+        let (handler, mut rtc_rx, _http_rx) = TailRtcSignalingHandler::new(sig_cfg);
+        let srv = TailHttpServer::bind(TailHttpConfig::default(), handler)
+            .await
+            .unwrap()
+            .spawn();
+        let addr = srv.local_addr();
+
+        let dial_cfg = TailRtcClientConfig {
+            host_ips: vec!["127.0.0.1".to_owned()],
+            connect_timeout: Duration::from_secs(5),
+            ..Default::default()
+        };
+        let c_raw = dial_tailrtc(addr, dial_cfg).await.unwrap();
+        let s_raw = crate::timeout(5000, rtc_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        s_raw.wait_connected(Duration::from_secs(5)).await.unwrap();
+
+        let mut client = Stream::from_tailrtc(c_raw);
+        let mut server = Stream::from_tailrtc(s_raw);
+        assert!(client.is_tailrtc());
+        assert!(client.is_secured());
+        assert!(server.tailrtc_target_bitrate_bps().is_some());
+
+        let mut msg = crate::rendezvous_proto::RendezvousMessage::new();
+        msg.set_peer_discovery(crate::rendezvous_proto::PeerDiscovery {
+            cmd: "tailrtc-hover".to_owned(),
+            ..Default::default()
+        });
+        client
+            .send_lane(TrafficLane::MouseUnreliable, &msg)
+            .await
+            .unwrap();
+        let got = server.next_timeout(5000).await.unwrap().unwrap();
+        let parsed = <crate::rendezvous_proto::RendezvousMessage as protobuf::Message>::parse_from_bytes(&got).unwrap();
+        assert_eq!(parsed.peer_discovery().cmd, "tailrtc-hover");
+
+        drop(client);
+        drop(server);
+        srv.shutdown().await;
     }
 }

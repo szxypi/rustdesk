@@ -1,0 +1,34 @@
+[package]
+name = "tailproto"
+version = "0.1.0"
+edition = "2021"
+description = "Pure-Rust port of TailRemote (tailrtc WebRTC engine + tailhttp RFC 9112 HTTP/1.1 & transfer pacer)"
+
+[dependencies]
+tokio = { version = "1.44", features = ["full"] }
+tokio-util = { version = "0.7", features = ["full"] }
+bytes = "1.10"
+anyhow = "1.0"
+thiserror = "1.0"
+log = "0.4"
+rand = "0.8"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+sha2 = "0.10"
+sha1 = "0.10"
+hmac = "0.12"
+aes = "0.8"
+ctr = "0.9"
+crc = "3.3"
+crc32fast = "1.4"
+subtle = "2.6"
+rcgen = "0.13"
+webrtc-dtls = { git = "https://github.com/rustdesk-org/webrtc", rev = "49c89bd8d30e6e62e4c1a96cee38fdc11f79ef63" }
+webrtc-util = { version = "0.11.0", default-features = false, features = ["conn"] }
+socket2 = "0.5"
+httparse = "1.10"
+futures = "0.3"
+async-trait = "0.1"
+hex = "0.4"
+url = "2.5"
+percent-encoding = "2.3"

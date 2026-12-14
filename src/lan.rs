@@ -69,6 +69,7 @@ const LOCAL_LAN_IPS_CACHE_TTL: Duration = Duration::from_secs(5);
 
 static DIRECT_SERVER_RUNNING: AtomicBool = AtomicBool::new(false);
 static ACTIVE_DIRECT_PORT: AtomicU16 = AtomicU16::new(0);
+static ACTIVE_TAILHTTP_PORT: AtomicU16 = AtomicU16::new(0);
 
 lazy_static! {
     static ref DIRECT_SERVER_BIND_ERROR: RwLock<String> = RwLock::new(String::new());
@@ -93,6 +94,7 @@ pub struct LanServerStatus {
 struct PeerRuntimeMeta {
     preferred_ip: String,
     port: u16,
+    tailhttp_port: u16,
     last_seen_ms: u64,
 }
 
@@ -101,6 +103,7 @@ pub struct LanPeerEntry {
     pub id: String,
     pub ip: String,
     pub port: u16,
+    pub tailhttp_port: u16,
     pub mac: String,
     pub username: String,
     pub hostname: String,
@@ -137,6 +140,14 @@ pub(crate) fn set_direct_server_status(running: bool, active_port: u16, bind_err
     if let Ok(mut guard) = DIRECT_SERVER_BIND_ERROR.write() {
         *guard = bind_error;
     }
+}
+
+pub(crate) fn set_active_tailhttp_port(port: u16) {
+    ACTIVE_TAILHTTP_PORT.store(port, Ordering::SeqCst);
+}
+
+pub fn get_active_tailhttp_port() -> u16 {
+    ACTIVE_TAILHTTP_PORT.load(Ordering::SeqCst)
 }
 
 pub fn is_direct_server_running() -> bool {
@@ -460,6 +471,48 @@ pub fn get_primary_lan_ip() -> String {
         .unwrap_or_else(|| "127.0.0.1".to_owned())
 }
 
+/// Host IP list advertised in TailRTC SDP answers.
+/// When `tailscale_only` is true, only Tailscale overlay IPs (`100.64.0.0/10`, `fd7a:115c:a1e0::/48`)
+/// are included; otherwise physical LAN IPs plus any Tailscale IPs are returned.
+pub fn get_tailrtc_host_ips(tailscale_only: bool) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    let mut seen: HashSet<String> = HashSet::new();
+
+    if !tailscale_only {
+        for ip in get_local_lan_ips() {
+            if seen.insert(ip.clone()) {
+                out.push(ip);
+            }
+        }
+    }
+
+    for interface in default_net::get_interfaces() {
+        for ipv4 in &interface.ipv4 {
+            let ip = IpAddr::V4(ipv4.addr);
+            if tailproto::tailrtc::demux::is_tailscale_ip(ip) {
+                let s = ipv4.addr.to_string();
+                if seen.insert(s.clone()) {
+                    out.push(s);
+                }
+            }
+        }
+        for ipv6 in &interface.ipv6 {
+            let ip = IpAddr::V6(ipv6.addr);
+            if tailproto::tailrtc::demux::is_tailscale_ip(ip) {
+                let s = ipv6.addr.to_string();
+                if seen.insert(s.clone()) {
+                    out.push(s);
+                }
+            }
+        }
+    }
+
+    if out.is_empty() && !tailscale_only {
+        out.push("127.0.0.1".to_owned());
+    }
+    out
+}
+
 fn select_preferred_ip(ip_mac: &HashMap<String, String>) -> (String, String) {
     let mut best: Option<(u8, String, String)> = None;
     for (ip, mac) in ip_mac {
@@ -489,24 +542,28 @@ fn select_preferred_ip(ip_mac: &HashMap<String, String>) -> (String, String) {
     }
 }
 
-fn encode_discovery_misc(port: u16) -> String {
-    format!("port={}", port)
+fn encode_discovery_misc(port: u16, tailhttp_port: Option<u16>) -> String {
+    match tailhttp_port.filter(|&p| p > 0) {
+        Some(tp) => format!("port={},tailhttp={}", port, tp),
+        None => format!("port={}", port),
+    }
 }
 
-fn parse_discovery_port(misc: &str) -> u16 {
+fn parse_discovery_port_field(misc: &str, key: &str, default_port: u16) -> u16 {
     let trimmed = misc.trim();
     if trimmed.is_empty() {
-        return DEFAULT_DIRECT_PORT;
+        return default_port;
     }
     if let Ok(v) = serde_json::from_str::<serde_json::Value>(trimmed) {
-        if let Some(p) = v.get("port").and_then(|p| p.as_u64()) {
+        if let Some(p) = v.get(key).and_then(|p| p.as_u64()) {
             if (1..=65535).contains(&p) {
                 return p as u16;
             }
         }
     }
+    let prefix = format!("{}=", key);
     for part in trimmed.split([',', ';', '&', ' ']) {
-        if let Some(val) = part.trim().strip_prefix("port=") {
+        if let Some(val) = part.trim().strip_prefix(&prefix) {
             if let Ok(port) = val.trim().parse::<u16>() {
                 if port > 0 {
                     return port;
@@ -514,7 +571,15 @@ fn parse_discovery_port(misc: &str) -> u16 {
             }
         }
     }
-    DEFAULT_DIRECT_PORT
+    default_port
+}
+
+fn parse_discovery_port(misc: &str) -> u16 {
+    parse_discovery_port_field(misc, "port", DEFAULT_DIRECT_PORT)
+}
+
+fn parse_discovery_tailhttp_port(misc: &str) -> u16 {
+    parse_discovery_port_field(misc, "tailhttp", 0)
 }
 
 pub fn get_lan_peer_entries() -> Vec<LanPeerEntry> {
@@ -534,11 +599,13 @@ pub fn get_lan_peer_entries() -> Vec<LanPeerEntry> {
                 .unwrap_or(fallback_ip);
             let mac = peer.ip_mac.get(&ip).cloned().unwrap_or(fallback_mac);
             let port = meta.map(|m| m.port).unwrap_or(DEFAULT_DIRECT_PORT);
+            let tailhttp_port = meta.map(|m| m.tailhttp_port).unwrap_or(0);
             let last_seen_ms = meta.map(|m| m.last_seen_ms).unwrap_or(0);
             LanPeerEntry {
                 id: peer.id,
                 ip,
                 port,
+                tailhttp_port,
                 mac,
                 username: peer.username,
                 hostname: peer.hostname,
@@ -695,6 +762,83 @@ pub(crate) fn resolve_direct_target_with_entries(
 pub(crate) fn resolve_direct_target(peer: &str) -> ResultType<DirectLanTarget> {
     let entries = get_lan_peer_entries();
     resolve_direct_target_with_entries(peer, &entries)
+}
+
+fn resolve_peer_tailhttp_in_entries(peer: &str, entries: &[LanPeerEntry]) -> Option<(String, u16)> {
+    let trimmed = peer.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let find_best = |pred: &dyn Fn(&LanPeerEntry) -> bool| -> Option<(String, u16)> {
+        entries
+            .iter()
+            .filter(|e| !e.ip.is_empty() && pred(e))
+            .max_by_key(|e| (e.online, e.last_seen_ms))
+            .map(|e| (e.ip.clone(), e.tailhttp_port))
+    };
+
+    find_best(&|e| e.id == trimmed)
+        .or_else(|| find_best(&|e| e.hostname.eq_ignore_ascii_case(trimmed)))
+        .or_else(|| find_best(&|e| e.ip == trimmed))
+}
+
+pub(crate) fn resolve_tailhttp_target_with_entries(
+    peer: &str,
+    entries: &[LanPeerEntry],
+    default_tailhttp_port: u16,
+) -> ResultType<DirectLanTarget> {
+    let trimmed = peer.trim();
+    if trimmed.is_empty() {
+        bail!("TailHTTP connection failed: target address is empty.");
+    }
+    let fallback_port = if default_tailhttp_port > 0 {
+        default_tailhttp_port
+    } else {
+        config::DEFAULT_TAILHTTP_PORT
+    };
+
+    // Explicit `host:port` or `[IPv6]:port` always honors the explicit port.
+    if trimmed.contains(':') && trimmed.parse::<IpAddr>().is_err() {
+        if let Some((host, port)) = parse_host_and_port(trimmed, fallback_port) {
+            return Ok(DirectLanTarget { host, port });
+        }
+        bail!(
+            "TailHTTP connection failed: invalid target '{}'. Use IP, IP:port, or LAN hostname.",
+            trimmed
+        );
+    }
+
+    if let Some((ip, advertised_tailhttp_port)) = resolve_peer_tailhttp_in_entries(trimmed, entries) {
+        let port = if advertised_tailhttp_port > 0 {
+            advertised_tailhttp_port
+        } else {
+            fallback_port
+        };
+        return Ok(DirectLanTarget { host: ip, port });
+    }
+
+    if hbb_common::is_ip_str(trimmed) {
+        if let Some((host, port)) = parse_host_and_port(trimmed, fallback_port) {
+            return Ok(DirectLanTarget { host, port });
+        }
+    }
+
+    if is_valid_lan_hostname(trimmed) {
+        return Ok(DirectLanTarget {
+            host: trimmed.to_owned(),
+            port: fallback_port,
+        });
+    }
+
+    bail!(
+        "TailHTTP target '{}' was not found on the local network. Enter an IP, IP:port, or refresh LAN Discovery.",
+        trimmed
+    )
+}
+
+pub(crate) fn resolve_tailhttp_target(peer: &str) -> ResultType<DirectLanTarget> {
+    let entries = get_lan_peer_entries();
+    resolve_tailhttp_target_with_entries(peer, &entries, config::tailhttp_port())
 }
 
 pub fn is_lan_target(peer: &str) -> bool {
@@ -901,6 +1045,18 @@ pub(super) fn start_listening() -> ResultType<()> {
                                     hostname = "unknown".to_owned();
                                 }
                                 let active_port = get_active_direct_listen_port();
+                                let active_tailhttp_port = get_active_tailhttp_port();
+                                let tailhttp_opt = if active_tailhttp_port > 0 {
+                                    Some(active_tailhttp_port)
+                                } else {
+                                    match config::transport_protocol_mode() {
+                                        config::TransportProtocol::TailRtc
+                                        | config::TransportProtocol::TailHttp => {
+                                            Some(config::tailhttp_port())
+                                        }
+                                        config::TransportProtocol::Traditional => None,
+                                    }
+                                };
                                 let peer = PeerDiscovery {
                                     cmd: "pong".to_owned(),
                                     mac: get_mac(&self_addr),
@@ -908,7 +1064,7 @@ pub(super) fn start_listening() -> ResultType<()> {
                                     hostname,
                                     username: crate::platform::get_active_username(),
                                     platform: whoami::platform().to_string(),
-                                    misc: encode_discovery_misc(active_port),
+                                    misc: encode_discovery_misc(active_port, tailhttp_opt),
                                     ..Default::default()
                                 };
                                 msg_out.set_peer_discovery(peer);
@@ -1103,7 +1259,7 @@ fn send_query() -> ResultType<Vec<UdpSocket>> {
 fn wait_response(
     socket: UdpSocket,
     timeout: Option<Duration>,
-    tx: UnboundedSender<(config::DiscoveryPeer, u16)>,
+    tx: UnboundedSender<(config::DiscoveryPeer, u16, u16)>,
 ) -> ResultType<()> {
     let mut last_recv_time = Instant::now();
 
@@ -1154,6 +1310,7 @@ fn wait_response(
 
                             if local_mac.is_empty() && p.mac.is_empty() || local_mac != p.mac {
                                 let peer_port = parse_discovery_port(&p.misc);
+                                let peer_tailhttp_port = parse_discovery_tailhttp_port(&p.misc);
                                 allow_err!(tx.send((
                                     config::DiscoveryPeer {
                                         id: p.id.clone(),
@@ -1166,6 +1323,7 @@ fn wait_response(
                                         online: true,
                                     },
                                     peer_port,
+                                    peer_tailhttp_port,
                                 )));
                             }
                         }
@@ -1183,7 +1341,7 @@ fn wait_response(
 
 fn spawn_wait_responses(
     sockets: Vec<UdpSocket>,
-) -> UnboundedReceiver<(config::DiscoveryPeer, u16)> {
+) -> UnboundedReceiver<(config::DiscoveryPeer, u16, u16)> {
     let (tx, rx) = unbounded_channel::<_>();
     for socket in sockets {
         let tx_clone = tx.clone();
@@ -1198,7 +1356,7 @@ fn spawn_wait_responses(
     rx
 }
 
-fn record_peer_runtime_meta(peer: &config::DiscoveryPeer, port: u16) {
+fn record_peer_runtime_meta(peer: &config::DiscoveryPeer, port: u16, tailhttp_port: u16) {
     let (preferred_ip, _) = select_preferred_ip(&peer.ip_mac);
     if let Ok(mut meta) = PEER_RUNTIME_META.write() {
         meta.insert(
@@ -1206,6 +1364,7 @@ fn record_peer_runtime_meta(peer: &config::DiscoveryPeer, port: u16) {
             PeerRuntimeMeta {
                 preferred_ip,
                 port: if port > 0 { port } else { DEFAULT_DIRECT_PORT },
+                tailhttp_port,
                 last_seen_ms: now_epoch_ms(),
             },
         );
@@ -1225,7 +1384,7 @@ fn discovery_peers_equal(a: &[config::DiscoveryPeer], b: &[config::DiscoveryPeer
 }
 
 async fn handle_received_peers(
-    mut rx: UnboundedReceiver<(config::DiscoveryPeer, u16)>,
+    mut rx: UnboundedReceiver<(config::DiscoveryPeer, u16, u16)>,
 ) -> ResultType<()> {
     let mut peers = config::LanPeers::load().peers;
     let mut last_persisted = peers.clone();
@@ -1238,7 +1397,7 @@ async fn handle_received_peers(
     loop {
         tokio::select! {
             data = rx.recv() => match data {
-                Some((mut peer, peer_port)) => {
+                Some((mut peer, peer_port, peer_tailhttp_port)) => {
                     let in_response_set = !response_set.insert(peer.id.clone());
                     if let Some(pos) = peers.iter().position(|x| x.is_same_peer(&peer)) {
                         let peer1 = peers.remove(pos);
@@ -1247,7 +1406,7 @@ async fn handle_received_peers(
                             peer.online = true;
                         }
                     }
-                    record_peer_runtime_meta(&peer, peer_port);
+                    record_peer_runtime_meta(&peer, peer_port, peer_tailhttp_port);
                     peers.insert(0, peer);
                     if last_write_time.map(|t| t.elapsed().as_millis() > 300).unwrap_or(true)
                         && !discovery_peers_equal(&peers, &last_persisted)
@@ -1284,6 +1443,7 @@ mod tests {
                 id: "123456789".to_owned(),
                 ip: "192.168.1.50".to_owned(),
                 port: DEFAULT_DIRECT_PORT,
+                tailhttp_port: 21120,
                 mac: "aa:bb:cc:dd:ee:ff".to_owned(),
                 username: "alice".to_owned(),
                 hostname: "office-pc".to_owned(),
@@ -1295,6 +1455,7 @@ mod tests {
                 id: "987654321".to_owned(),
                 ip: "10.0.0.12".to_owned(),
                 port: 21120,
+                tailhttp_port: 21190,
                 mac: "11:22:33:44:55:66".to_owned(),
                 username: "bob".to_owned(),
                 hostname: "linux-box".to_owned(),
@@ -1499,12 +1660,49 @@ mod tests {
 
     #[test]
     fn test_discovery_misc_port_roundtrip() {
-        let encoded = encode_discovery_misc(21128);
+        let encoded = encode_discovery_misc(21128, None);
         assert_eq!(encoded, "port=21128");
         assert_eq!(parse_discovery_port(&encoded), 21128);
-        assert_eq!(parse_discovery_port(r#"{"port":21138}"#), 21138);
+        assert_eq!(parse_discovery_tailhttp_port(&encoded), 0);
+
+        let encoded_tail = encode_discovery_misc(21128, Some(21190));
+        assert_eq!(encoded_tail, "port=21128,tailhttp=21190");
+        assert_eq!(parse_discovery_port(&encoded_tail), 21128);
+        assert_eq!(parse_discovery_tailhttp_port(&encoded_tail), 21190);
+
+        assert_eq!(parse_discovery_port(r#"{"port":21138,"tailhttp":21125}"#), 21138);
+        assert_eq!(
+            parse_discovery_tailhttp_port(r#"{"port":21138,"tailhttp":21125}"#),
+            21125
+        );
         assert_eq!(parse_discovery_port(""), DEFAULT_DIRECT_PORT);
         assert_eq!(parse_discovery_port("port=0"), DEFAULT_DIRECT_PORT);
+    }
+
+    #[test]
+    fn test_resolve_tailhttp_target_cases() {
+        let entries = sample_entries();
+        assert_eq!(
+            resolve_tailhttp_target_with_entries("192.168.1.100", &entries, 21120).unwrap(),
+            DirectLanTarget {
+                host: "192.168.1.100".to_owned(),
+                port: 21120,
+            }
+        );
+        assert_eq!(
+            resolve_tailhttp_target_with_entries("192.168.1.100:22222", &entries, 21120).unwrap(),
+            DirectLanTarget {
+                host: "192.168.1.100".to_owned(),
+                port: 22222,
+            }
+        );
+        assert_eq!(
+            resolve_tailhttp_target_with_entries("987654321", &entries, 21120).unwrap(),
+            DirectLanTarget {
+                host: "10.0.0.12".to_owned(),
+                port: 21190,
+            }
+        );
     }
 
     #[test]

@@ -3023,11 +3023,90 @@ pub fn option2bool(option: &str, value: &str) -> bool {
         || option == "stop-service"
         || option == keys::OPTION_DIRECT_SERVER
         || option == "force-always-relay"
+        || option == keys::OPTION_TAILRTC_TAILSCALE_ONLY
     {
         value == "Y"
     } else {
         value != "N"
     }
+}
+
+pub const DEFAULT_TAILHTTP_PORT: u16 = 21120;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TransportProtocol {
+    Traditional,
+    TailRtc,
+    TailHttp,
+}
+
+impl TransportProtocol {
+    pub fn parse(raw: &str) -> Self {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "tailrtc" => Self::TailRtc,
+            "tailhttp" => Self::TailHttp,
+            _ => Self::Traditional,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Traditional => "traditional",
+            Self::TailRtc => "tailrtc",
+            Self::TailHttp => "tailhttp",
+        }
+    }
+}
+
+pub fn transport_protocol_mode() -> TransportProtocol {
+    transport_protocol_mode_for_peer(None)
+}
+
+pub fn transport_protocol_mode_for_peer(peer_override: Option<&str>) -> TransportProtocol {
+    if let Ok(env_val) = std::env::var("RUSTDESK_TRANSPORT_PROTOCOL") {
+        let trimmed = env_val.trim();
+        if !trimmed.is_empty() {
+            return TransportProtocol::parse(trimmed);
+        }
+    }
+    if let Some(peer_val) = peer_override {
+        let trimmed = peer_val.trim();
+        if !trimmed.is_empty() {
+            return TransportProtocol::parse(trimmed);
+        }
+    }
+    TransportProtocol::parse(&Config::get_option(keys::OPTION_TRANSPORT_PROTOCOL))
+}
+
+pub fn tailhttp_port() -> u16 {
+    if let Ok(env_val) = std::env::var("RUSTDESK_TAILHTTP_PORT") {
+        if let Ok(port) = env_val.trim().parse::<u16>() {
+            if port > 0 {
+                return port;
+            }
+        }
+    }
+    if let Ok(port) = Config::get_option(keys::OPTION_TAILHTTP_PORT)
+        .trim()
+        .parse::<u16>()
+    {
+        if port > 0 {
+            return port;
+        }
+    }
+    DEFAULT_TAILHTTP_PORT
+}
+
+pub fn tailrtc_tailscale_only() -> bool {
+    if let Ok(env_val) = std::env::var("RUSTDESK_TAILRTC_TAILSCALE_ONLY") {
+        match env_val.trim().to_ascii_lowercase().as_str() {
+            "1" | "true" | "y" | "yes" => return true,
+            "0" | "false" | "n" | "no" => return false,
+            _ => {}
+        }
+    }
+    let k = keys::OPTION_TAILRTC_TAILSCALE_ONLY;
+    option2bool(k, &Config::get_option(k))
 }
 
 pub fn use_ws() -> bool {
@@ -3074,6 +3153,9 @@ pub mod keys {
     pub const OPTION_DISABLE_CHANGE_PERMANENT_PASSWORD: &str = "disable-change-permanent-password";
     pub const OPTION_DISABLE_CHANGE_ID: &str = "disable-change-id";
     pub const OPTION_DISABLE_UNLOCK_PIN: &str = "disable-unlock-pin";
+    pub const OPTION_TRANSPORT_PROTOCOL: &str = "transport-protocol";
+    pub const OPTION_TAILHTTP_PORT: &str = "tailhttp-port";
+    pub const OPTION_TAILRTC_TAILSCALE_ONLY: &str = "tailrtc-tailscale-only";
 
     // proxy settings
     // The following options are not real keys, they are just used for custom client advanced settings.
@@ -4020,6 +4102,36 @@ mod tests {
         *APP_DIR.write().unwrap() = prev_app_dir;
         *LAN_PEERS_CACHE.write().unwrap() = None;
         let _ = fs::remove_dir_all(&test_dir);
+    }
+
+    #[test]
+    fn test_transport_protocol_config_helpers() {
+        assert!(!option2bool(keys::OPTION_TAILRTC_TAILSCALE_ONLY, ""));
+        assert!(!option2bool(keys::OPTION_TAILRTC_TAILSCALE_ONLY, "N"));
+        assert!(option2bool(keys::OPTION_TAILRTC_TAILSCALE_ONLY, "Y"));
+
+        assert_eq!(TransportProtocol::parse(""), TransportProtocol::Traditional);
+        assert_eq!(
+            TransportProtocol::parse("traditional"),
+            TransportProtocol::Traditional
+        );
+        assert_eq!(TransportProtocol::parse("tailrtc"), TransportProtocol::TailRtc);
+        assert_eq!(TransportProtocol::parse(" TAILRTC "), TransportProtocol::TailRtc);
+        assert_eq!(TransportProtocol::parse("tailhttp"), TransportProtocol::TailHttp);
+        assert_eq!(
+            TransportProtocol::parse("unknown"),
+            TransportProtocol::Traditional
+        );
+
+        assert_eq!(
+            transport_protocol_mode_for_peer(Some("tailrtc")),
+            TransportProtocol::TailRtc
+        );
+        assert_eq!(
+            transport_protocol_mode_for_peer(Some("tailhttp")),
+            TransportProtocol::TailHttp
+        );
+        assert_eq!(DEFAULT_TAILHTTP_PORT, 21120);
     }
 
     #[test]

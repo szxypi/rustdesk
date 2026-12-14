@@ -834,5 +834,13 @@ pub static ref T: std::collections::HashMap<&'static str, &'static str> =
         ("Enable Unicode input", "啟用 Unicode 輸入"),
         ("unicode-input-tip", "擷取 KeePassXC 自動輸入等工具傳送的 Unicode 文字。需要使用輸入來源 1。"),
         ("Remote terminal access requires an active desktop session", "若要存取遠端終端機，必須有作用中的桌面工作階段"),
+        ("Network protocol stack", "網路協定堆疊"),
+        ("Traditional (TCP / KCP / WebRTC)", "傳統模式 (TCP / KCP / WebRTC)"),
+        ("TailRTC + TailHTTP (WebRTC media/data + paced HTTP)", "TailRTC + TailHTTP (自研 WebRTC 媒體/資料 + 節流 HTTP)"),
+        ("TailHTTP (Hardened RFC 9112 HTTP/1.1 paced stream)", "TailHTTP (加固 RFC 9112 HTTP/1.1 節流串流)"),
+        ("TailHTTP port", "TailHTTP 連接埠"),
+        ("Tailscale-only CIDR filter", "僅限 Tailscale CIDR 過濾"),
+        ("tailrtc-tailscale-only-tip", "僅允許來自 Tailscale IP 網段（100.64.0.0/10、fd7a:115c:a1e0::/48）的 TailRTC 與 TailHTTP 流量。"),
+        ("tailhttp-port-invalid-tip", "連接埠必須介於 1 到 65535 之間（留空則使用預設值 21120）。"),
     ].iter().cloned().collect();
 }

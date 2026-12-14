@@ -936,10 +936,11 @@ impl<T: InvokeUiSession> Remote<T> {
                     },
                     _ => {}
                 }
+                let lane = classify_client_msg_lane(&msg);
                 if batch_feed {
-                    allow_err!(peer.feed(&msg).await);
+                    allow_err!(peer.feed_lane(lane, &msg).await);
                 } else {
-                    allow_err!(peer.send(&msg).await);
+                    allow_err!(peer.send_lane(lane, &msg).await);
                 }
             }
             Data::SendFiles((id, r#type, path, to, file_num, include_hidden, is_remote)) => {
@@ -3241,6 +3242,31 @@ fn drain_video_queue(queue: &client::VideoFrameQueue) -> usize {
     queue.drain()
 }
 
+fn classify_client_msg_lane(msg: &Message) -> tailproto::stream::TrafficLane {
+    match &msg.union {
+        Some(message::Union::MouseEvent(me)) => {
+            let ev_type = me.mask & crate::common::input::MOUSE_TYPE_MASK;
+            let buttons = me.mask >> 3;
+            let is_hover_move = matches!(
+                ev_type,
+                crate::common::input::MOUSE_TYPE_MOVE
+                    | crate::common::input::MOUSE_TYPE_MOVE_RELATIVE
+            ) && buttons == 0
+                && me.modifiers.is_empty();
+            if is_hover_move {
+                tailproto::stream::TrafficLane::MouseUnreliable
+            } else {
+                tailproto::stream::TrafficLane::InputControl
+            }
+        }
+        Some(message::Union::FileAction(_) | message::Union::FileResponse(_)) => {
+            tailproto::stream::TrafficLane::FileTransfer
+        }
+        Some(message::Union::AudioFrame(_)) => tailproto::stream::TrafficLane::Audio,
+        _ => tailproto::stream::TrafficLane::InputControl,
+    }
+}
+
 fn try_coalesce_mouse_move(prev: &mut Data, next: &Data) -> bool {
     let (Data::Message(prev_msg), Data::Message(next_msg)) = (prev, next) else {
         return false;
@@ -3958,5 +3984,60 @@ mod kept_cursor_tests {
         let mut bomb = compressed(4, 4);
         bomb.colors = hbb_common::compress::compress(&vec![0u8; 1 << 20]).into();
         assert!(kept_cursor_rgba(bomb).is_err(), "more pixels than its size");
+    }
+
+    #[test]
+    fn test_classify_client_msg_lane() {
+        let mut hover = Message::new();
+        hover.set_mouse_event(MouseEvent {
+            mask: crate::common::input::MOUSE_TYPE_MOVE,
+            x: 100,
+            y: 200,
+            ..Default::default()
+        });
+        assert_eq!(
+            classify_client_msg_lane(&hover),
+            tailproto::stream::TrafficLane::MouseUnreliable
+        );
+
+        let mut click = Message::new();
+        click.set_mouse_event(MouseEvent {
+            mask: (crate::common::input::MOUSE_BUTTON_LEFT << 3)
+                | crate::common::input::MOUSE_TYPE_DOWN,
+            x: 100,
+            y: 200,
+            ..Default::default()
+        });
+        assert_eq!(
+            classify_client_msg_lane(&click),
+            tailproto::stream::TrafficLane::InputControl
+        );
+
+        let mut drag = Message::new();
+        drag.set_mouse_event(MouseEvent {
+            mask: (crate::common::input::MOUSE_BUTTON_LEFT << 3)
+                | crate::common::input::MOUSE_TYPE_MOVE,
+            x: 120,
+            y: 220,
+            ..Default::default()
+        });
+        assert_eq!(
+            classify_client_msg_lane(&drag),
+            tailproto::stream::TrafficLane::InputControl
+        );
+
+        let mut file_msg = Message::new();
+        file_msg.set_file_action(FileAction::new());
+        assert_eq!(
+            classify_client_msg_lane(&file_msg),
+            tailproto::stream::TrafficLane::FileTransfer
+        );
+
+        let mut audio_msg = Message::new();
+        audio_msg.set_audio_frame(AudioFrame::new());
+        assert_eq!(
+            classify_client_msg_lane(&audio_msg),
+            tailproto::stream::TrafficLane::Audio
+        );
     }
 }

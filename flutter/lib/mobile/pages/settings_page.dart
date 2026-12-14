@@ -3,6 +3,8 @@ import 'dart:convert';
 import 'dart:typed_data';
 
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart'
+    show FilteringTextInputFormatter, LengthLimitingTextInputFormatter;
 import 'package:flutter_hbb/common/lan_l10n.dart';
 import 'package:flutter_hbb/common/widgets/setting_widgets.dart';
 import 'package:flutter_hbb/desktop/pages/desktop_setting_page.dart';
@@ -104,6 +106,9 @@ class _SettingsState extends State<SettingsPage> with WidgetsBindingObserver {
   var _enableUdpPunch = false;
   var _allowInsecureTlsFallback = false;
   var _disableUdp = false;
+  var _transportProtocol = kTransportProtocolTraditional;
+  var _tailhttpPort = "";
+  var _tailrtcTailscaleOnly = false;
   var _enableIpv6Punch = false;
   var _enableWebrtc = false;
   var _isUsingPublicServer = false;
@@ -127,6 +132,11 @@ class _SettingsState extends State<SettingsPage> with WidgetsBindingObserver {
     _allowInsecureTlsFallback =
         mainGetBoolOptionSync(kOptionAllowInsecureTLSFallback);
     _disableUdp = bind.mainGetOptionSync(key: kOptionDisableUdp) == 'Y';
+    _transportProtocol = _normalizeTransportProtocol(
+        bind.mainGetOptionSync(key: kOptionTransportProtocol));
+    _tailhttpPort = bind.mainGetOptionSync(key: kOptionTailhttpPort).trim();
+    _tailrtcTailscaleOnly =
+        bind.mainGetOptionSync(key: kOptionTailrtcTailscaleOnly) == 'Y';
     _autoRecordIncomingSession = option2bool(kOptionAllowAutoRecordIncoming,
         bind.mainGetOptionSync(key: kOptionAllowAutoRecordIncoming));
     _autoRecordOutgoingSession = option2bool(kOptionAllowAutoRecordOutgoing,
@@ -898,6 +908,84 @@ class _SettingsState extends State<SettingsPage> with WidgetsBindingObserver {
                       });
                     },
             ),
+          if (!disabledSettings && !_hideNetwork && !isWeb) ...[
+            _getPopupDialogRadioEntry(
+              title: 'Network protocol stack',
+              list: [
+                _RadioEntry(
+                  'Traditional (TCP / KCP / WebRTC)',
+                  kTransportProtocolTraditional,
+                ),
+                _RadioEntry(
+                  'TailRTC + TailHTTP (WebRTC media/data + paced HTTP)',
+                  kTransportProtocolTailrtc,
+                ),
+                _RadioEntry(
+                  'TailHTTP (Hardened RFC 9112 HTTP/1.1 paced stream)',
+                  kTransportProtocolTailhttp,
+                ),
+              ],
+              getter: () => _transportProtocol,
+              asyncSetter: isOptionFixed(kOptionTransportProtocol)
+                  ? null
+                  : (value) async {
+                      await bind.mainSetOption(
+                          key: kOptionTransportProtocol, value: value);
+                      if (!mounted) return;
+                      setState(() {
+                        _transportProtocol = _normalizeTransportProtocol(value);
+                      });
+                    },
+            ),
+            if (_isTailTransportProtocol(_transportProtocol)) ...[
+              SettingsTile(
+                title: Text(translate('TailHTTP port')),
+                value: Padding(
+                  padding: const EdgeInsets.symmetric(vertical: 8),
+                  child: Text(_tailhttpPort.isEmpty
+                      ? kDefaultTailhttpPort
+                      : _tailhttpPort),
+                ),
+                enabled: !isOptionFixed(kOptionTailhttpPort),
+                onPressed: isOptionFixed(kOptionTailhttpPort)
+                    ? null
+                    : (context) async {
+                        final port = await _changeTailhttpPort(_tailhttpPort);
+                        if (!mounted || port == null) return;
+                        setState(() {
+                          _tailhttpPort = port;
+                        });
+                      },
+              ),
+              SettingsTile.switchTile(
+                title: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text(translate('Tailscale-only CIDR filter')),
+                    Text(
+                      '* ${translate('tailrtc-tailscale-only-tip')}',
+                      style: Theme.of(context).textTheme.bodySmall,
+                    ),
+                  ],
+                ),
+                initialValue: _tailrtcTailscaleOnly,
+                onToggle: isOptionFixed(kOptionTailrtcTailscaleOnly)
+                    ? null
+                    : (v) async {
+                        await bind.mainSetOption(
+                            key: kOptionTailrtcTailscaleOnly,
+                            value: v ? 'Y' : '');
+                        final newValue = bind.mainGetOptionSync(
+                                key: kOptionTailrtcTailscaleOnly) ==
+                            'Y';
+                        if (!mounted) return;
+                        setState(() {
+                          _tailrtcTailscaleOnly = newValue;
+                        });
+                      },
+              ),
+            ],
+          ],
           SettingsTile(
               title: Text(translate('Language')),
               leading: Icon(Icons.translate),
@@ -1491,4 +1579,97 @@ SettingsTile _getPopupDialogRadioEntry({
       child: Obx(() => Text(translate(valueText.value))),
     ),
   );
+}
+
+String _normalizeTransportProtocol(String raw) {
+  final trimmed = raw.trim();
+  if (trimmed == kTransportProtocolTailrtc ||
+      trimmed == kTransportProtocolTailhttp) {
+    return trimmed;
+  }
+  return kTransportProtocolTraditional;
+}
+
+bool _isTailTransportProtocol(String protocol) {
+  return protocol == kTransportProtocolTailrtc ||
+      protocol == kTransportProtocolTailhttp;
+}
+
+bool _isValidTailhttpPort(String raw) {
+  final trimmed = raw.trim();
+  if (trimmed.isEmpty) return true;
+  final port = int.tryParse(trimmed);
+  return port != null && port >= 1 && port <= 65535;
+}
+
+Future<String?> _changeTailhttpPort(String currentPort) async {
+  final controller = TextEditingController(text: currentPort);
+  String? errorText;
+  String? saved;
+  await gFFI.dialogManager.show((setState, close, context) {
+    return CustomAlertDialog(
+      title: Text(translate('TailHTTP port')),
+      content: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          const SizedBox(height: 8.0),
+          TextField(
+            controller: controller,
+            keyboardType: TextInputType.number,
+            autofocus: true,
+            inputFormatters: [
+              FilteringTextInputFormatter.digitsOnly,
+              LengthLimitingTextInputFormatter(5),
+            ],
+            onChanged: (v) {
+              final nextError = _isValidTailhttpPort(v)
+                  ? null
+                  : translate('tailhttp-port-invalid-tip');
+              if (nextError != errorText) {
+                setState(() {
+                  errorText = nextError;
+                });
+              }
+            },
+            decoration: InputDecoration(
+              hintText: kDefaultTailhttpPort,
+              errorText: errorText,
+              isCollapsed: true,
+              suffix: IconButton(
+                padding: EdgeInsets.zero,
+                icon: const Icon(Icons.clear, size: 16),
+                onPressed: () {
+                  controller.clear();
+                  if (errorText != null) {
+                    setState(() {
+                      errorText = null;
+                    });
+                  }
+                },
+              ),
+            ),
+          ).workaroundFreezeLinuxMint(),
+        ],
+      ),
+      actions: [
+        dialogButton("Cancel", onPressed: close, isOutline: true),
+        dialogButton("OK", onPressed: () async {
+          final raw = controller.text.trim();
+          if (!_isValidTailhttpPort(raw)) {
+            setState(() {
+              errorText = translate('tailhttp-port-invalid-tip');
+            });
+            return;
+          }
+          final normalized = raw.isEmpty ? '' : int.parse(raw).toString();
+          await bind.mainSetOption(key: kOptionTailhttpPort, value: normalized);
+          saved = normalized;
+          close();
+        }),
+      ],
+      onCancel: close,
+    );
+  });
+  controller.dispose();
+  return saved;
 }

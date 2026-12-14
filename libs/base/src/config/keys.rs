@@ -5,6 +5,10 @@
 
 pub use hbb_common::config::keys::*;
 
+pub const KEY_TRANSPORT_PROTOCOL: &str = OPTION_TRANSPORT_PROTOCOL;
+pub const KEY_TAILHTTP_PORT: &str = OPTION_TAILHTTP_PORT;
+pub const KEY_TAILRTC_TAILSCALE_ONLY: &str = OPTION_TAILRTC_TAILSCALE_ONLY;
+
 pub const OPTION_VIEW_ONLY: &str = "view_only";
 pub const OPTION_SHOW_MONITORS_TOOLBAR: &str = "show_monitors_toolbar";
 pub const OPTION_SHOW_REMOTE_CURSOR: &str = "show_remote_cursor";
@@ -358,6 +362,9 @@ pub const KEYS_SETTINGS: &[&str] = &[
     OPTION_ALLOW_KCP_CC,
     OPTION_ALLOW_WEBRTC_CC,
     OPTION_ALLOW_DRM_CAPTURE,
+    OPTION_TRANSPORT_PROTOCOL,
+    OPTION_TAILHTTP_PORT,
+    OPTION_TAILRTC_TAILSCALE_ONLY,
 ];
 
 // BUILDIN_SETTINGS
