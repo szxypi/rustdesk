@@ -32,6 +32,7 @@ use hbb_common::config::option2bool;
 use hbb_common::{
     anyhow::anyhow,
     bail,
+    bytes::{Bytes, BytesMut},
     config::{Config, PeerConfig, UserDefaultConfig},
     lazy_static, log,
     sysinfo::System,
@@ -46,6 +47,89 @@ lazy_static::lazy_static! {
 }
 
 pub const ENCODE_NEED_SWITCH: &'static str = "ENCODE_NEED_SWITCH";
+
+pub const DEFAULT_ENCODED_FRAME_MAX_SLOT_SIZE: usize = 2 * 1024 * 1024;
+const ENCODED_FRAME_POOL_SLOTS: usize = 8;
+const ENCODED_FRAME_MIN_SLOT_SIZE: usize = 16 * 1024;
+
+struct FramePoolSlot {
+    buf: BytesMut,
+    backing_cap: usize,
+}
+
+/// Fixed-size reusable buffer pool for encoded video packets.
+///
+/// Each slot holds a `BytesMut` backing buffer whose slices are returned as
+/// reference-counted `Bytes` via `split().freeze()`. Once a consumer drops the
+/// packet, `try_reclaim` rewinds that slot in O(1) with zero heap allocation
+/// and preserves L1/L2 cache locality.
+pub struct EncodedFrameSlab {
+    slots: [FramePoolSlot; ENCODED_FRAME_POOL_SLOTS],
+    min_slot_size: usize,
+    max_slot_size: usize,
+}
+
+impl Default for EncodedFrameSlab {
+    fn default() -> Self {
+        Self::new(DEFAULT_ENCODED_FRAME_MAX_SLOT_SIZE)
+    }
+}
+
+impl EncodedFrameSlab {
+    pub fn new(max_slot_size: usize) -> Self {
+        let max_slot_size = max_slot_size.max(1);
+        let min_slot_size = ENCODED_FRAME_MIN_SLOT_SIZE.min(max_slot_size);
+        Self {
+            slots: std::array::from_fn(|_| FramePoolSlot {
+                buf: BytesMut::new(),
+                backing_cap: 0,
+            }),
+            min_slot_size,
+            max_slot_size,
+        }
+    }
+
+    #[inline]
+    pub fn copy_slice(&mut self, src: &[u8]) -> Bytes {
+        if src.is_empty() {
+            return Bytes::new();
+        }
+        if src.len() > self.max_slot_size {
+            return Bytes::copy_from_slice(src);
+        }
+        let mut empty_idx: Option<usize> = None;
+        let mut growable_idx: Option<usize> = None;
+        for (idx, slot) in self.slots.iter_mut().enumerate() {
+            if slot.backing_cap == 0 {
+                if empty_idx.is_none() {
+                    empty_idx = Some(idx);
+                }
+                continue;
+            }
+            if slot.buf.try_reclaim(slot.backing_cap) {
+                if slot.backing_cap >= src.len() {
+                    slot.buf.extend_from_slice(src);
+                    return slot.buf.split().freeze();
+                }
+                if growable_idx.is_none() {
+                    growable_idx = Some(idx);
+                }
+            }
+        }
+        if let Some(idx) = growable_idx.or(empty_idx) {
+            let alloc_cap = src
+                .len()
+                .next_power_of_two()
+                .clamp(self.min_slot_size, self.max_slot_size);
+            let slot = &mut self.slots[idx];
+            slot.buf = BytesMut::with_capacity(alloc_cap);
+            slot.backing_cap = slot.buf.capacity();
+            slot.buf.extend_from_slice(src);
+            return slot.buf.split().freeze();
+        }
+        Bytes::copy_from_slice(src)
+    }
+}
 
 #[derive(Debug, Clone)]
 pub enum EncoderCfg {
@@ -80,6 +164,17 @@ pub trait EncoderApi {
     fn is_hardware(&self) -> bool;
 
     fn disable(&self);
+
+    /// Request an in-place keyframe on the next encoded frame without recreating
+    /// the encoder or capturer. Returns `true` if supported by this encoder.
+    fn request_keyframe(&mut self) -> bool {
+        false
+    }
+
+    /// Returns `true` if an in-place keyframe request is still queued for the next frame.
+    fn has_pending_keyframe(&self) -> bool {
+        false
+    }
 }
 
 pub struct Encoder {
@@ -1683,6 +1778,136 @@ mod tests {
                     new_psnr - old_psnr
                 );
             }
+        }
+    }
+
+    #[test]
+    fn encoded_frame_slab_reuses_backing_and_rotates_safely() {
+        let mut slab = EncodedFrameSlab::new(256);
+
+        // 1. Empty slice -> empty Bytes.
+        let empty = slab.copy_slice(&[]);
+        assert!(empty.is_empty());
+
+        // 2. Steady-state O(1) reuse on slot 0.
+        let pat1 = vec![0x11u8; 128];
+        let pat2 = vec![0x22u8; 128];
+        let b1 = slab.copy_slice(&pat1);
+        assert_eq!(&b1[..], &pat1[..]);
+        let ptr0 = b1.as_ptr();
+        drop(b1);
+
+        let b2 = slab.copy_slice(&pat2);
+        assert_eq!(&b2[..], &pat2[..]);
+        assert_eq!(b2.as_ptr(), ptr0);
+
+        // 3. Pipelined slot reuse without corruption.
+        let pat3 = vec![0x33u8; 128];
+        let pat4 = vec![0x44u8; 128];
+        let pat5 = vec![0x55u8; 128];
+        let b3 = slab.copy_slice(&pat3);
+        let b4 = slab.copy_slice(&pat4);
+        let b5 = slab.copy_slice(&pat5);
+        assert_ne!(b3.as_ptr(), ptr0);
+        assert_ne!(b4.as_ptr(), ptr0);
+        assert_ne!(b5.as_ptr(), ptr0);
+
+        drop(b2);
+        let pat6 = vec![0x66u8; 128];
+        let b6 = slab.copy_slice(&pat6);
+        assert_eq!(&b6[..], &pat6[..]);
+        assert_eq!(b6.as_ptr(), ptr0);
+        assert_eq!(&b3[..], &pat3[..]);
+        assert_eq!(&b4[..], &pat4[..]);
+        assert_eq!(&b5[..], &pat5[..]);
+
+        // 4. Backpressure fallback when all 8 slots are held simultaneously.
+        let mut live = vec![b3, b4, b5, b6];
+        for i in 4..8u8 {
+            let pat = vec![0x70 + i; 128];
+            let b = slab.copy_slice(&pat);
+            assert_eq!(&b[..], &pat[..]);
+            live.push(b);
+        }
+        let pat_overflow = vec![0x99u8; 128];
+        let b_overflow = slab.copy_slice(&pat_overflow);
+        assert_eq!(&b_overflow[..], &pat_overflow[..]);
+        assert_eq!(&live[0][..], &pat3[..]);
+        assert_eq!(&live[1][..], &pat4[..]);
+        assert_eq!(&live[2][..], &pat5[..]);
+        assert_eq!(&live[3][..], &pat6[..]);
+
+        // 5. Oversized slice copies directly without panicking or evicting held slots.
+        let oversized = vec![0xAAu8; 300];
+        let b_big = slab.copy_slice(&oversized);
+        assert_eq!(&b_big[..], &oversized[..]);
+        assert_eq!(&live[0][..], &pat3[..]);
+        assert_eq!(&live[7][..], &[0x77u8; 128][..]);
+    }
+
+    #[test]
+    #[ignore = "microbenchmark: run with --release -- --ignored --nocapture"]
+    fn bench_encoded_frame_slab_ab() {
+        const FRAMES_PER_PASS: usize = 20_000;
+        let sizes = [16 * 1024usize, 64 * 1024usize, 256 * 1024usize];
+
+        for &sz in &sizes {
+            let payload = vec![0x5Au8; sz];
+
+            // Steady mode: copy and drop immediately.
+            let t0 = Instant::now();
+            for _ in 0..FRAMES_PER_PASS {
+                let b = std::hint::black_box(Bytes::copy_from_slice(std::hint::black_box(&payload)));
+                std::hint::black_box(&b);
+            }
+            let base_steady = t0.elapsed();
+
+            let mut slab = EncodedFrameSlab::default();
+            let t1 = Instant::now();
+            for _ in 0..FRAMES_PER_PASS {
+                let b = std::hint::black_box(slab.copy_slice(std::hint::black_box(&payload)));
+                std::hint::black_box(&b);
+            }
+            let slab_steady = t1.elapsed();
+
+            let base_steady_us = base_steady.as_secs_f64() * 1e6 / FRAMES_PER_PASS as f64;
+            let slab_steady_us = slab_steady.as_secs_f64() * 1e6 / FRAMES_PER_PASS as f64;
+            println!(
+                "BENCH SLAB {sz_kib}KiB steady: Bytes::copy_from_slice {base_steady_us:.3}us -> EncodedFrameSlab {slab_steady_us:.3}us ({:.2}x)",
+                base_steady_us / slab_steady_us,
+                sz_kib = sz / 1024
+            );
+
+            // Pipelined(4) mode: keep 4 frames in flight before dropping oldest.
+            let mut ring: [Option<Bytes>; 4] = [None, None, None, None];
+            let t2 = Instant::now();
+            for i in 0..FRAMES_PER_PASS {
+                ring[i & 3] = Some(std::hint::black_box(Bytes::copy_from_slice(
+                    std::hint::black_box(&payload),
+                )));
+            }
+            std::hint::black_box(&ring);
+            let base_pipe = t2.elapsed();
+            drop(ring);
+
+            let mut slab = EncodedFrameSlab::default();
+            let mut ring: [Option<Bytes>; 4] = [None, None, None, None];
+            let t3 = Instant::now();
+            for i in 0..FRAMES_PER_PASS {
+                ring[i & 3] = Some(std::hint::black_box(slab.copy_slice(std::hint::black_box(
+                    &payload,
+                ))));
+            }
+            std::hint::black_box(&ring);
+            let slab_pipe = t3.elapsed();
+
+            let base_pipe_us = base_pipe.as_secs_f64() * 1e6 / FRAMES_PER_PASS as f64;
+            let slab_pipe_us = slab_pipe.as_secs_f64() * 1e6 / FRAMES_PER_PASS as f64;
+            println!(
+                "BENCH SLAB {sz_kib}KiB pipelined(4): Bytes::copy_from_slice {base_pipe_us:.3}us -> EncodedFrameSlab {slab_pipe_us:.3}us ({:.2}x)",
+                base_pipe_us / slab_pipe_us,
+                sz_kib = sz / 1024
+            );
         }
     }
 }

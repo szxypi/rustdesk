@@ -951,10 +951,15 @@ fn run(vs: VideoService) -> ResultType<()> {
             && refresh_allowed(first_frame, encoder_warmed_up, encoder.latency_free())
         {
             if vs.source.is_monitor() {
-                let _ = try_broadcast_display_changed(&sp, display_idx, &c, true);
+                try_broadcast_display_changed(&sp, display_idx, &c, true)?;
             }
-            log::info!("switch to refresh");
-            bail!("SWITCH");
+            if encoder.request_keyframe() {
+                sp.set_option_bool(OPTION_REFRESH, false);
+                log::info!("in-place keyframe requested for refresh");
+            } else {
+                log::info!("switch to refresh");
+                bail!("SWITCH");
+            }
         }
         if codec_format != Encoder::negotiated_codec() {
             log::info!(
@@ -1141,39 +1146,64 @@ fn run(vs: VideoService) -> ResultType<()> {
                         }
                     }
                 }
-                if !encoder.latency_free() && yuv.len() > 0 {
-                    // yun.len() > 0 means the frame is not texture.
-                    if repeat_encode_counter < repeat_encode_max {
-                        repeat_encode_counter += 1;
-                        handle_one_frame_into(
-                            display_idx,
-                            &sp,
-                            EncodeInput::YUV(&yuv),
-                            ms,
-                            &mut encoder,
-                            recorder.clone(),
-                            record_incoming,
-                            &mut encode_fail_counter,
-                            &mut first_frame,
-                            &mut encoder_warmed_up,
-                            capture_width,
-                            capture_height,
-                            &mut send_conn_ids,
-                        )?;
-                        static_refresh.on_encoded(!send_conn_ids.is_empty());
-                        frame_controller.set_send_ref(now, &send_conn_ids);
-                        send_counter += 1;
+                if encoder.has_pending_keyframe() && !yuv.is_empty() {
+                    let vpx_no_output = handle_one_frame_into(
+                        display_idx,
+                        &sp,
+                        EncodeInput::YUV(&yuv),
+                        ms,
+                        &mut encoder,
+                        recorder.clone(),
+                        record_incoming,
+                        &mut encode_fail_counter,
+                        &mut first_frame,
+                        &mut encoder_warmed_up,
+                        capture_width,
+                        capture_height,
+                        &mut send_conn_ids,
+                    )?;
+                    static_refresh.on_encoded(
+                        !send_conn_ids.is_empty()
+                            || (matches!(codec_format, CodecFormat::VP8 | CodecFormat::VP9)
+                                && vpx_no_output),
+                    );
+                    frame_controller.set_send_ref(now, &send_conn_ids);
+                    send_counter += 1;
+                } else {
+                    if !encoder.latency_free() && yuv.len() > 0 {
+                        // yun.len() > 0 means the frame is not texture.
+                        if repeat_encode_counter < repeat_encode_max {
+                            repeat_encode_counter += 1;
+                            handle_one_frame_into(
+                                display_idx,
+                                &sp,
+                                EncodeInput::YUV(&yuv),
+                                ms,
+                                &mut encoder,
+                                recorder.clone(),
+                                record_incoming,
+                                &mut encode_fail_counter,
+                                &mut first_frame,
+                                &mut encoder_warmed_up,
+                                capture_width,
+                                capture_height,
+                                &mut send_conn_ids,
+                            )?;
+                            static_refresh.on_encoded(!send_conn_ids.is_empty());
+                            frame_controller.set_send_ref(now, &send_conn_ids);
+                            send_counter += 1;
+                        }
                     }
+                    static_refresh.try_encode(
+                        &yuv,
+                        spf,
+                        quality,
+                        now,
+                        ms,
+                        &mut encoder,
+                        &mut frame_controller,
+                    )?;
                 }
-                static_refresh.try_encode(
-                    &yuv,
-                    spf,
-                    quality,
-                    now,
-                    ms,
-                    &mut encoder,
-                    &mut frame_controller,
-                )?;
             }
             Err(err) => {
                 #[cfg(windows)]
@@ -1540,6 +1570,10 @@ fn handle_one_frame_into(
     sp.snapshot(|sps| {
         // so that new sub and old sub share the same encoder after switch
         if sps.has_subscribes() {
+            if encoder.request_keyframe() {
+                log::info!("in-place keyframe requested for new subscriber");
+                return Ok(());
+            }
             log::info!("switch due to new subscriber");
             bail!("SWITCH");
         }

@@ -41,6 +41,17 @@ const LAN_TCP_SOCK_BUF_FALLBACK_BYTES: usize = 1024 * 1024;
 /// while still keeping full 4 MiB BDP window in flight.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub const LAN_TCP_NOTSENT_LOWAT_BYTES: i32 = 128 * 1024;
+/// Interactive video DSCP AF41 (34 << 2 = 0x88) for Wi-Fi WMM AC_VI and router QoS queues.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub const LAN_TCP_DSCP_AF41_TOS: i32 = 0x88;
+/// Linux SO_PRIORITY level for interactive video sockets (matches Moonlight PlatformSockets).
+#[cfg(target_os = "linux")]
+pub const LAN_TCP_SO_PRIORITY_VIDEO: i32 = 5;
+/// macOS SO_NET_SERVICE_TYPE (`0x1116`) = NET_SERVICE_TYPE_VI (`3`, Interactive Video).
+#[cfg(target_os = "macos")]
+const MACOS_SO_NET_SERVICE_TYPE: i32 = 0x1116;
+#[cfg(target_os = "macos")]
+pub const LAN_TCP_NET_SERVICE_TYPE_VI: i32 = 3;
 
 /// Direct LAN TCP connect timeout (milliseconds).
 pub const LAN_CONNECT_TIMEOUT_MS: u64 = 5_000;
@@ -755,6 +766,86 @@ pub fn configure_lan_tcp_socket(stream: &tokio::net::TcpStream) {
                 "LAN socket TCP_NOTSENT_LOWAT failed: {}",
                 std::io::Error::last_os_error()
             );
+        }
+
+        // Set IP_TOS / IPV6_TCLASS before SO_PRIORITY because Linux IP_TOS overwrites sk_priority via rt_tos2priority.
+        let tos = LAN_TCP_DSCP_AF41_TOS;
+        match stream.local_addr() {
+            Ok(SocketAddr::V4(_)) => {
+                let rc = unsafe {
+                    hbb_common::libc::setsockopt(
+                        stream.as_raw_fd(),
+                        hbb_common::libc::IPPROTO_IP,
+                        hbb_common::libc::IP_TOS,
+                        (&tos as *const i32).cast(),
+                        std::mem::size_of::<i32>() as hbb_common::libc::socklen_t,
+                    )
+                };
+                if rc != 0 {
+                    log::debug!(
+                        "LAN socket IP_TOS failed: {}",
+                        std::io::Error::last_os_error()
+                    );
+                }
+            }
+            Ok(SocketAddr::V6(_)) => {
+                let rc = unsafe {
+                    hbb_common::libc::setsockopt(
+                        stream.as_raw_fd(),
+                        hbb_common::libc::IPPROTO_IPV6,
+                        hbb_common::libc::IPV6_TCLASS,
+                        (&tos as *const i32).cast(),
+                        std::mem::size_of::<i32>() as hbb_common::libc::socklen_t,
+                    )
+                };
+                if rc != 0 {
+                    log::debug!(
+                        "LAN socket IPV6_TCLASS failed: {}",
+                        std::io::Error::last_os_error()
+                    );
+                }
+            }
+            Err(_) => {}
+        }
+
+        #[cfg(target_os = "macos")]
+        {
+            let svc_type = LAN_TCP_NET_SERVICE_TYPE_VI;
+            let rc = unsafe {
+                hbb_common::libc::setsockopt(
+                    stream.as_raw_fd(),
+                    hbb_common::libc::SOL_SOCKET,
+                    MACOS_SO_NET_SERVICE_TYPE,
+                    (&svc_type as *const i32).cast(),
+                    std::mem::size_of::<i32>() as hbb_common::libc::socklen_t,
+                )
+            };
+            if rc != 0 {
+                log::debug!(
+                    "LAN socket SO_NET_SERVICE_TYPE failed: {}",
+                    std::io::Error::last_os_error()
+                );
+            }
+        }
+
+        #[cfg(target_os = "linux")]
+        {
+            let prio = LAN_TCP_SO_PRIORITY_VIDEO;
+            let rc = unsafe {
+                hbb_common::libc::setsockopt(
+                    stream.as_raw_fd(),
+                    hbb_common::libc::SOL_SOCKET,
+                    hbb_common::libc::SO_PRIORITY,
+                    (&prio as *const i32).cast(),
+                    std::mem::size_of::<i32>() as hbb_common::libc::socklen_t,
+                )
+            };
+            if rc != 0 {
+                log::debug!(
+                    "LAN socket SO_PRIORITY failed: {}",
+                    std::io::Error::last_os_error()
+                );
+            }
         }
     }
 }
@@ -1527,6 +1618,54 @@ mod tests {
             };
             assert_eq!(rc, 0);
             assert_eq!(val, LAN_TCP_NOTSENT_LOWAT_BYTES);
+
+            let mut tos: i32 = 0;
+            let mut tos_len = std::mem::size_of::<i32>() as hbb_common::libc::socklen_t;
+            let tos_rc = unsafe {
+                hbb_common::libc::getsockopt(
+                    client.as_raw_fd(),
+                    hbb_common::libc::IPPROTO_IP,
+                    hbb_common::libc::IP_TOS,
+                    (&mut tos as *mut i32).cast(),
+                    &mut tos_len,
+                )
+            };
+            assert_eq!(tos_rc, 0);
+            assert_eq!(tos, LAN_TCP_DSCP_AF41_TOS);
+
+            #[cfg(target_os = "linux")]
+            {
+                let mut prio: i32 = 0;
+                let mut prio_len = std::mem::size_of::<i32>() as hbb_common::libc::socklen_t;
+                let prio_rc = unsafe {
+                    hbb_common::libc::getsockopt(
+                        client.as_raw_fd(),
+                        hbb_common::libc::SOL_SOCKET,
+                        hbb_common::libc::SO_PRIORITY,
+                        (&mut prio as *mut i32).cast(),
+                        &mut prio_len,
+                    )
+                };
+                assert_eq!(prio_rc, 0);
+                assert_eq!(prio, LAN_TCP_SO_PRIORITY_VIDEO);
+            }
+
+            #[cfg(target_os = "macos")]
+            {
+                let mut svc_type: i32 = 0;
+                let mut svc_len = std::mem::size_of::<i32>() as hbb_common::libc::socklen_t;
+                let svc_rc = unsafe {
+                    hbb_common::libc::getsockopt(
+                        client.as_raw_fd(),
+                        hbb_common::libc::SOL_SOCKET,
+                        MACOS_SO_NET_SERVICE_TYPE,
+                        (&mut svc_type as *mut i32).cast(),
+                        &mut svc_len,
+                    )
+                };
+                assert_eq!(svc_rc, 0);
+                assert_eq!(svc_type, LAN_TCP_NET_SERVICE_TYPE_VI);
+            }
         }
     }
 

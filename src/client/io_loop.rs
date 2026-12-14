@@ -3255,15 +3255,21 @@ fn try_coalesce_mouse_move(prev: &mut Data, next: &Data) -> bool {
     if prev_me.mask != next_me.mask || prev_me.modifiers != next_me.modifiers {
         return false;
     }
-    match prev_me.mask {
-        // Pure absolute move (MOUSE_TYPE_MOVE == 0, no buttons): latest coordinates win.
+    match prev_me.mask & crate::common::input::MOUSE_TYPE_MASK {
+        // Absolute move (hover or held-button drag with identical button mask): latest wins.
         crate::common::input::MOUSE_TYPE_MOVE => {
             prev_me.x = next_me.x;
             prev_me.y = next_me.y;
             true
         }
-        // Pure relative move (MOUSE_TYPE_MOVE_RELATIVE == 5, no buttons): accumulate delta.
+        // Relative move: accumulate delta.
         crate::common::input::MOUSE_TYPE_MOVE_RELATIVE => {
+            prev_me.x = prev_me.x.saturating_add(next_me.x);
+            prev_me.y = prev_me.y.saturating_add(next_me.y);
+            true
+        }
+        // Continuous trackpad scroll: accumulate delta while keeping discrete wheel ticks separate.
+        crate::common::input::MOUSE_TYPE_TRACKPAD => {
             prev_me.x = prev_me.x.saturating_add(next_me.x);
             prev_me.y = prev_me.y.saturating_add(next_me.y);
             true
@@ -3754,6 +3760,57 @@ mod video_queue_tests {
                 (0, 7, 8),
                 (crate::common::input::MOUSE_TYPE_WHEEL, 0, 120),
                 (crate::common::input::MOUSE_TYPE_WHEEL, 0, 120),
+            ]
+        );
+    }
+
+    #[test]
+    fn coalesce_ui_input_burst_coalesces_drag_moves_and_trackpad_scroll() {
+        let make = |mask: i32, x: i32, y: i32| {
+            let mut m = Message::new();
+            m.set_mouse_event(MouseEvent {
+                mask,
+                x,
+                y,
+                ..Default::default()
+            });
+            Data::Message(m)
+        };
+        let drag_left =
+            crate::common::input::MOUSE_TYPE_MOVE | (crate::common::input::MOUSE_BUTTON_LEFT << 3);
+        let drag_right =
+            crate::common::input::MOUSE_TYPE_MOVE | (crate::common::input::MOUSE_BUTTON_RIGHT << 3);
+        let trackpad = crate::common::input::MOUSE_TYPE_TRACKPAD;
+        let wheel = crate::common::input::MOUSE_TYPE_WHEEL;
+
+        let events = vec![
+            make(drag_left, 10, 20),
+            make(drag_left, 30, 40),
+            make(drag_right, 50, 60),
+            make(trackpad, 2, -5),
+            make(trackpad, 3, -7),
+            make(wheel, 0, 1),
+            make(wheel, 0, 1),
+        ];
+        let out = coalesce_ui_input_burst(events);
+        let coords: Vec<(i32, i32, i32)> = out
+            .iter()
+            .map(|d| match d {
+                Data::Message(m) => {
+                    let me = m.mouse_event();
+                    (me.mask, me.x, me.y)
+                }
+                _ => unreachable!(),
+            })
+            .collect();
+        assert_eq!(
+            coords,
+            vec![
+                (drag_left, 30, 40),
+                (drag_right, 50, 60),
+                (trackpad, 5, -12),
+                (wheel, 0, 1),
+                (wheel, 0, 1),
             ]
         );
     }

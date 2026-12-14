@@ -1,5 +1,5 @@
 use crate::{
-    codec::{base_bitrate, codec_thread_num, enable_hwcodec_option, EncoderApi, EncoderCfg},
+    codec::{codec_thread_num, enable_hwcodec_option, target_bitrate, EncoderApi, EncoderCfg},
     convert::*,
     CodecFormat, EncodeInput, ImageFormat, ImageRgb, Pixfmt, HW_STRIDE_ALIGN,
 };
@@ -210,6 +210,15 @@ impl EncoderApi for HwRamEncoder {
     fn disable(&self) {
         HwCodecConfig::clear(false, true);
     }
+
+    fn request_keyframe(&mut self) -> bool {
+        self.encoder.request_keyframe();
+        true
+    }
+
+    fn has_pending_keyframe(&self) -> bool {
+        self.encoder.has_pending_keyframe()
+    }
 }
 
 impl HwRamEncoder {
@@ -247,35 +256,26 @@ impl HwRamEncoder {
         RC_CBR
     }
 
-    pub fn bitrate(name: &str, width: usize, height: usize, ratio: f32) -> u32 {
-        Self::calc_bitrate(width, height, ratio, name.contains("h264"))
+    pub fn bitrate(_name: &str, width: usize, height: usize, ratio: f32) -> u32 {
+        Self::calc_bitrate(width, height, ratio, _name.contains("h264"))
     }
 
-    pub fn calc_bitrate(width: usize, height: usize, ratio: f32, h264: bool) -> u32 {
-        let base = base_bitrate(width as _, height as _) as f32 * ratio;
-        let threshold = 2000.0;
-        let decay_rate = 0.001; // 1000 * 0.001 = 1
-        let factor: f32 = if cfg!(target_os = "android") {
+    pub fn calc_bitrate(width: usize, height: usize, ratio: f32, _h264: bool) -> u32 {
+        #[cfg(target_os = "android")]
+        {
             // https://stackoverflow.com/questions/26110337/what-are-valid-bit-rates-to-set-for-mediacodec?rq=3
-            if base > threshold {
+            let base = target_bitrate(width as _, height as _, ratio) as f32;
+            let threshold = 2000.0;
+            let decay_rate = 0.001; // 1000 * 0.001 = 1
+            let factor = if base > threshold {
                 1.0 + 4.0 / (1.0 + (base - threshold) * decay_rate)
             } else {
                 5.0
-            }
-        } else if h264 {
-            if base > threshold {
-                1.0 + 1.0 / (1.0 + (base - threshold) * decay_rate)
-            } else {
-                2.0
-            }
-        } else {
-            if base > threshold {
-                1.0 + 0.5 / (1.0 + (base - threshold) * decay_rate)
-            } else {
-                1.5
-            }
-        };
-        (base * factor) as u32
+            };
+            return (base * factor) as u32;
+        }
+        #[cfg(not(target_os = "android"))]
+        target_bitrate(width as _, height as _, ratio)
     }
 
     pub fn check_bitrate_range(_config: &HwRamEncoderConfig, bitrate: u32) -> u32 {

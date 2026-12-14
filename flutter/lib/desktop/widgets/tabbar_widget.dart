@@ -540,6 +540,26 @@ class MacOSWindowCloseCoordinator {
   }
 }
 
+/// Wrap the remote-screen `PageView` in a canvas container.
+///
+/// Only macOS sub-windows attach an `Obx` listener to clear the canvas color
+/// when empty; other platforms and main windows avoid an `Obx` callback that
+/// would short-circuit before reading any `Rx` value.
+@visibleForTesting
+Widget buildRemoteScreenPageViewContainer({
+  required bool clearCanvasWhenEmpty,
+  required Rx<DesktopTabState> state,
+  required Widget child,
+}) {
+  if (clearCanvasWhenEmpty) {
+    return Obx(() => Container(
+          color: state.value.tabs.isEmpty ? null : kColorCanvas,
+          child: child,
+        ));
+  }
+  return Container(color: kColorCanvas, child: child);
+}
+
 // ignore: must_be_immutable
 class _DesktopTabState extends State<DesktopTab>
     with MultiWindowListener, WindowListener {
@@ -935,11 +955,11 @@ class _DesktopTabState extends State<DesktopTab>
               }
             }())));
     if (tabType == DesktopTabType.remoteScreen) {
-      return Obx(() => Container(
-          color: isMacOS && !isMainWindow && state.value.tabs.isEmpty
-              ? null
-              : kColorCanvas,
-          child: child));
+      return buildRemoteScreenPageViewContainer(
+        clearCanvasWhenEmpty: isMacOS && !isMainWindow,
+        state: state,
+        child: child,
+      );
     } else {
       return child;
     }

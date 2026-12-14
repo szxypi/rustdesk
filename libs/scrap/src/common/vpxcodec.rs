@@ -8,12 +8,11 @@ use hbb_common::log;
 use hbb_common::ResultType;
 use base::message_proto::{Chroma, EncodedVideoFrame, EncodedVideoFrames, VideoFrame};
 
-use crate::codec::{codec_thread_num, target_bitrate, EncoderApi};
+use crate::codec::{codec_thread_num, target_bitrate, EncodedFrameSlab, EncoderApi};
 use crate::{EncodeInput, EncodeYuvFormat, GoogleImage, Pixfmt, STRIDE_ALIGN};
 
 use super::vpx::{vp8e_enc_control_id::*, vpx_codec_err_t::*, *};
 use crate::{generate_call_macro, generate_call_ptr_macro, Error, Result};
-use hbb_common::bytes::Bytes;
 use std::os::raw::{c_int, c_uint};
 use std::{ptr, slice};
 
@@ -51,6 +50,8 @@ pub struct VpxEncoder {
     id: VpxVideoCodecId,
     i444: bool,
     yuvfmt: EncodeYuvFormat,
+    force_keyframe: bool,
+    frame_slab: EncodedFrameSlab,
 }
 
 pub struct VpxDecoder {
@@ -177,8 +178,18 @@ impl EncoderApi for VpxEncoder {
                         VP9E_SET_FRAME_PARALLEL_DECODING as _,
                         1 as c_int
                     ));
+                    call_vpx_allow_err!(vpx_codec_control_(
+                        &mut ctx,
+                        VP8E_SET_MAX_INTRA_BITRATE_PCT as _,
+                        300 as c_int
+                    ));
                 } else if config.codec == VpxVideoCodecId::VP8 {
                     call_vpx!(vpx_codec_control_(&mut ctx, VP8E_SET_CPUUSED as _, 12,));
+                    call_vpx_allow_err!(vpx_codec_control_(
+                        &mut ctx,
+                        VP8E_SET_MAX_INTRA_BITRATE_PCT as _,
+                        300 as c_int
+                    ));
                 }
 
                 Ok(Self {
@@ -188,6 +199,8 @@ impl EncoderApi for VpxEncoder {
                     id: config.codec,
                     i444,
                     yuvfmt: Self::get_yuvfmt(config.width, config.height, i444),
+                    force_keyframe: false,
+                    frame_slab: EncodedFrameSlab::default(),
                 })
             }
             _ => Err(anyhow!("encoder type mismatch")),
@@ -196,17 +209,25 @@ impl EncoderApi for VpxEncoder {
 
     fn encode_to_message(&mut self, input: EncodeInput, ms: i64) -> ResultType<VideoFrame> {
         let mut frames = Vec::new();
-        for ref frame in self
-            .encode(ms, input.yuv()?, STRIDE_ALIGN)
-            .with_context(|| "Failed to encode")?
+        for ref frame in Self::encode_ctx(
+            &mut self.ctx,
+            self.width,
+            self.height,
+            self.i444,
+            &mut self.force_keyframe,
+            ms,
+            input.yuv()?,
+            STRIDE_ALIGN,
+        )
+        .with_context(|| "Failed to encode")?
         {
-            frames.push(VpxEncoder::create_frame(frame));
+            frames.push(VpxEncoder::create_frame(&mut self.frame_slab, frame));
         }
         // With g_lag_in_frames == 0, realtime frames emit synchronously on encode();
         // only flush when encode produced no packets.
         if frames.is_empty() {
-            for ref frame in self.flush().with_context(|| "Failed to flush")? {
-                frames.push(VpxEncoder::create_frame(frame));
+            for ref frame in Self::flush_ctx(&mut self.ctx).with_context(|| "Failed to flush")? {
+                frames.push(VpxEncoder::create_frame(&mut self.frame_slab, frame));
             }
         }
 
@@ -255,15 +276,33 @@ impl EncoderApi for VpxEncoder {
     }
 
     fn disable(&self) {}
+
+    fn request_keyframe(&mut self) -> bool {
+        self.force_keyframe = true;
+        true
+    }
+
+    fn has_pending_keyframe(&self) -> bool {
+        self.force_keyframe
+    }
 }
 
 impl VpxEncoder {
-    pub fn encode<'a>(&'a mut self, pts: i64, data: &[u8], stride_align: usize) -> Result<EncodeFrames<'a>> {
-        let bpp = if self.i444 { 24 } else { 12 };
-        if data.len() < self.width * self.height * bpp / 8 {
+    fn encode_ctx<'a>(
+        ctx: &'a mut vpx_codec_ctx_t,
+        width: usize,
+        height: usize,
+        i444: bool,
+        force_keyframe: &mut bool,
+        pts: i64,
+        data: &[u8],
+        stride_align: usize,
+    ) -> Result<EncodeFrames<'a>> {
+        let bpp = if i444 { 24 } else { 12 };
+        if data.len() < width * height * bpp / 8 {
             return Err(Error::FailedCall("len not enough".to_string()));
         }
-        let fmt = if self.i444 {
+        let fmt = if i444 {
             vpx_img_fmt::VPX_IMG_FMT_I444
         } else {
             vpx_img_fmt::VPX_IMG_FMT_I420
@@ -273,31 +312,36 @@ impl VpxEncoder {
         call_vpx_ptr!(vpx_img_wrap(
             &mut image,
             fmt,
-            self.width as _,
-            self.height as _,
+            width as _,
+            height as _,
             stride_align as _,
             data.as_ptr() as _,
         ));
 
+        let flags: vpx_enc_frame_flags_t = if *force_keyframe {
+            VPX_EFLAG_FORCE_KF as _
+        } else {
+            0
+        };
         call_vpx!(vpx_codec_encode(
-            &mut self.ctx,
+            ctx,
             &image,
             pts as _,
             1, // Duration
-            0, // Flags
+            flags,
             VPX_DL_REALTIME as _,
         ));
+        *force_keyframe = false;
 
         Ok(EncodeFrames {
-            ctx: &mut self.ctx,
+            ctx,
             iter: ptr::null(),
         })
     }
 
-    /// Notify the encoder to return any pending packets
-    pub fn flush<'a>(&'a mut self) -> Result<EncodeFrames<'a>> {
+    fn flush_ctx<'a>(ctx: &'a mut vpx_codec_ctx_t) -> Result<EncodeFrames<'a>> {
         call_vpx!(vpx_codec_encode(
-            &mut self.ctx,
+            ctx,
             ptr::null(),
             -1, // PTS
             1,  // Duration
@@ -306,9 +350,27 @@ impl VpxEncoder {
         ));
 
         Ok(EncodeFrames {
-            ctx: &mut self.ctx,
+            ctx,
             iter: ptr::null(),
         })
+    }
+
+    pub fn encode<'a>(&'a mut self, pts: i64, data: &[u8], stride_align: usize) -> Result<EncodeFrames<'a>> {
+        Self::encode_ctx(
+            &mut self.ctx,
+            self.width,
+            self.height,
+            self.i444,
+            &mut self.force_keyframe,
+            pts,
+            data,
+            stride_align,
+        )
+    }
+
+    /// Notify the encoder to return any pending packets
+    pub fn flush<'a>(&'a mut self) -> Result<EncodeFrames<'a>> {
+        Self::flush_ctx(&mut self.ctx)
     }
 
     #[inline]
@@ -329,9 +391,9 @@ impl VpxEncoder {
     }
 
     #[inline]
-    fn create_frame(frame: &EncodeFrame) -> EncodedVideoFrame {
+    fn create_frame(frame_slab: &mut EncodedFrameSlab, frame: &EncodeFrame) -> EncodedVideoFrame {
         EncodedVideoFrame {
-            data: Bytes::copy_from_slice(frame.data),
+            data: frame_slab.copy_slice(frame.data),
             key: frame.key,
             pts: frame.pts,
             ..Default::default()
@@ -692,6 +754,49 @@ mod tests {
         assert_eq!(decoded.len(), 1);
         assert_eq!(decoded[0].width(), 640);
         assert_eq!(decoded[0].height(), 360);
+    }
+
+    #[test]
+    fn vp9_request_keyframe_forces_in_place_idr() {
+        let cfg = EncoderCfg::VPX(VpxEncoderConfig {
+            width: 640,
+            height: 360,
+            quality: 1.0,
+            codec: VpxVideoCodecId::VP9,
+            keyframe_interval: None,
+        });
+        let mut enc = VpxEncoder::new(cfg, false).unwrap();
+        let mut dec = VpxDecoder::new(VpxDecoderConfig {
+            codec: VpxVideoCodecId::VP9,
+        })
+        .unwrap();
+        let fmt = enc.yuvfmt();
+
+        let vf0 = enc
+            .encode_to_message(EncodeInput::YUV(&make_synthetic_i420(&fmt, 0)), 0)
+            .unwrap();
+        assert!(vf0.vp9s().frames[0].key);
+
+        let vf1 = enc
+            .encode_to_message(EncodeInput::YUV(&make_synthetic_i420(&fmt, 1)), 16)
+            .unwrap();
+        assert!(!vf1.vp9s().frames[0].key);
+
+        assert!(enc.request_keyframe());
+        assert!(enc.has_pending_keyframe());
+
+        let vf2 = enc
+            .encode_to_message(EncodeInput::YUV(&make_synthetic_i420(&fmt, 2)), 32)
+            .unwrap();
+        assert!(!enc.has_pending_keyframe());
+        assert!(vf2.vp9s().frames[0].key);
+
+        for pkt in [&vf0.vp9s().frames[0], &vf1.vp9s().frames[0], &vf2.vp9s().frames[0]] {
+            let decoded: Vec<_> = dec.decode(&pkt.data).unwrap().collect();
+            assert_eq!(decoded.len(), 1);
+            assert_eq!(decoded[0].width(), 640);
+            assert_eq!(decoded[0].height(), 360);
+        }
     }
 
     #[test]

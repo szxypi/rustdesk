@@ -197,6 +197,15 @@ impl EncoderApi for VRamEncoder {
     fn disable(&self) {
         HwCodecConfig::clear(true, true);
     }
+
+    fn request_keyframe(&mut self) -> bool {
+        self.encoder.request_keyframe();
+        true
+    }
+
+    fn has_pending_keyframe(&self) -> bool {
+        self.encoder.has_pending_keyframe()
+    }
 }
 
 impl VRamEncoder {

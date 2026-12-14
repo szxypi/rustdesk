@@ -1,3 +1,4 @@
+import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_hbb/common.dart';
 import 'package:flutter_hbb/common/formatter/id_formatter.dart';
@@ -713,6 +714,61 @@ void main() {
       final loUnsigned =
           BigInt.from(pair.$2).toUnsigned(64).toRadixString(16).padLeft(16, '0');
       expect(loUnsigned, '99aabbccddeeff00');
+    });
+
+    testWidgets(
+        'buildRemoteScreenPageViewContainer avoids GetX short-circuit on non-macOS and clears empty macOS sub-window canvas',
+        (tester) async {
+      final nonMacController =
+          DesktopTabController(tabType: DesktopTabType.remoteScreen);
+      await tester.pumpWidget(
+        MaterialApp(
+          home: buildRemoteScreenPageViewContainer(
+            clearCanvasWhenEmpty: false,
+            state: nonMacController.state,
+            child: const Text('remote-body'),
+          ),
+        ),
+      );
+      expect(tester.takeException(), isNull);
+      expect(find.text('remote-body'), findsOneWidget);
+      final nonMacContainer = find.ancestor(
+        of: find.text('remote-body'),
+        matching: find.byType(Container),
+      );
+      expect(nonMacContainer, findsOneWidget);
+      expect(tester.widget<Container>(nonMacContainer).color, kColorCanvas);
+
+      final macController =
+          DesktopTabController(tabType: DesktopTabType.remoteScreen);
+      macController.state.update((val) {
+        val!.tabs.add(TabInfo(
+          key: 'peer-1',
+          label: 'peer-1',
+          page: const SizedBox(),
+        ));
+      });
+      await tester.pumpWidget(
+        MaterialApp(
+          home: buildRemoteScreenPageViewContainer(
+            clearCanvasWhenEmpty: true,
+            state: macController.state,
+            child: const Text('remote-body'),
+          ),
+        ),
+      );
+      expect(tester.takeException(), isNull);
+      final macContainer = find.ancestor(
+        of: find.text('remote-body'),
+        matching: find.byType(Container),
+      );
+      expect(macContainer, findsOneWidget);
+      expect(tester.widget<Container>(macContainer).color, kColorCanvas);
+
+      macController.clear();
+      await tester.pump();
+      expect(tester.takeException(), isNull);
+      expect(tester.widget<Container>(macContainer).color, isNull);
     });
   });
 }

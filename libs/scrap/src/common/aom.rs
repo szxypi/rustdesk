@@ -6,13 +6,12 @@
 
 include!(concat!(env!("OUT_DIR"), "/aom_ffi.rs"));
 
-use crate::codec::{codec_thread_num, target_bitrate};
+use crate::codec::{codec_thread_num, target_bitrate, EncodedFrameSlab};
 use crate::{codec::EncoderApi, EncodeFrame, STRIDE_ALIGN};
 use crate::{common::GoogleImage, generate_call_macro, generate_call_ptr_macro, Error, Result};
 use crate::{EncodeInput, EncodeYuvFormat, Pixfmt};
 use hbb_common::{
     anyhow::{anyhow, Context},
-    bytes::Bytes,
     log, ResultType,
 };
 use base::message_proto::{Chroma, EncodedVideoFrame, EncodedVideoFrames, VideoFrame};
@@ -54,6 +53,8 @@ pub struct AomEncoder {
     height: usize,
     i444: bool,
     yuvfmt: EncodeYuvFormat,
+    force_keyframe: bool,
+    frame_slab: EncodedFrameSlab,
 }
 
 // https://webrtc.googlesource.com/src/+/refs/heads/main/modules/video_coding/codecs/av1/libaom_av1_encoder.cc
@@ -78,8 +79,62 @@ mod webrtc {
         }
     }
 
-    fn tile_log2(threads: u32) -> std::os::raw::c_uint {
+    pub(super) fn tile_log2(threads: u32) -> std::os::raw::c_uint {
         (threads as f64).log2().ceil() as _
+    }
+
+    fn max_tile_log2(dim: u32, min_tile_px: u32) -> u32 {
+        let max_tiles = (dim / min_tile_px).max(1);
+        (31 - max_tiles.leading_zeros()).min(6)
+    }
+
+    /// Computes `(tile_cols_log2, tile_rows_log2)` for libaom realtime encoding.
+    /// For >=2K or high thread counts (>=8), uses a balanced 2D tile grid bounded
+    /// by a 256px minimum tile dimension so high-core hosts avoid narrow columns.
+    pub(super) fn tile_grid_log2(
+        width: u32,
+        height: u32,
+        threads: u32,
+    ) -> (std::os::raw::c_uint, std::os::raw::c_uint) {
+        if threads <= 1 {
+            return (0, 0);
+        }
+        if threads == 4 && width == 640 && (height == 360 || height == 480) {
+            return (0, tile_log2(threads));
+        }
+        const MIN_TILE_PX: u32 = 256;
+        let max_cols = max_tile_log2(width, MIN_TILE_PX);
+        let max_rows = max_tile_log2(height, MIN_TILE_PX);
+        let target_log2 = tile_log2(threads).min(6);
+        let pixels = (width as u64) * (height as u64);
+
+        if pixels < 2560 * 1440 && threads < 8 {
+            return (target_log2.min(max_cols) as _, 0);
+        }
+
+        let (mut cols, mut rows) = if width >= height {
+            let c = ((target_log2 + 1) / 2).min(max_cols);
+            let r = (target_log2 - c).min(max_rows);
+            (c, r)
+        } else {
+            let r = ((target_log2 + 1) / 2).min(max_rows);
+            let c = (target_log2 - r).min(max_cols);
+            (c, r)
+        };
+
+        let remaining = target_log2.saturating_sub(cols + rows);
+        if remaining > 0 {
+            if width >= height {
+                let add_c = remaining.min(max_cols - cols);
+                cols += add_c;
+                rows += (remaining - add_c).min(max_rows - rows);
+            } else {
+                let add_r = remaining.min(max_rows - rows);
+                rows += add_r;
+                cols += (remaining - add_r).min(max_cols - cols);
+            }
+        }
+        (cols as _, rows as _)
     }
 
     fn get_super_block_size(width: u32, height: u32, threads: u32) -> aom_superblock_size_t {
@@ -122,6 +177,8 @@ mod webrtc {
         c.rc_buf_initial_sz = 350;
         c.rc_buf_optimal_sz = 350;
         c.rc_buf_sz = 500;
+        // Disable internal encoder frame-dropping to prevent micro-stutters on 2K/4K LAN.
+        c.rc_dropframe_thresh = 0;
         c.g_usage = kUsageProfile;
         c.g_error_resilient = 0;
         // Low-latency settings.
@@ -169,13 +226,9 @@ mod webrtc {
         // kScreensharing
         call_ctl!(ctx, AV1E_SET_TUNE_CONTENT, AOM_CONTENT_SCREEN);
         call_ctl!(ctx, AV1E_SET_ENABLE_PALETTE, 1);
-        let tile_set = if cfg.g_threads == 4 && cfg.g_w == 640 && (cfg.g_h == 360 || cfg.g_h == 480)
-        {
-            AV1E_SET_TILE_ROWS
-        } else {
-            AV1E_SET_TILE_COLUMNS
-        };
-        call_ctl!(ctx, tile_set, tile_log2(cfg.g_threads));
+        let (tile_cols, tile_rows) = webrtc::tile_grid_log2(cfg.g_w, cfg.g_h, cfg.g_threads);
+        call_ctl!(ctx, AV1E_SET_TILE_COLUMNS, tile_cols);
+        call_ctl!(ctx, AV1E_SET_TILE_ROWS, tile_rows);
         call_ctl!(ctx, AV1E_SET_ROW_MT, 1);
         call_ctl!(ctx, AV1E_SET_ENABLE_OBMC, 0);
         call_ctl!(ctx, AV1E_SET_NOISE_SENSITIVITY, 0);
@@ -240,6 +293,8 @@ impl EncoderApi for AomEncoder {
                     height: config.height as _,
                     i444,
                     yuvfmt: Self::get_yuvfmt(config.width, config.height, i444),
+                    force_keyframe: false,
+                    frame_slab: EncodedFrameSlab::default(),
                 })
             }
             _ => Err(anyhow!("encoder type mismatch")),
@@ -248,11 +303,19 @@ impl EncoderApi for AomEncoder {
 
     fn encode_to_message(&mut self, input: EncodeInput, ms: i64) -> ResultType<VideoFrame> {
         let mut frames = Vec::new();
-        for ref frame in self
-            .encode(ms, input.yuv()?, STRIDE_ALIGN)
-            .with_context(|| "Failed to encode")?
+        for ref frame in Self::encode_ctx(
+            &mut self.ctx,
+            self.width,
+            self.height,
+            self.i444,
+            &mut self.force_keyframe,
+            ms,
+            input.yuv()?,
+            STRIDE_ALIGN,
+        )
+        .with_context(|| "Failed to encode")?
         {
-            frames.push(Self::create_frame(frame));
+            frames.push(Self::create_frame(&mut self.frame_slab, frame));
         }
         if frames.len() > 0 {
             Ok(Self::create_video_frame(frames))
@@ -298,15 +361,33 @@ impl EncoderApi for AomEncoder {
     }
 
     fn disable(&self) {}
+
+    fn request_keyframe(&mut self) -> bool {
+        self.force_keyframe = true;
+        true
+    }
+
+    fn has_pending_keyframe(&self) -> bool {
+        self.force_keyframe
+    }
 }
 
 impl AomEncoder {
-    pub fn encode<'a>(&'a mut self, ms: i64, data: &[u8], stride_align: usize) -> Result<EncodeFrames<'a>> {
-        let bpp = if self.i444 { 24 } else { 12 };
-        if data.len() < self.width * self.height * bpp / 8 {
+    fn encode_ctx<'a>(
+        ctx: &'a mut aom_codec_ctx_t,
+        width: usize,
+        height: usize,
+        i444: bool,
+        force_keyframe: &mut bool,
+        ms: i64,
+        data: &[u8],
+        stride_align: usize,
+    ) -> Result<EncodeFrames<'a>> {
+        let bpp = if i444 { 24 } else { 12 };
+        if data.len() < width * height * bpp / 8 {
             return Err(Error::FailedCall("len not enough".to_string()));
         }
-        let fmt = if self.i444 {
+        let fmt = if i444 {
             aom_img_fmt::AOM_IMG_FMT_I444
         } else {
             aom_img_fmt::AOM_IMG_FMT_I420
@@ -316,25 +397,44 @@ impl AomEncoder {
         call_aom_ptr!(aom_img_wrap(
             &mut image,
             fmt,
-            self.width as _,
-            self.height as _,
+            width as _,
+            height as _,
             stride_align as _,
             data.as_ptr() as _,
         ));
         let pts = webrtc::kTimeBaseDen / 1000 * ms;
         let duration = webrtc::kTimeBaseDen / 1000;
+        let flags: aom_enc_frame_flags_t = if *force_keyframe {
+            AOM_EFLAG_FORCE_KF as _
+        } else {
+            0
+        };
         call_aom!(aom_codec_encode(
-            &mut self.ctx,
+            ctx,
             &image,
             pts as _,
             duration as _, // Duration
-            0,             // Flags
+            flags,
         ));
+        *force_keyframe = false;
 
         Ok(EncodeFrames {
-            ctx: &mut self.ctx,
+            ctx,
             iter: ptr::null(),
         })
+    }
+
+    pub fn encode<'a>(&'a mut self, ms: i64, data: &[u8], stride_align: usize) -> Result<EncodeFrames<'a>> {
+        Self::encode_ctx(
+            &mut self.ctx,
+            self.width,
+            self.height,
+            self.i444,
+            &mut self.force_keyframe,
+            ms,
+            data,
+            stride_align,
+        )
     }
 
     #[inline]
@@ -349,9 +449,9 @@ impl AomEncoder {
     }
 
     #[inline]
-    fn create_frame(frame: &EncodeFrame) -> EncodedVideoFrame {
+    fn create_frame(frame_slab: &mut EncodedFrameSlab, frame: &EncodeFrame) -> EncodedVideoFrame {
         EncodedVideoFrame {
-            data: Bytes::copy_from_slice(frame.data),
+            data: frame_slab.copy_slice(frame.data),
             key: frame.key,
             pts: frame.pts,
             ..Default::default()
@@ -674,6 +774,78 @@ mod tests {
     }
 
     #[test]
+    fn av1_request_keyframe_forces_in_place_idr() {
+        let cfg = EncoderCfg::AOM(AomEncoderConfig {
+            width: 640,
+            height: 360,
+            quality: 1.0,
+            keyframe_interval: None,
+        });
+        let mut enc = AomEncoder::new(cfg, false).unwrap();
+        let mut dec = AomDecoder::new().unwrap();
+        let fmt = enc.yuvfmt();
+
+        let vf0 = enc
+            .encode_to_message(EncodeInput::YUV(&make_synthetic_i420(&fmt, 0)), 0)
+            .unwrap();
+        assert!(vf0.av1s().frames[0].key);
+
+        let vf1 = enc
+            .encode_to_message(EncodeInput::YUV(&make_synthetic_i420(&fmt, 1)), 16)
+            .unwrap();
+        assert!(!vf1.av1s().frames[0].key);
+
+        assert!(enc.request_keyframe());
+        assert!(enc.has_pending_keyframe());
+
+        let vf2 = enc
+            .encode_to_message(EncodeInput::YUV(&make_synthetic_i420(&fmt, 2)), 32)
+            .unwrap();
+        assert!(!enc.has_pending_keyframe());
+        assert!(vf2.av1s().frames[0].key);
+
+        for pkt in [&vf0.av1s().frames[0], &vf1.av1s().frames[0], &vf2.av1s().frames[0]] {
+            let decoded: Vec<_> = dec.decode(&pkt.data).unwrap().collect();
+            assert_eq!(decoded.len(), 1);
+            assert_eq!(decoded[0].width(), 640);
+            assert_eq!(decoded[0].height(), 360);
+        }
+    }
+
+    #[test]
+    fn av1_tile_grid_balanced_2d_avoids_narrow_columns() {
+        // 4K across 16 / 32 / 64 threads uses a balanced 2D grid with >=256px tiles.
+        assert_eq!(webrtc::tile_grid_log2(3840, 2160, 16), (2, 2)); // 4x4 = 16 tiles (960x540)
+        assert_eq!(webrtc::tile_grid_log2(3840, 2160, 32), (3, 2)); // 8x4 = 32 tiles (480x540)
+        assert_eq!(webrtc::tile_grid_log2(3840, 2160, 64), (3, 3)); // 8x8 = 64 tiles (480x270)
+
+        // 2K across 16 / 32 / 64 threads stays >=256px in both axes.
+        assert_eq!(webrtc::tile_grid_log2(2560, 1440, 16), (2, 2)); // 4x4 = 16 tiles (640x360)
+        assert_eq!(webrtc::tile_grid_log2(2560, 1440, 32), (3, 2)); // 8x4 = 32 tiles (320x360)
+        assert_eq!(webrtc::tile_grid_log2(2560, 1440, 64), (3, 2)); // clamped to 320x360
+
+        // 1080p on high-core hosts avoids <256px columns; low-core preserves 1D columns.
+        assert_eq!(webrtc::tile_grid_log2(1920, 1080, 16), (2, 2)); // 4x4 = 16 tiles (480x270)
+        assert_eq!(webrtc::tile_grid_log2(1920, 1080, 4), (2, 0)); // 4x1 = 4 tiles (480x1080)
+
+        // WebRTC 640x360/480 @ 4 threads special case and single-thread fallback.
+        assert_eq!(webrtc::tile_grid_log2(640, 360, 4), (0, 2));
+        assert_eq!(webrtc::tile_grid_log2(1920, 1080, 1), (0, 0));
+
+        for (w, h, t) in [
+            (3840, 2160, 16),
+            (3840, 2160, 64),
+            (2560, 1440, 16),
+            (1920, 1080, 16),
+            (1280, 720, 16),
+        ] {
+            let (c, r) = webrtc::tile_grid_log2(w, h, t);
+            assert!(w / (1 << c) >= 256, "{}x{} t={} cols_log2={}", w, h, t, c);
+            assert!(h / (1 << r) >= 256, "{}x{} t={} rows_log2={}", w, h, t, r);
+        }
+    }
+
+    #[test]
     #[ignore = "microbenchmark: run with --release -- --ignored --nocapture"]
     fn bench_av1_2k_4k_ab() {
         use aome_enc_control_id::*;
@@ -689,13 +861,19 @@ mod tests {
             let fmt = tuned.yuvfmt();
             let inputs: Vec<Vec<u8>> = (0..frames).map(|i| make_synthetic_i420(&fmt, i)).collect();
 
-            // Baseline encoder with prior controls (cpu_used=10, CDEF=1, AQ=3, PALETTE=1, SB=DYNAMIC, tile_rows=0).
+            // Baseline encoder with prior controls (cpu_used=10, CDEF=1, AQ=3, PALETTE=1, SB=DYNAMIC, 1D tile_cols).
             let mut base = AomEncoder::new(EncoderCfg::AOM(cfg), false).unwrap();
+            let base_threads = unsafe { (*base.ctx.config.enc).g_threads };
             unsafe {
                 aom_codec_control(&mut base.ctx, AOME_SET_CPUUSED as i32, 10 as std::os::raw::c_int);
                 aom_codec_control(&mut base.ctx, AV1E_SET_ENABLE_CDEF as i32, 1 as std::os::raw::c_uint);
                 aom_codec_control(&mut base.ctx, AV1E_SET_AQ_MODE as i32, 3 as std::os::raw::c_uint);
                 aom_codec_control(&mut base.ctx, AV1E_SET_ENABLE_PALETTE as i32, 1 as std::os::raw::c_int);
+                aom_codec_control(
+                    &mut base.ctx,
+                    AV1E_SET_TILE_COLUMNS as i32,
+                    webrtc::tile_log2(base_threads),
+                );
                 aom_codec_control(&mut base.ctx, AV1E_SET_TILE_ROWS as i32, 0 as std::os::raw::c_uint);
                 aom_codec_control(
                     &mut base.ctx,
