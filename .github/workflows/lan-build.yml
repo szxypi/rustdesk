@@ -190,11 +190,21 @@ jobs:
             throw 'windows-x64-release.zip: SHA-256 mismatch'
           }
           Expand-Archive -Path windows-x64-release.zip -DestinationPath windows-x64-release -Force
-          $flutterRoot = "${{ steps.flutter.outputs['CACHE-PATH'] }}"
+          $flutterRoot = $env:FLUTTER_ROOT
+          if (-not $flutterRoot -or -not (Test-Path "$flutterRoot/bin")) {
+            $flutterRoot = "${{ steps.flutter.outputs['CACHE-PATH'] }}"
+          }
           if (-not $flutterRoot) {
             $flutterRoot = "C:/hostedtoolcache/windows/flutter/stable-${{ env.FLUTTER_VERSION }}-x64"
           }
-          Move-Item -Force windows-x64-release/* "$flutterRoot/bin/cache/artifacts/engine/windows-x64-release/"
+          if (-not (Test-Path "$flutterRoot/bin") -and (Test-Path "$flutterRoot/flutter/bin")) {
+            $flutterRoot = "$flutterRoot/flutter"
+          }
+          $engineDir = Join-Path $flutterRoot "bin/cache/artifacts/engine/windows-x64-release"
+          if (-not (Test-Path $engineDir)) {
+            throw "Flutter Windows engine dir not found: $engineDir"
+          }
+          Move-Item -Force windows-x64-release/* $engineDir
 
       - name: Patch Flutter dropdown filter
         shell: bash
