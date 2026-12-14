@@ -12,6 +12,8 @@ use std::{
 };
 
 const TEST_DMG_MARKER: &[u8] = b"verified DMG";
+// Serialize diskutil/hdiutil operations so concurrent tests do not contend on macOS disk arbitration.
+static DMG_TEST_MUTEX: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 fn create_test_dmg(test_dir: &Path) -> PathBuf {
     let source_dir = test_dir.join("source");
@@ -59,6 +61,7 @@ fn extract_verified_dmg(verified_dmg: &VerifiedDmg, target_dir: &str) -> ResultT
 
 #[test]
 fn verified_dmg_extracts_from_named_copy() {
+    let _dmg_lock = DMG_TEST_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
     let test_dir = std::env::temp_dir().join(format!(
         "rustdesk-verified-dmg-extract-test-{}-{}",
         std::process::id(),
@@ -87,13 +90,40 @@ fn verified_dmg_extracts_from_named_copy() {
 
 #[test]
 fn verified_dmg_guard_ejects_on_drop() {
+    let _dmg_lock = DMG_TEST_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
     let test_dir = std::env::temp_dir().join(format!(
         "rustdesk-verified-dmg-eject-test-{}-{}",
         std::process::id(),
         hbb_common::rand::random::<u64>()
     ));
     let dmg_path = create_test_dmg(&test_dir);
-    let guard = attach_dmg(&dmg_path.to_string_lossy()).unwrap();
+    let guard = {
+        let mut last_err = None;
+        let mut attached = None;
+        for attempt in 0..5 {
+            match attach_dmg(&dmg_path.to_string_lossy()) {
+                Ok(guard) => {
+                    attached = Some(guard);
+                    break;
+                }
+                Err(err)
+                    if attempt < 4
+                        && err.to_string().contains("Resource temporarily unavailable") =>
+                {
+                    last_err = Some(err);
+                    std::thread::sleep(std::time::Duration::from_millis(500));
+                }
+                Err(err) => {
+                    last_err = Some(err);
+                    break;
+                }
+            }
+        }
+        match attached {
+            Some(guard) => guard,
+            None => panic!("attach_dmg failed: {:?}", last_err.unwrap()),
+        }
+    };
     let mount_point = PathBuf::from(guard.mount_point());
     assert_ne!(
         std::fs::metadata(&mount_point).unwrap().dev(),
@@ -115,6 +145,7 @@ fn verified_dmg_guard_ejects_on_drop() {
 
 #[test]
 fn verified_dmg_rejects_replaced_path() {
+    let _dmg_lock = DMG_TEST_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
     let test_dir = std::env::temp_dir().join(format!(
         "rustdesk-verified-dmg-replacement-test-{}-{}",
         std::process::id(),
@@ -139,6 +170,7 @@ fn verified_dmg_rejects_replaced_path() {
 
 #[test]
 fn verified_dmg_rejects_in_place_mutation() {
+    let _dmg_lock = DMG_TEST_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
     let test_dir = std::env::temp_dir().join(format!(
         "rustdesk-verified-dmg-mutation-test-{}-{}",
         std::process::id(),

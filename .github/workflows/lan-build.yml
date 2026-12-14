@@ -29,6 +29,7 @@ env:
   LLVM_VERSION: "15.0.6"
   VCPKG_COMMIT_ID: "9e593bb18ea69cc5095e012465dcd675a822ed0d"
   CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: "0"
 
 jobs:
   generate-bridge:
@@ -40,7 +41,21 @@ jobs:
         with:
           persist-credentials: false
 
+      - name: Cache generated bridge files
+        id: bridge-cache
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ./src/bridge_generated.rs
+            ./src/bridge_generated.io.rs
+            ./flutter/lib/generated_bridge.dart
+            ./flutter/lib/generated_bridge.freezed.dart
+            ./flutter/macos/Runner/bridge_generated.h
+            ./flutter/ios/Runner/bridge_generated.h
+          key: lan-bridge-gen-v1-${{ env.BRIDGE_RUST_VERSION }}-${{ env.CARGO_EXPAND_VERSION }}-${{ env.FLUTTER_RUST_BRIDGE_VERSION }}-${{ env.FLUTTER_BRIDGE_VERSION }}-${{ hashFiles('src/flutter_ffi.rs', 'flutter/pubspec.lock', '.github/patches/flutter_3.22_bridge_pubspec.lock.diff') }}
+
       - name: Install prerequisites
+        if: ${{ steps.bridge-cache.outputs.cache-hit != 'true' }}
         run: |
           sudo apt-get update -y
           sudo apt-get install -y \
@@ -60,6 +75,7 @@ jobs:
             wget
 
       - name: Install Rust toolchain (bridge codegen)
+        if: ${{ steps.bridge-cache.outputs.cache-hit != 'true' }}
         uses: dtolnay/rust-toolchain@e97e2d8cc328f1b50210efc529dca0028893a2d9 # v1
         with:
           toolchain: ${{ env.BRIDGE_RUST_VERSION }}
@@ -67,6 +83,7 @@ jobs:
           components: "rustfmt"
 
       - name: Install Flutter (bridge codegen)
+        if: ${{ steps.bridge-cache.outputs.cache-hit != 'true' }}
         uses: subosito/flutter-action@1a449444c387b1966244ae4d4f8c696479add0b2 # v2
         with:
           channel: "stable"
@@ -74,6 +91,7 @@ jobs:
           cache: true
 
       - name: Cache bridge codegen binaries
+        if: ${{ steps.bridge-cache.outputs.cache-hit != 'true' }}
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: |
@@ -82,6 +100,7 @@ jobs:
           key: lan-frb-${{ runner.os }}-${{ env.BRIDGE_RUST_VERSION }}-${{ env.CARGO_EXPAND_VERSION }}-${{ env.FLUTTER_RUST_BRIDGE_VERSION }}
 
       - name: Install flutter_rust_bridge_codegen and fetch Dart deps
+        if: ${{ steps.bridge-cache.outputs.cache-hit != 'true' }}
         shell: bash
         run: |
           if [ ! -x ~/.cargo/bin/cargo-expand ]; then
@@ -99,6 +118,7 @@ jobs:
           fi
 
       - name: Run flutter_rust_bridge_codegen
+        if: ${{ steps.bridge-cache.outputs.cache-hit != 'true' }}
         run: |
           C_OUT="/tmp/bridge_generated.h"
           if [ -d ./flutter/macos/Runner ]; then
@@ -129,6 +149,12 @@ jobs:
     name: Windows x64 Portable + Setup Installer (.exe, .zip, setup.exe)
     needs: [generate-bridge]
     runs-on: windows-2022
+    env:
+      CARGO_PROFILE_RELEASE_LTO: "thin"
+      CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "16"
+      RUSTC_WRAPPER: sccache
+      SCCACHE_DIR: ${{ runner.temp }}/sccache
+      SCCACHE_CACHE_SIZE: "2G"
     steps:
       - name: Checkout source code
         uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
@@ -191,6 +217,26 @@ jobs:
           toolchain: ${{ env.BUILD_RUST_VERSION }}
           targets: x86_64-pc-windows-msvc
           components: "rustfmt"
+
+      - name: Setup sccache
+        id: setup-sccache
+        uses: mozilla-actions/sccache-action@fc920bf0ec8de6ee65d409111f7ec508035751ba # v0.0.11
+        with:
+          disable_annotations: true
+
+      - name: Cache sccache
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ env.SCCACHE_DIR }}
+          key: lan-sccache-v1-${{ runner.os }}-${{ runner.arch }}-${{ env.BUILD_RUST_VERSION }}-${{ hashFiles('Cargo.lock') }}
+          restore-keys: |
+            lan-sccache-v1-${{ runner.os }}-${{ runner.arch }}-${{ env.BUILD_RUST_VERSION }}-
+
+      - name: Cache Rust dependencies and target
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          prefix-key: "v1-lan"
+          env-vars: "CARGO_PROFILE_RELEASE_LTO CARGO_PROFILE_RELEASE_CODEGEN_UNITS CARGO_INCREMENTAL"
 
       - name: Setup vcpkg
         uses: lukka/run-vcpkg@b1a0dd252f06b9e25b3c022a9a03bd7a427fb6a2 # v11
@@ -281,6 +327,13 @@ jobs:
           (cd ./dist && sha256sum * > SHA256SUMS.txt)
           ls -lh ./dist
 
+      - name: Print sccache stats
+        if: ${{ always() && steps.setup-sccache.outcome == 'success' }}
+        shell: bash
+        run: |
+          sccache --show-stats
+          sccache --stop-server || true
+
       - name: Upload Windows portable artifacts
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
@@ -292,6 +345,13 @@ jobs:
     name: Linux x64 Portable (.tar.gz + .deb)
     needs: [generate-bridge]
     runs-on: ubuntu-24.04
+    env:
+      CARGO_PROFILE_RELEASE_LTO: "thin"
+      CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "16"
+      RUSTC_WRAPPER: sccache
+      SCCACHE_DIR: ${{ runner.temp }}/sccache
+      SCCACHE_CACHE_SIZE: "2G"
+      RUSTFLAGS: "-C link-arg=-fuse-ld=lld"
     steps:
       - name: Free disk space
         uses: jlumbroso/free-disk-space@54081f138730dfa15788a46383842cd2f914a1be # v1.3.1
@@ -351,6 +411,7 @@ jobs:
             libxfixes-dev \
             libxrandr-dev \
             libxtst-dev \
+            lld \
             llvm-dev \
             meson \
             nasm \
@@ -369,6 +430,26 @@ jobs:
           toolchain: ${{ env.BUILD_RUST_VERSION }}
           targets: x86_64-unknown-linux-gnu
           components: "rustfmt"
+
+      - name: Setup sccache
+        id: setup-sccache
+        uses: mozilla-actions/sccache-action@fc920bf0ec8de6ee65d409111f7ec508035751ba # v0.0.11
+        with:
+          disable_annotations: true
+
+      - name: Cache sccache
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ env.SCCACHE_DIR }}
+          key: lan-sccache-v1-${{ runner.os }}-${{ runner.arch }}-${{ env.BUILD_RUST_VERSION }}-${{ hashFiles('Cargo.lock') }}
+          restore-keys: |
+            lan-sccache-v1-${{ runner.os }}-${{ runner.arch }}-${{ env.BUILD_RUST_VERSION }}-
+
+      - name: Cache Rust dependencies and target
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          prefix-key: "v1-lan"
+          env-vars: "CARGO_PROFILE_RELEASE_LTO CARGO_PROFILE_RELEASE_CODEGEN_UNITS CARGO_INCREMENTAL RUSTFLAGS"
 
       - name: Setup vcpkg
         uses: lukka/run-vcpkg@b1a0dd252f06b9e25b3c022a9a03bd7a427fb6a2 # v11
@@ -410,7 +491,13 @@ jobs:
       - name: Run Rust unit tests (Linux)
         if: ${{ github.event_name != 'workflow_dispatch' || inputs.run-tests }}
         run: |
-          xvfb-run -a cargo test --locked --lib --features hwcodec,flutter,unix-file-copy-paste
+          xvfb-run -a cargo test --locked --release --lib --features hwcodec,flutter,unix-file-copy-paste
+
+      - name: Print sccache stats
+        if: ${{ always() && steps.setup-sccache.outcome == 'success' }}
+        run: |
+          sccache --show-stats
+          sccache --stop-server || true
 
       - name: Install Flutter SDK
         uses: subosito/flutter-action@1a449444c387b1966244ae4d4f8c696479add0b2 # v2
@@ -457,6 +544,12 @@ jobs:
     name: macOS ${{ matrix.job.arch }} (.dmg + .zip)
     needs: [generate-bridge]
     runs-on: ${{ matrix.job.os }}
+    env:
+      CARGO_PROFILE_RELEASE_LTO: "thin"
+      CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "16"
+      RUSTC_WRAPPER: sccache
+      SCCACHE_DIR: ${{ runner.temp }}/sccache
+      SCCACHE_CACHE_SIZE: "2G"
     strategy:
       fail-fast: false
       matrix:
@@ -489,21 +582,73 @@ jobs:
           name: lan-bridge-artifact
           path: ./
 
-      - name: Install Homebrew build tools
+      - name: Configure macOS deployment target
         run: |
-          brew install llvm create-dmg
+          set -euo pipefail
+          MIN_MACOS="${{ matrix.job.min-macos }}"
+          echo "MACOSX_DEPLOYMENT_TARGET=${MIN_MACOS}" >> "$GITHUB_ENV"
+          python3 - <<PY
+          import pathlib, re
+          min_ver = "${MIN_MACOS}"
+          for rel, pat, repl in [
+              ("flutter/macos/Podfile", r"platform :osx, '[^']*'", f"platform :osx, '{min_ver}'"),
+              ("Cargo.toml", r'osx_minimum_system_version = "[^"]*"', f'osx_minimum_system_version = "{min_ver}"'),
+              ("flutter/macos/Runner.xcodeproj/project.pbxproj", r"MACOSX_DEPLOYMENT_TARGET = [0-9.]+;", f"MACOSX_DEPLOYMENT_TARGET = {min_ver};"),
+          ]:
+              p = pathlib.Path(rel)
+              if p.exists():
+                  p.write_text(re.sub(pat, repl, p.read_text()))
+          PY
+
+      - name: Cache Homebrew bottles
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/Library/Caches/Homebrew
+          key: lan-brew-v1-${{ runner.os }}-${{ matrix.job.arch }}-llvm-create-dmg-pkg-config
+
+      - name: Install Homebrew build tools
+        env:
+          HOMEBREW_NO_AUTO_UPDATE: "1"
+          HOMEBREW_NO_INSTALL_CLEANUP: "1"
+          HOMEBREW_CURL_RETRIES: "5"
+        run: |
+          set -euo pipefail
+          pkgs=(llvm create-dmg)
           if ! command -v pkg-config >/dev/null 2>&1; then
-            brew install pkg-config
+            pkgs+=(pkg-config)
           fi
+          for attempt in 1 2; do
+            if brew install "${pkgs[@]}"; then
+              break
+            fi
+            if [ "$attempt" -eq 2 ]; then
+              exit 1
+            fi
+            echo "brew install failed (attempt ${attempt}/2); clearing locks and retrying..."
+            rm -rf "$(brew --prefix)/var/homebrew/locks" || true
+            sleep 5
+          done
           echo "LIBCLANG_PATH=$(brew --prefix llvm)/lib" >> "$GITHUB_ENV"
+
+      - name: Cache NASM 2.16.03
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/nasm-2.16.03
+          key: lan-nasm-v1-${{ runner.os }}-${{ matrix.job.arch }}-2.16.03
 
       - name: Install NASM 2.16.03 (required by aom/vpx)
         run: |
-          curl -fsSL -o nasm-2.16.03-macosx.zip https://www.nasm.us/pub/nasm/releasebuilds/2.16.03/macosx/nasm-2.16.03-macosx.zip
-          echo "0d29bcd8a5fc617333f4549c7c1f93d1866a4a0915c40359e0a8585bb1a5aa75  nasm-2.16.03-macosx.zip" | shasum -a 256 -c -
-          unzip -q nasm-2.16.03-macosx.zip
-          sudo cp nasm-2.16.03/nasm /usr/local/bin/nasm
-          rm -rf nasm-2.16.03 nasm-2.16.03-macosx.zip
+          if [ ! -x ~/.cache/nasm-2.16.03/nasm ]; then
+            mkdir -p ~/.cache/nasm-2.16.03
+            curl -fsSL -o nasm-2.16.03-macosx.zip https://www.nasm.us/pub/nasm/releasebuilds/2.16.03/macosx/nasm-2.16.03-macosx.zip
+            echo "0d29bcd8a5fc617333f4549c7c1f93d1866a4a0915c40359e0a8585bb1a5aa75  nasm-2.16.03-macosx.zip" | shasum -a 256 -c -
+            unzip -q nasm-2.16.03-macosx.zip
+            cp nasm-2.16.03/nasm ~/.cache/nasm-2.16.03/nasm
+            chmod +x ~/.cache/nasm-2.16.03/nasm
+            rm -rf nasm-2.16.03 nasm-2.16.03-macosx.zip
+          fi
+          sudo mkdir -p /usr/local/bin
+          sudo cp ~/.cache/nasm-2.16.03/nasm /usr/local/bin/nasm
           nasm --version
 
       - name: Install Flutter SDK
@@ -532,6 +677,27 @@ jobs:
           toolchain: ${{ env.BUILD_RUST_VERSION }}
           targets: ${{ matrix.job.target }}
           components: "rustfmt"
+
+      - name: Setup sccache
+        id: setup-sccache
+        uses: mozilla-actions/sccache-action@fc920bf0ec8de6ee65d409111f7ec508035751ba # v0.0.11
+        with:
+          disable_annotations: true
+
+      - name: Cache sccache
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ env.SCCACHE_DIR }}
+          key: lan-sccache-v1-${{ matrix.job.target }}-${{ env.BUILD_RUST_VERSION }}-${{ hashFiles('Cargo.lock') }}
+          restore-keys: |
+            lan-sccache-v1-${{ matrix.job.target }}-${{ env.BUILD_RUST_VERSION }}-
+
+      - name: Cache Rust dependencies and target
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          prefix-key: "v1-lan"
+          key: "${{ matrix.job.target }}"
+          env-vars: "CARGO_PROFILE_RELEASE_LTO CARGO_PROFILE_RELEASE_CODEGEN_UNITS CARGO_INCREMENTAL MACOSX_DEPLOYMENT_TARGET"
 
       - name: Setup vcpkg
         uses: lukka/run-vcpkg@b1a0dd252f06b9e25b3c022a9a03bd7a427fb6a2 # v11
@@ -567,22 +733,6 @@ jobs:
 
       - name: Build RustDesk LAN macOS (.app)
         run: |
-          set -euo pipefail
-          MIN_MACOS="${{ matrix.job.min-macos }}"
-          echo "MACOSX_DEPLOYMENT_TARGET=${MIN_MACOS}" >> "$GITHUB_ENV"
-          export MACOSX_DEPLOYMENT_TARGET="${MIN_MACOS}"
-          python3 - <<PY
-          import pathlib, re
-          min_ver = "${MIN_MACOS}"
-          for rel, pat, repl in [
-              ("flutter/macos/Podfile", r"platform :osx, '[^']*'", f"platform :osx, '{min_ver}'"),
-              ("Cargo.toml", r'osx_minimum_system_version = "[^"]*"', f'osx_minimum_system_version = "{min_ver}"'),
-              ("flutter/macos/Runner.xcodeproj/project.pbxproj", r"MACOSX_DEPLOYMENT_TARGET = [0-9.]+;", f"MACOSX_DEPLOYMENT_TARGET = {min_ver};"),
-          ]:
-              p = pathlib.Path(rel)
-              if p.exists():
-                  p.write_text(re.sub(pat, repl, p.read_text()))
-          PY
           python3 ./build.py --flutter --hwcodec --unix-file-copy-paste ${{ matrix.job.extra-build-args }}
 
       - name: Run Rust unit tests (macOS)
@@ -590,6 +740,12 @@ jobs:
         run: |
           FEATURES=$(python3 ./build.py --flutter --hwcodec --unix-file-copy-paste ${{ matrix.job.extra-build-args }} --print-features)
           cargo test --locked --release --lib --features "$FEATURES"
+
+      - name: Print sccache stats
+        if: ${{ always() && steps.setup-sccache.outcome == 'success' }}
+        run: |
+          sccache --show-stats
+          sccache --stop-server || true
 
       - name: Codesign and package .dmg + .pkg + portable .zip
         env:
